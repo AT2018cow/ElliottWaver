@@ -64,7 +64,6 @@ class BaoStockProvider:
         target = target_session(calendar, instrument, as_of, timeframe, end, 0)
         zone = ZoneInfo(instrument.timezone)
         code = self._code(instrument)
-        observed = datetime.now(UTC)
         with _LOCK:
             self._login(bs)
             try:
@@ -120,6 +119,7 @@ class BaoStockProvider:
                     )
             finally:
                 bs.logout()
+        observed = datetime.now(UTC)
         windows = {}
         for session in calendar.sessions:
             for opened, closed in intraday_windows(session, minutes(timeframe)):

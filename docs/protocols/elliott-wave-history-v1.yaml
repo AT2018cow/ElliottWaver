@@ -1,0 +1,65 @@
+protocol_version: "1"
+mode: FROZEN_DATA_REPLAY
+baseline:
+  release: v0.8.0
+  revision: 6d66dd3b436226283985e4565bb762bb32a93b26
+  lookback_bars: 730
+  profiles:
+    classic:
+      config: null
+      engine_version: ew-rules-v5/zigzag-v1/score-v2/subwave-v6/projection-v5/report-v4/search-v2/0.1.0
+      computation_hash: 9c752132a779983f8d705e0f0ac831306a63e564520352f5800e9b3c65dc1a72
+      max_expansions: 50000
+    hierarchical:
+      config: config.advanced.example.yaml
+      engine_version: ew-rules-v5/zigzag-v1/score-v2/subwave-v6/projection-v5/report-v4/search-v2/0.1.0/hierarchical-rules-v3
+      computation_hash: b083cdeccd4855b10c92d1d3df839012d2eea33e1e1abe67dc930e9905a29130
+      max_expansions: 100000
+decision_windows:
+  daily:
+    development: [2025-10-01, 2026-03-31]
+    calibration: [2026-04-01, 2026-05-29]
+    holdout: [2026-07-01, 2026-10-16]
+  intraday:
+    development: [2026-09-01, 2026-09-18]
+    calibration: [2026-09-21, 2026-10-02]
+    holdout: [2026-10-12, 2026-11-18]
+performance:
+  baseline_profile: classic
+  p95_multiplier: 2
+  min_cases: 30
+  min_prefix_bars: 130
+  rounds: 3
+  display_formats: [json, md, html]
+  time_basis: "Paired cold/hot measurements. Compare build_brief before rendering and measure publishing separately."
+sampling_seed: elliott-wave-classical-v1
+blind_cases_per_sample: 5
+samples:
+  - key: cn_daily
+    symbol: 000688.SH
+    timeframe: 1d
+    feed: sina-index
+    adjustment: none
+    root: .cache/elliottwaver
+    snapshot_id: 386e1f23af90a90e5d4dfddfc8b496d33f5fe32f876a8d1b495d2775d04d0242
+  - key: cn_intraday
+    symbol: 000688.SH
+    timeframe: 15m
+    feed: tencent-cn-index
+    adjustment: none
+    root: .cache/elliottwaver
+    snapshot_id: 7b13c70e66bc4d703fa164ae525e366c3f02cb9fcc9a4f6eac8da425fe7209e1
+  - key: us_daily
+    symbol: SPX
+    timeframe: 1d
+    feed: yahoo-index
+    adjustment: none
+    root: reports/index-execution-validation/2026-11-25-spx-spy-v1/cache
+    snapshot_id: eb78a2caba3a47f9db7a3881ad72be1ca765adc0c06f101c01148b2580a1a9e7
+  - key: us_intraday
+    symbol: SPX
+    timeframe: 15m
+    feed: yahoo-index
+    adjustment: none
+    root: .cache/yahoo-test
+    snapshot_id: c60241486915f386c6095f0ccc475f27fa2fcecd11c50e844c9bfe2e522c6aee

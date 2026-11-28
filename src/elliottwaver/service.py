@@ -4,33 +4,140 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from elliottwaver import ENGINE_VERSION
+from elliottwaver import CLASSICAL_RULES_ID, ENGINE_VERSION
 from elliottwaver.config import Settings
 from elliottwaver.data.adjustment import adjust_to_basis
-from elliottwaver.data.periods import as_weekly, available_pairs, background_bundle
-from elliottwaver.data.quality import missing_intervals
+from elliottwaver.data.periods import as_weekly, available_pairs, background_bundle, bar_available
+from elliottwaver.data.quality import missing_intervals, proof_gap_times
 from elliottwaver.data.resample import weekly_bars
 from elliottwaver.data.router import route_symbol
-from elliottwaver.engine.degree import wave_degree
-from elliottwaver.engine.hierarchical import build_structure, is_confirmed
+from elliottwaver.engine.classical_guidance import (
+    ALTERNATION_EVIDENCE_ID,
+    CHANNEL_PROOF_SCOPE_ID,
+    CHANNEL_SEQUENCE_ID,
+    CORRECTION_RATIO_EVIDENCE_ID,
+    DIAGONAL_RETRACEMENT_ID,
+    GOLDEN_SECTION_ID,
+    PERIOD_B_TRIANGLE_RATIO_ID,
+    RATIO_EVIDENCE_ID,
+    RETRACEMENT_EVIDENCE_ID,
+    WAVE_MULTIPLES_ID,
+    build_classical_guidance,
+)
+from elliottwaver.engine.component_bounds import (
+    CAPACITY_REASON,
+    COMPONENT_BOUNDS_ID,
+    REQUIRED_LAYER_BOUNDS_ID,
+)
+from elliottwaver.engine.compound_stages import COMPOUND_STAGE_DETAILS_ID, retain_compound_stages
+from elliottwaver.engine.degree import DEGREE_EVIDENCE_ID, DegreeEstimator, wave_degree
+from elliottwaver.engine.extensions import EXTENSION_EVIDENCE_ID
+from elliottwaver.engine.hierarchical import (
+    COMPOUND_ENDPOINT_EVIDENCE_ID,
+    FLAT_ENDPOINT_EVIDENCE_ID,
+    INTERVAL_MEMO_ID,
+    LEG_EVIDENCE_ID,
+    NESTED_TRIANGLE_EVIDENCE_ID,
+    OUTLINE_LEG_ID,
+    AssembledStructure,
+    BoundedIntervalCache,
+    ProofTree,
+    assemble_structure,
+    build_structure,
+)
+from elliottwaver.engine.impulse_details import IMPULSE_DETAILS_ID, retain_impulse_details
 from elliottwaver.engine.indicators import calculate
-from elliottwaver.engine.matcher import Candidate, SearchBudget, deduplicate_candidates, search
-from elliottwaver.engine.parents import attach_parent_context
-from elliottwaver.engine.projector import Projection, project, project_with_gates
-from elliottwaver.engine.scorer import score, weight_scenarios
+from elliottwaver.engine.intraday_link import INTRADAY_PROOF_MEMO_ID, INTRADAY_PROOF_SCHEDULE_ID
+from elliottwaver.engine.leading_retracement import (
+    LEADING_WAVE2_EVIDENCE_ID,
+    attach_leading_wave2_evidence,
+)
+from elliottwaver.engine.matcher import (
+    ROOT_FRONTIER_ID,
+    Candidate,
+    SearchBudget,
+    deduplicate_candidates,
+    search,
+)
+from elliottwaver.engine.parents import (
+    ParentLink,
+    attach_parent_context,
+    can_witness_parent,
+    certify_parent_options,
+    parent_contexts,
+)
+from elliottwaver.engine.period_evidence import PERIOD_EVIDENCE_ID
+from elliottwaver.engine.projector import (
+    Projection,
+    gate_projection,
+    project,
+    project_completed_triangle,
+)
+from elliottwaver.engine.proof_frontier import (
+    PROOF_FRONTIER_ID,
+    ProofCache,
+    ProofFrontier,
+    proof_priority,
+)
+from elliottwaver.engine.rules import (
+    COMPOUND_PROOF,
+    MOTIVE_LENGTH_ID,
+    RUNNING_FLAT_PROOF,
+    SHORT_C_PROOF,
+    TRIANGLE_EXPANSION_RULE_ID,
+    TRIANGLE_PREFIX_RULE_ID,
+)
+from elliottwaver.engine.scorer import (
+    ScoreDraft,
+    ScoringRanges,
+    score,
+    score_draft,
+    weight_scenarios,
+)
 from elliottwaver.engine.span_selector import require_history, select_anchor_details
+from elliottwaver.engine.structure_identity import CLASSICAL_HISTORY_ID
 from elliottwaver.engine.subwaves import SubwaveCertification, certify_subwaves
-from elliottwaver.engine.templates import variant_allowed_in_parent
-from elliottwaver.engine.zigzag import ZigZagResult, extract
+from elliottwaver.engine.target_confluence import PERIOD_CONFLUENCE_ID
+from elliottwaver.engine.templates import TRIANGLE_PLACEMENT_ID, variant_allowed_in_parent
+from elliottwaver.engine.timeframe_link import (
+    PARENT_ROLE_DISCOVERY_ID,
+    PERIOD_COMPOUND_ENDING_ID,
+    PERIOD_COMPOUND_TRIANGLE_ID,
+    PERIOD_EXPANDING_ACTION_CLUE_ID,
+    PERIOD_NESTING_ID,
+    PERIOD_TRIANGLE_ROLES_ID,
+    PERIOD_TRIPLE_PROOF_ID,
+    PERIOD_WAVE4_ID,
+)
+from elliottwaver.engine.triangle_thrust import TRIANGLE_THRUST_ID
+from elliottwaver.engine.wave_appearance import (
+    WAVE_APPEARANCE_ID,
+    apply_appearance_rank,
+)
+from elliottwaver.engine.wave_character import WAVE_CHARACTER_ID, WaveCharacterTape
+from elliottwaver.engine.wave_timing import WAVE_TIMING_ID
+from elliottwaver.engine.zigzag import (
+    ZIGZAG_AMBIGUITY_ID,
+    ZIGZAG_AMBIGUITY_WARNING,
+    ZigZagResult,
+    ambiguity_evidence,
+    extract,
+    is_confirmed,
+)
 from elliottwaver.errors import DataError, InputError
 from elliottwaver.schemas.brief import BriefAnchor
-from elliottwaver.schemas.market import AnalysisRequest, Bar, MarketDataBundle
+from elliottwaver.schemas.index_plan import PLAN_BINDING_ID
+from elliottwaver.schemas.market import WICK_UNVERIFIED, AnalysisRequest, Bar, MarketDataBundle
 from elliottwaver.schemas.wave import (
+    PROOF_CLOCK_ID,
+    TRIANGLE_STRUCTURE_CONTRACT_ID,
     AnalysisResult,
     SearchDiagnostics,
     SubwaveLegEvidence,
     WaveLabel,
+    WaveObservationScope,
     WaveScenario,
+    observation_purpose,
 )
 from elliottwaver.util import digest
 
@@ -41,10 +148,33 @@ TEMPLATE_LABELS = {
     "FLAT": "平台",
     "DIAGONAL": "楔形",
     "WXY": "双锯齿WXY",
+    "WXYXZ": "三重复合调整WXYXZ",
 }
 
 
 def engine_rules_version(settings: Settings) -> str:
+    if settings.analysis.engine_profile == "classical_v1":
+        return (
+            f"{ENGINE_VERSION}/{CLASSICAL_RULES_ID}/{PROOF_FRONTIER_ID}/{DEGREE_EVIDENCE_ID}"
+            f"/live-receipt-clock-v1/{INTERVAL_MEMO_ID}/{COMPONENT_BOUNDS_ID}/{ROOT_FRONTIER_ID}"
+            f"/{REQUIRED_LAYER_BOUNDS_ID}/{INTRADAY_PROOF_MEMO_ID}/{INTRADAY_PROOF_SCHEDULE_ID}"
+            f"/{CLASSICAL_HISTORY_ID}/{LEG_EVIDENCE_ID}/{OUTLINE_LEG_ID}/observed-range-v1"
+            f"/{ZIGZAG_AMBIGUITY_ID}"
+            f"/{PERIOD_EVIDENCE_ID}/{PARENT_ROLE_DISCOVERY_ID}/typed-outlook-v1/{PLAN_BINDING_ID}"
+            f"/{CHANNEL_SEQUENCE_ID}/{CHANNEL_PROOF_SCOPE_ID}/{TRIANGLE_THRUST_ID}/{PERIOD_WAVE4_ID}"
+            f"/{WAVE_TIMING_ID}/{WAVE_CHARACTER_ID}/{MOTIVE_LENGTH_ID}/{EXTENSION_EVIDENCE_ID}"
+            f"/{FLAT_ENDPOINT_EVIDENCE_ID}/{TRIANGLE_PREFIX_RULE_ID}/{TRIANGLE_EXPANSION_RULE_ID}"
+            f"/{NESTED_TRIANGLE_EVIDENCE_ID}/{TRIANGLE_PLACEMENT_ID}/{COMPOUND_ENDPOINT_EVIDENCE_ID}"
+            f"/{PERIOD_TRIPLE_PROOF_ID}/{RATIO_EVIDENCE_ID}/{ALTERNATION_EVIDENCE_ID}"
+            f"/{RETRACEMENT_EVIDENCE_ID}/{DIAGONAL_RETRACEMENT_ID}/{CORRECTION_RATIO_EVIDENCE_ID}"
+            f"/{WAVE_APPEARANCE_ID}/{GOLDEN_SECTION_ID}/{IMPULSE_DETAILS_ID}/{WAVE_MULTIPLES_ID}"
+            f"/{PERIOD_CONFLUENCE_ID}/{TRIANGLE_STRUCTURE_CONTRACT_ID}/{PERIOD_NESTING_ID}"
+            f"/{PERIOD_TRIANGLE_ROLES_ID}/{PERIOD_B_TRIANGLE_RATIO_ID}/{PERIOD_COMPOUND_TRIANGLE_ID}"
+            f"/{PERIOD_COMPOUND_ENDING_ID}/{COMPOUND_STAGE_DETAILS_ID}/{PERIOD_EXPANDING_ACTION_CLUE_ID}"
+            f"/{LEADING_WAVE2_EVIDENCE_ID}/timeframe-observation-v1/orthodox-excursion-v2"
+            f"/{PROOF_CLOCK_ID}/replay-slot-scope-v1/calendar-padding-v1/classical-evidence-repair-v1"
+            "/session-receipt-boundaries-v1"
+        )
     if settings.analysis.engine_profile == "hierarchical_v1":
         return f"{ENGINE_VERSION}/hierarchical-rules-v3"
     return ENGINE_VERSION
@@ -86,13 +216,24 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
         raise DataError(
             "STALE_DATA: requested as-of exceeds the frozen snapshot coverage; use --allow-stale explicitly"
         )
-    pairs = available_pairs(bundle.bars, bundle.raw_bars, request.as_of, through=request.end)
+    pairs = available_pairs(
+        bundle.bars,
+        bundle.raw_bars,
+        request.as_of,
+        through=request.end,
+        end=request.bar_end_at,
+        observed_by=request.evidence_as_of,
+    )
     if not pairs:
         raise DataError("No completed available bars at the requested time")
     bars, raw = zip(*pairs, strict=True)
     provenance = bundle.provenance
     daily = available_pairs(
-        bundle.daily_context, bundle.raw_daily_context, request.as_of, end=raw[-1].end_at
+        bundle.daily_context,
+        bundle.raw_daily_context,
+        request.as_of,
+        end=raw[-1].end_at,
+        observed_by=request.evidence_as_of,
     )
     context, raw_context = zip(*daily, strict=True) if daily else ((), ())
     if bundle.timeframe == "1w" and bundle.raw_daily_context:
@@ -112,6 +253,7 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
     tail_pending = any(
         raw[-1].end_at < bar.end_at <= request.as_of
         and (request.end is None or bar.session_date <= request.end)
+        and (request.bar_end_at is None or bar.end_at <= request.bar_end_at)
         for bar in bundle.raw_bars
     )
     if (beyond_coverage or tail_pending) and "STALE_SNAPSHOT" not in provenance.warnings:
@@ -156,7 +298,13 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
         factors=factors,
         provenance=provenance,
         sessions=bundle.sessions,
-        auxiliary=tuple(b for b in bundle.auxiliary if b.usable_at <= request.as_of),
+        auxiliary=tuple(
+            b
+            for b in bundle.auxiliary
+            if b.usable_at <= request.as_of
+            and (request.bar_end_at is None or b.end_at <= request.bar_end_at)
+            and (request.evidence_as_of is None or b.observed_at <= request.evidence_as_of)
+        ),
         daily_context=context,
         raw_daily_context=raw_context,
         expected_bar_starts=tuple(t for t in bundle.expected_bar_starts if t <= bars[-1].start_at),
@@ -176,12 +324,27 @@ class AnalysisService:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or Settings()
 
+    def with_receipt_cutoff(
+        self, request: AnalysisRequest, completed_fetch_at: datetime | None = None
+    ) -> AnalysisRequest:
+        """Freeze the evidence clock separately from the requested market window."""
+        if self.settings.analysis.engine_profile != "classical_v1" or request.mode != "LIVE":
+            return request
+        if request.evidence_as_of is not None:
+            return request
+        cutoff = completed_fetch_at if completed_fetch_at is not None else request.as_of
+        if cutoff < request.as_of:
+            raise DataError("LIVE evidence clock precedes the requested market window")
+        return request.model_copy(update={"evidence_as_of": cutoff})
+
     def analyze(self, request: AnalysisRequest) -> AnalysisResult:
         from elliottwaver.data.workflow import fetch_bundle
 
-        return self.analyze_bundle(request, fetch_bundle(request, self.settings))
+        bundle = fetch_bundle(request, self.settings)
+        return self.analyze_bundle(self.with_receipt_cutoff(request, datetime.now(UTC)), bundle)
 
     def analyze_bundle(self, request: AnalysisRequest, bundle: MarketDataBundle) -> AnalysisResult:
+        request = self.with_receipt_cutoff(request)
         return self.analyze_prepared(request, prepare_bundle(request, bundle))
 
     def analyze_prepared(
@@ -190,6 +353,7 @@ class AnalysisService:
         return self.analyze_with_context(request, bundle).result
 
     def weekly_background(self, request: AnalysisRequest, source: MarketDataBundle):
+        request = self.with_receipt_cutoff(request)
         weekly_request = request.model_copy(update={"timeframe": "1w", "anchor": None})
         prepared = prepare_bundle(weekly_request, source)
         return self.analyze_with_context(weekly_request, prepared), prepared
@@ -197,6 +361,7 @@ class AnalysisService:
     def background(self, request: AnalysisRequest, source: MarketDataBundle):
         from elliottwaver.timeframes import BACKGROUND_TIMEFRAMES
 
+        request = self.with_receipt_cutoff(request)
         target = BACKGROUND_TIMEFRAMES.get(request.timeframe)
         if target is None:
             return None
@@ -216,7 +381,24 @@ class AnalysisService:
     ) -> AnalysisContext:
         bars = bundle.bars
         config = self.settings
-        advanced = config.analysis.engine_profile == "hierarchical_v1"
+        classical = config.analysis.engine_profile == "classical_v1"
+        advanced = config.analysis.engine_profile != "classic_v4"
+        request = self.with_receipt_cutoff(request)
+        live_evidence = classical and request.mode == "LIVE"
+        proof_at = request.knowledge_cutoff if live_evidence else request.as_of
+        if live_evidence and any(
+            bar_available(bar, raw, True) > proof_at
+            or max(bar.usable_at, raw.usable_at) > request.as_of
+            for bar, raw in zip(bars, bundle.raw_bars, strict=True)
+        ):
+            raise DataError("LIVE prepared input exceeds the frozen market or receipt cutoff")
+        if classical:
+            if shared_budget is None:
+                shared_budget = SearchBudget(
+                    config.search.max_expansions, live_evidence=live_evidence
+                )
+            elif shared_budget.live_evidence != live_evidence:
+                raise ValueError("search budget and evidence clocks disagree")
         require_history(bars)
         anchor_details, warnings = select_anchor_details(bundle, request, config.analysis)
         anchors = tuple(sorted({item.date for item in anchor_details}))
@@ -236,10 +418,11 @@ class AnalysisService:
         if not bundle.instrument.identity_verified:
             warnings.append("IDENTITY_UNVERIFIED: 证券身份来自离线输入，未经在线核实")
         gaps = missing_intervals(bundle, min(anchors))
+        evidence_gaps = proof_gap_times(bundle, min(anchors)) if classical and gaps else ()
         if gaps:
             if request.allow_gaps:
                 warnings.append(
-                    f"ALLOWED_GAPS: {len(gaps)} unknown gaps ignored by explicit --allow-gaps"
+                    f"ALLOWED_GAPS: {len(gaps)} unknown gaps, analysis continued by --allow-gaps"
                 )
             else:
                 warnings.append(f"UNKNOWN_SESSION_GAPS: 分析范围有{len(gaps)}个未知行情缺口")
@@ -247,11 +430,78 @@ class AnalysisService:
         if request.end and bundle.timeframe == "1d":
             eligible = [day for day in bundle.sessions if day <= request.end]
             stale = stale or bool(eligible and eligible[-1] != bars[-1].session_date)
+        bad_range = (
+            shared_budget.price_extents(bars, bundle.raw_bars).first_unverified(0, len(bars) - 1)
+            if classical and shared_budget is not None
+            else None
+        )
+        if bad_range is not None:
+            raw, price = bundle.raw_bars[bad_range], bars[bad_range]
+            sources = "/".join(dict.fromkeys((raw.range_source, price.range_source)))
+            warnings.append(
+                f"{WICK_UNVERIFIED}: {price.session_date} 行情的高低价口径为 {sources}，"
+                "只展示收盘，不验证数浪或影线"
+            )
         indicators = calculate(bars)
         zigzags = [
-            extract(bars, indicators.atr, scale, bundle.instrument.tick_size)
-            for scale in config.analysis.scales
+            extract(
+                bars,
+                indicators.atr,
+                scale,
+                bundle.instrument.tick_size,
+                prefix_availability=classical,
+                receipt_bars=bundle.raw_bars if live_evidence else None,
+                record_conflicts=classical,
+            )
+            for scale in (config.analysis.scales if bad_range is None else ())
         ]
+        ambiguity_rows = ambiguity_evidence(zigzags, bundle.raw_bars, proof_at) if classical else ()
+        if ambiguity_rows:
+            warnings.append(
+                f"{ZIGZAG_AMBIGUITY_WARNING}: 有 {len(ambiguity_rows)} 根 K 线的双向条件同时满足，"
+                "未据此确定先后或起始方向。"
+            )
+        depth = config.search.max_subwave_depth
+        interval_cache: ProofCache = (
+            BoundedIntervalCache(config.search.classical_interval_cache_weight) if classical else {}
+        )
+
+        def certify(
+            candidate: Candidate, work: SearchBudget, cache: ProofCache, variant: str | None
+        ) -> ProofTree:
+            builder = assemble_structure if classical else build_structure
+            return builder(
+                candidate,
+                bars,
+                zigzags,
+                as_of=proof_at,
+                coordinate_id=bundle.provenance.price_coordinate_id,
+                depth=depth,
+                budget=work,
+                timeframe=request.timeframe,
+                variant=variant,
+                raw_bars=bundle.raw_bars,
+                tick_size=bundle.instrument.tick_size,
+                interval_cache=cache,
+                classical=classical,
+                gaps=evidence_gaps,
+            )
+
+        frontier = (
+            ProofFrontier(lambda c, work, cache: certify(c, work, cache, c.variant), interval_cache)
+            if isinstance(interval_cache, BoundedIntervalCache)
+            else None
+        )
+        initial_expansions = shared_budget.expansions if shared_budget else 0
+        initial_anchor_pruned = shared_budget.anchor_pruned if shared_budget else 0
+        initial_rule_hits = shared_budget.interval_rule_cache_hits if shared_budget else 0
+        initial_grammar_hits = shared_budget.interval_grammar_cache_hits if shared_budget else 0
+        initial_stop_hits = shared_budget.interval_stop_cache_hits if shared_budget else 0
+        initial_capacity_stops = shared_budget.mandatory_capacity_stops if shared_budget else 0
+        initial_deferred = shared_budget.root_paths_deferred if shared_budget else 0
+        initial_resumed = shared_budget.root_paths_resumed if shared_budget else 0
+        initial_dead_ends = shared_budget.root_dead_ends if shared_budget else 0
+        initial_shared_backbones = shared_budget.orthodox_backbones_reused if shared_budget else 0
         candidates, budget = (
             search(
                 bars,
@@ -262,21 +512,57 @@ class AnalysisService:
                 tick_size=bundle.instrument.tick_size,
                 advanced=advanced,
                 budget=shared_budget,
+                classical_as_of=proof_at if classical else None,
+                evidence_bars=bundle.raw_bars if classical else None,
+                gaps=evidence_gaps,
+                on_proof_frontier=frontier,
             )
-            if not gaps or request.allow_gaps
+            if bad_range is None and (not gaps or request.allow_gaps)
             else ([], None)
         )
-        if (request.anchor or request.anchor_at) and not candidates:
+        at_geometry_end = budget.expansions if budget else initial_expansions
+        early_expansions = frontier.expansions if frontier is not None else 0
+        geometry_expansions = at_geometry_end - initial_expansions - early_expansions
+        deferred_compounds = budget.compound_outlines_deferred if classical and budget else ()
+        if deferred_compounds:
+            deferred_count = sum(row.outlines for row in deferred_compounds)
+            warnings.append(
+                f"{CAPACITY_REASON}: {deferred_count} 个复合调整轮廓的固定组件缺少同周期已确认拐点，暂不进入候选排名"
+            )
+        if bad_range is None and (request.anchor or request.anchor_at) and not candidates:
             warnings.append("EXPLICIT_ANCHOR_UNMATCHED: 指定锚点没有匹配合法的当前计数")
-        parent_links = attach_parent_context(candidates, request.timeframe)
+        parent_options = (
+            parent_contexts(
+                candidates,
+                request.timeframe,
+                classical=True,
+                budget=budget,
+                max_exact_links=config.search.classical_max_exact_parent_links,
+            )
+            if classical and candidates
+            else {}
+        )
+        potential_parents = {
+            link.parent_key
+            for options in parent_options.values()
+            for link in options
+            if link.relation == "EXACT_LEG"
+        }
+        parent_links = {} if classical else attach_parent_context(candidates, request.timeframe)
         scenarios = []
         projections: dict[str, Projection] = {}
-        interval_cache = {}
         excluded: list[tuple[float, float, str, Candidate]] = []
         structural_rejections = 0
-        depth = config.search.max_subwave_depth
-        for candidate in candidates:
-            parent = parent_links[candidate.key]
+        structure_proofs: dict[str, ProofTree] = {}
+        proof_order = sorted(candidates, key=proof_priority) if classical else candidates
+        scoring_ranges = ScoringRanges(bars, indicators) if classical else None
+        for candidate in proof_order:
+            candidate_key = candidate.key
+            options = parent_options.get(candidate_key, ())
+            if classical:
+                parent = options[0] if options else ParentLink()
+            else:
+                parent = parent_links[candidate_key]
             scenario_variant = candidate.variant if advanced else None
             structure = None
             if advanced:
@@ -285,9 +571,14 @@ class AnalysisService:
                         scenario_variant = "LEADING_DIAGONAL"
                     elif parent.wave_label in {"5", "C"}:
                         scenario_variant = "ENDING_DIAGONAL"
-                confirmed_ends = all(is_confirmed(p, request.as_of) for p in candidate.completed)
-                if scenario_variant in {"TRUNCATED_FIFTH", "DOUBLE_THREE"} and (
-                    candidate.developing or depth == 0 or not confirmed_ends
+                confirmed_ends = all(is_confirmed(p, proof_at) for p in candidate.completed)
+                if (
+                    scenario_variant == "TRUNCATED_FIFTH"
+                    or (not classical and scenario_variant == "DOUBLE_THREE")
+                ) and (
+                    candidate.developing
+                    or (depth == 0 and not (classical and scenario_variant == "TRUNCATED_FIFTH"))
+                    or not confirmed_ends
                 ):
                     continue
                 if parent.status == "VERIFIED" and not variant_allowed_in_parent(
@@ -295,79 +586,61 @@ class AnalysisService:
                 ):
                     structural_rejections += 1
                     continue
-                structure = build_structure(
-                    candidate,
-                    bars,
-                    zigzags,
-                    as_of=request.as_of,
-                    coordinate_id=bundle.provenance.price_coordinate_id,
-                    depth=depth,
-                    budget=budget,
-                    timeframe=request.timeframe,
-                    variant=scenario_variant,
-                    raw_bars=bundle.raw_bars,
-                    tick_size=bundle.instrument.tick_size,
-                    interval_cache=interval_cache,
-                )
+                structure = frontier.completed(candidate) if frontier is not None else None
+                if structure is None:
+                    structure = certify(candidate, budget, interval_cache, scenario_variant)
                 if structure.status == "REJECTED":
                     structural_rejections += 1
                     continue
+                if (
+                    classical
+                    and candidate_key in potential_parents
+                    and can_witness_parent(structure)
+                ):
+                    structure_proofs[candidate_key] = structure
                 root = structure.nodes[0]
-                nodes = {node.node_id: node for node in structure.nodes}
-                verified_fifth = any(
-                    leg.wave_label == "5"
-                    and leg.status == "VERIFIED"
-                    and leg.child_node_id in nodes
-                    and nodes[leg.child_node_id].pattern_type in {"IMPULSE", "DIAGONAL"}
-                    for leg in root.child_links
+                if scenario_variant == "TRUNCATED_FIFTH":
+                    nodes = {node.node_id: node for node in structure.nodes}
+                    if not any(
+                        leg.wave_label == "5"
+                        and leg.status == "VERIFIED"
+                        and leg.child_node_id in nodes
+                        and nodes[leg.child_node_id].pattern_type in {"IMPULSE", "DIAGONAL"}
+                        for leg in root.child_links
+                    ):
+                        continue
+                verified_depth = root.verified_depth
+                if not classical and scenario_variant == "DOUBLE_THREE" and verified_depth < 1:
+                    continue
+                if scenario_variant == "RUNNING_FLAT":
+                    if not classical and verified_depth < 1:
+                        continue
+                    if classical and not any(
+                        rule.rule_id == RUNNING_FLAT_PROOF and rule.status == "PASS"
+                        for rule in root.rules
+                    ):
+                        scenario_variant = None
+                short_c_proven = scenario_variant == "SHORT_C_ZIGZAG" and any(
+                    rule.rule_id == SHORT_C_PROOF and rule.status == "PASS" for rule in root.rules
                 )
-                if scenario_variant == "TRUNCATED_FIFTH" and not verified_fifth:
-                    continue
-                if scenario_variant == "DOUBLE_THREE" and structure.verified_depth < 1:
-                    continue
-                if scenario_variant == "RUNNING_FLAT" and structure.verified_depth < 1:
-                    continue
+                compound_proven = any(
+                    rule.rule_id == COMPOUND_PROOF and rule.status == "PASS" for rule in root.rules
+                )
                 if (
                     scenario_variant not in {"TRUNCATED_FIFTH", "CONTRACTING_DIAGONAL"}
-                    and structure.verified_depth < 1
+                    and verified_depth < 1
+                    and not (classical and candidate.template.name == "DIAGONAL")
+                    and not short_c_proven
+                    and not compound_proven
                 ):
                     scenario_variant = None
-                evidence = tuple(
-                    SubwaveLegEvidence(
-                        leg=leg.wave_label,
-                        status=(
-                            "VERIFIED"
-                            if leg.status == "VERIFIED"
-                            else "UNAVAILABLE"
-                            if leg.status == "PENDING"
-                            else "UNVERIFIED"
-                        ),
-                        pattern=nodes[leg.child_node_id].pattern_type
-                        if leg.child_node_id in nodes
-                        else None,
-                        point_count=len(nodes[leg.child_node_id].points)
-                        if leg.child_node_id in nodes
-                        else 0,
-                        depth=depth,
-                        reason=leg.reason_code or "子浪端点和硬规则通过",
-                    )
-                    for leg in root.child_links
-                )
-                verified_legs = sum(leg.status == "VERIFIED" for leg in evidence)
-                fit = (
-                    verified_legs / len(evidence)
-                    if any(leg.status != "UNAVAILABLE" for leg in evidence)
+                # Scoring needs the fit, not the outer report or its display rows.
+                # Resolve every proof and retain eligible parent witnesses before scoring.
+                subwave = (
+                    sum(leg.status == "VERIFIED" for leg in root.child_links)
+                    / len(root.child_links)
+                    if any(leg.status != "PENDING" for leg in root.child_links)
                     else None
-                )
-                certification = SubwaveCertification(
-                    "VERIFIED"
-                    if structure.status == "VERIFIED"
-                    else "UNAVAILABLE"
-                    if fit is None
-                    else "UNVERIFIED",
-                    fit,
-                    evidence,
-                    structure.verified_depth,
                 )
             else:
                 certification = (
@@ -375,14 +648,25 @@ class AnalysisService:
                     if depth > 0
                     else SubwaveCertification("UNAVAILABLE", None, (), 0)
                 )
-            subwave = certification.fit
-            breakdown = score(
-                candidate,
-                bars,
-                indicators,
-                volume_comparable=bundle.provenance.volume_comparable,
-                profile=config.scoring.profile,
-                subwave_fit=subwave,
+                subwave = certification.fit
+            breakdown = (
+                score_draft(
+                    candidate,
+                    scoring_ranges,
+                    volume_comparable=bundle.provenance.volume_comparable,
+                    profile=config.scoring.profile,
+                    subwave_fit=subwave,
+                    impulse_alternation="G01" not in config.classical_guidance.disabled,
+                )
+                if scoring_ranges is not None
+                else score(
+                    candidate,
+                    bars,
+                    indicators,
+                    volume_comparable=bundle.provenance.volume_comparable,
+                    profile=config.scoring.profile,
+                    subwave_fit=subwave,
+                )
             )
             groups = {e.group for e in breakdown.evidence if e.status == "AVAILABLE"}
             reasons = []
@@ -406,29 +690,83 @@ class AnalysisService:
                         )
                     )
                 continue
+            if isinstance(breakdown, ScoreDraft):
+                breakdown = breakdown.materialize()
+            if structure is not None:
+                if isinstance(structure, AssembledStructure):
+                    structure = structure.materialize()
+                nodes = {node.node_id: node for node in structure.nodes}
+                evidence = tuple(
+                    SubwaveLegEvidence(
+                        leg=leg.wave_label,
+                        status=(
+                            "VERIFIED"
+                            if leg.status == "VERIFIED"
+                            else "UNAVAILABLE"
+                            if leg.status == "PENDING"
+                            else "UNVERIFIED"
+                        ),
+                        pattern=nodes[leg.child_node_id].pattern_type
+                        if leg.child_node_id in nodes
+                        else None,
+                        point_count=len(nodes[leg.child_node_id].points)
+                        if leg.child_node_id in nodes
+                        else 0,
+                        depth=depth,
+                        reason=leg.reason_code or "子浪端点和硬规则通过",
+                    )
+                    for leg in structure.nodes[0].child_links
+                )
+                certification = SubwaveCertification(
+                    "VERIFIED"
+                    if structure.status == "VERIFIED"
+                    else "UNAVAILABLE"
+                    if subwave is None
+                    else "UNVERIFIED",
+                    subwave,
+                    evidence,
+                    structure.verified_depth,
+                )
             conditions, zones, path = project(
                 candidate,
                 bars,
                 float(indicators.atr[-1]),
                 bundle.provenance.price_coordinate_id,
-                request.as_of,
+                proof_at,
                 bundle.instrument.tick_size,
                 timeframe=request.timeframe,
+                exact_percentages=classical,
             )
-            projection = project_with_gates(
+            projection = gate_projection(
                 candidate,
                 bars,
-                float(indicators.atr[-1]),
                 bundle.provenance.price_coordinate_id,
-                request.as_of,
+                proof_at,
                 bundle.instrument.tick_size,
-                timeframe=request.timeframe,
+                (conditions, zones, path),
                 variant=scenario_variant,
             )
+            completed_triangle = (
+                classical
+                and candidate.template.name == "TRIANGLE"
+                and (candidate.stage == "COMPLETE")
+            )
+            if completed_triangle:
+                conditions, zones, path = (), (), ()
+                projection = project_completed_triangle(
+                    None,
+                    bars,
+                    bundle.provenance.price_coordinate_id,
+                    proof_at,
+                    bundle.instrument.tick_size,
+                    request.timeframe,
+                )
             projections[candidate.key] = projection
             bias = -candidate.direction if candidate.stage == "COMPLETE" else candidate.direction
             structure_status = structure.status if structure is not None else certification.status
-            if config.search.max_subwave_depth == 0:
+            if config.search.max_subwave_depth == 0 and not (
+                classical and structure_status == "VERIFIED"
+            ):
                 note = ("未启用子浪认证；当前为端点与价格规则候选",)
             elif structure_status == "VERIFIED" or certification.status == "VERIFIED":
                 note = ("子浪规则认证通过",)
@@ -452,15 +790,18 @@ class AnalysisService:
                     ),
                     pattern_type=candidate.template.name,
                     pattern_direction="UP" if candidate.direction > 0 else "DOWN",
-                    next_leg_bias="UP" if bias > 0 else "DOWN",
+                    next_leg_bias="UNKNOWN" if completed_triangle else "UP" if bias > 0 else "DOWN",
                     stage=candidate.stage,
-                    degree=wave_degree(candidate.points, request.timeframe),
+                    degree="UNKNOWN"
+                    if classical
+                    else wave_degree(candidate.points, request.timeframe),
                     parent_context=parent.status,
                     parent_relation=parent.relation,
                     parent_scenario_id=parent.parent_key,
                     parent_pattern=parent.parent_pattern,
                     parent_degree=parent.parent_degree,
                     parent_wave_label=parent.wave_label,
+                    parent_options=(),
                     subwave_status=(
                         "VERIFIED"
                         if structure is not None and structure.status == "VERIFIED"
@@ -474,7 +815,7 @@ class AnalysisService:
                         )
                     ),
                     developing_tip=candidate.tip,
-                    rules=candidate.rules,
+                    rules=structure.nodes[0].rules if classical and structure else candidate.rules,
                     score=breakdown,
                     conditions=conditions,
                     target_zones=zones,
@@ -501,12 +842,56 @@ class AnalysisService:
             if message not in seen_excluded:
                 seen_excluded.add(message)
                 warnings.append(message)
+        if classical and scenarios:
+            by_key = {candidate.key: candidate for candidate in candidates}
+            witnessed_scenarios = []
+            option_models = {}
+            option_rows_cache = {}
+            for scenario in scenarios:
+                options = certify_parent_options(
+                    by_key[scenario.scenario_id],
+                    parent_options[scenario.scenario_id],
+                    structure_proofs,
+                )
+                parent_options[scenario.scenario_id] = options
+                verified_roles = {
+                    (link.parent_pattern, link.wave_label)
+                    for link in options
+                    if link.status == "VERIFIED"
+                }
+                parent = options[0] if options and len(verified_roles) <= 1 else ParentLink()
+                # Same endpoint evidence often applies to several counts.
+                # Reuse their immutable report rows rather than duplicating references.
+                options_id = id(options)
+                if options_id not in option_rows_cache:
+                    option_rows = []
+                    for link in options:
+                        key = link.relation, link.parent_key, link.leg_number, link.child_node_id
+                        if key not in option_models:
+                            option_models[key] = link.option()
+                        option_rows.append(option_models[key])
+                    option_rows_cache[options_id] = (options, tuple(option_rows))
+                witnessed_scenarios.append(
+                    scenario.model_copy(
+                        update={
+                            "parent_context": parent.status,
+                            "parent_relation": parent.relation,
+                            "parent_scenario_id": parent.parent_key,
+                            "parent_pattern": parent.parent_pattern,
+                            "parent_degree": parent.parent_degree,
+                            "parent_wave_label": parent.wave_label,
+                            "parent_options": option_rows_cache[options_id][1],
+                        }
+                    )
+                )
+            scenarios = witnessed_scenarios
         if advanced and scenarios:
             ranked = {scenario.scenario_id: scenario for scenario in scenarios}
             retained = deduplicate_candidates(
                 [candidate for candidate in candidates if candidate.key in ranked],
                 tick_size=bundle.instrument.tick_size,
                 ranked=ranked,
+                exact_structure=classical,
             )
             scenarios = [
                 ranked[candidate.key].model_copy(update={"discovered_scales": candidate.scales})
@@ -516,14 +901,122 @@ class AnalysisService:
             warnings.append(
                 f"STRUCTURES_REJECTED: {structural_rejections} 个候选违反已核验子浪条件"
             )
+        if (
+            classical
+            and scenarios
+            and "G14" not in config.classical_guidance.disabled
+            and config.classical_guidance.appearance_rank_weight > 0
+        ):
+            scenarios = apply_appearance_rank(
+                scenarios,
+                bundle,
+                weight=config.classical_guidance.appearance_rank_weight,
+                as_of=proof_at,
+                market_at=request.as_of,
+                live=live_evidence,
+            )
         qualified, _ = weight_scenarios(
             scenarios, config.scoring.temperature, max(1, len(scenarios))
         )
         displayed = qualified[: request.top_k or config.analysis.top_k]
+        leading_wave2_expansions = 0
+        if (
+            classical
+            and displayed
+            and budget is not None
+            and "G16" not in config.classical_guidance.disabled
+        ):
+            before = budget.expansions
+            displayed = attach_leading_wave2_evidence(
+                displayed,
+                bundle,
+                zigzags,
+                proof_at,
+                budget,
+                interval_cache,
+                evidence_gaps,
+            )
+            leading_wave2_expansions = budget.expansions - before
+        if classical and displayed:
+            estimator = DegreeEstimator(bundle, live=live_evidence)
+            estimates = {}
+
+            def estimate(key: str):
+                points = by_key[key].points
+                endpoints = points[0], points[-1]
+                if endpoints not in estimates:
+                    estimates[endpoints] = estimator.estimate(*endpoints, proof_at)
+                return estimates[endpoints]
+
+            enriched = []
+            character_tape = WaveCharacterTape(bundle, indicators)
+            for scenario in displayed:
+                scenario = scenario.model_copy(
+                    update={
+                        "degree_estimate": estimate(scenario.scenario_id),
+                        "parent_options": tuple(
+                            option.model_copy(
+                                update={"parent_degree_estimate": estimate(option.parent_key)}
+                            )
+                            if option.status == "VERIFIED"
+                            else option
+                            for option in scenario.parent_options
+                        ),
+                    }
+                )
+                guidance = build_classical_guidance(
+                    scenario,
+                    bundle,
+                    as_of=proof_at,
+                    disabled=config.classical_guidance.disabled,
+                    live=live_evidence,
+                    market_at=request.as_of,
+                    character_tape=character_tape,
+                )
+                updates = {"classical_guidance": guidance}
+                if scenario.pattern_type == "TRIANGLE" and scenario.stage == "COMPLETE":
+                    projection = project_completed_triangle(
+                        guidance,
+                        bars,
+                        bundle.provenance.price_coordinate_id,
+                        proof_at,
+                        bundle.instrument.tick_size,
+                        request.timeframe,
+                    )
+                    projections[scenario.scenario_id] = projection
+                    updates.update(
+                        next_leg_bias=projection.advance_direction,
+                        conditions=tuple(item.condition for item in projection.conditions),
+                        target_zones=projection.zones,
+                        projected_path=projection.path,
+                    )
+                enriched.append(scenario.model_copy(update=updates))
+            displayed = tuple(enriched)
+            qualified = displayed + qualified[len(displayed) :]
+        impulse_details, eligible_details = (
+            retain_impulse_details(
+                qualified,
+                len(displayed),
+                bundle,
+                as_of=proof_at,
+                market_at=request.as_of,
+                live=live_evidence,
+                include_g17="G17" not in config.classical_guidance.disabled,
+            )
+            if classical and len(qualified) > len(displayed)
+            else ((), 0)
+        )
+        compound_stages, eligible_stages = (
+            retain_compound_stages(qualified) if classical else ((), 0)
+        )
         omitted = max(0, 1 - sum(s.relative_weight for s in displayed)) if qualified else 0
         warnings.extend(
             f"PARENT_CONTEXT_PROVISIONAL: {scenario.scenario_id} "
-            f"{parent_links[scenario.scenario_id].reason}"
+            + (
+                parent_options[scenario.scenario_id][0].reason
+                if classical
+                else parent_links[scenario.scenario_id].reason
+            )
             for scenario in displayed
             if scenario.parent_context == "PROVISIONAL"
         )
@@ -541,7 +1034,7 @@ class AnalysisService:
         )
         if budget and budget.truncated:
             status = "SEARCH_LIMITED"
-        if gaps and not request.allow_gaps:
+        if bad_range is not None or (gaps and not request.allow_gaps):
             status = "INSUFFICIENT_DATA"
         if stale:
             status = "STALE_DATA"
@@ -554,6 +1047,43 @@ class AnalysisService:
                 ambiguity = "LOW"
         diagnostics = SearchDiagnostics(
             expansions=budget.expansions if budget else 0,
+            geometry_expansions=geometry_expansions if classical else None,
+            compound_outlines_deferred=deferred_compounds,
+            root_paths_deferred=budget.root_paths_deferred - initial_deferred
+            if classical and budget
+            else None,
+            root_paths_resumed=budget.root_paths_resumed - initial_resumed
+            if classical and budget
+            else None,
+            root_dead_ends=budget.root_dead_ends - initial_dead_ends
+            if classical and budget
+            else None,
+            orthodox_backbones_reused=budget.orthodox_backbones_reused - initial_shared_backbones
+            if classical and budget
+            else None,
+            root_frontier_stop=budget.root_frontier_stop if classical and budget else None,
+            proof_expansions=(budget.expansions - at_geometry_end + early_expansions)
+            if classical and budget
+            else None,
+            frontier_proof_expansions=early_expansions if frontier is not None else None,
+            leading_wave2_proof_expansions=leading_wave2_expansions,
+            frontier_proof_attempts=frontier.attempted if frontier is not None else None,
+            frontier_proofs_reused=frontier.reused if frontier is not None else None,
+            interval_rule_cache_hits=budget.interval_rule_cache_hits - initial_rule_hits
+            if classical and budget
+            else None,
+            interval_grammar_cache_hits=budget.interval_grammar_cache_hits - initial_grammar_hits
+            if classical and budget
+            else None,
+            interval_stop_cache_hits=budget.interval_stop_cache_hits - initial_stop_hits
+            if classical and budget
+            else None,
+            mandatory_capacity_stops=budget.mandatory_capacity_stops - initial_capacity_stops
+            if classical and budget
+            else None,
+            anchor_unreachable_branches=budget.anchor_pruned - initial_anchor_pruned
+            if classical and budget
+            else None,
             pruned=budget.pruned if budget else 0,
             search_truncated=budget.truncated if budget else False,
             cache_hits=budget.cache_hits if advanced and budget else 0,
@@ -567,11 +1097,12 @@ class AnalysisService:
             pivot_counts={
                 str(scale): len(zz.confirmed)
                 for scale, zz in zip(config.analysis.scales, zigzags, strict=True)
-            },
+            }
+            if bad_range is None
+            else {},
+            zigzag_ambiguities=ambiguity_rows,
         )
-        engine_profile = (
-            "/hierarchical_v1" if config.analysis.engine_profile == "hierarchical_v1" else ""
-        )
+        engine_profile = f"/{config.analysis.engine_profile}" if advanced else ""
         result = AnalysisResult(
             run_id=uuid4().hex,
             result_digest="",
@@ -582,6 +1113,7 @@ class AnalysisService:
             instrument=bundle.instrument,
             timeframe=request.timeframe,
             as_of=request.as_of,
+            evidence_as_of=request.evidence_as_of if live_evidence else None,
             market_asof=bars[-1].session_date,
             analyzed_at=datetime.now(UTC),
             mode=request.mode,
@@ -592,7 +1124,23 @@ class AnalysisService:
             price_coordinate_id=bundle.provenance.price_coordinate_id,
             feed=bundle.provenance.feed,
             adjustment=bundle.provenance.adjustment,
+            observation_scope=WaveObservationScope(
+                timeframe=request.timeframe,
+                purpose=observation_purpose(request.timeframe),
+                start_at=bundle.raw_bars[0].start_at,
+                end_at=bundle.raw_bars[-1].end_at,
+                last_session=bundle.raw_bars[-1].session_date,
+                bar_count=len(bars),
+                first_raw_bar_id=bundle.raw_bars[0].bar_id,
+                last_raw_bar_id=bundle.raw_bars[-1].bar_id,
+            )
+            if classical
+            else None,
             scenarios=displayed,
+            impulse_details=impulse_details,
+            impulse_details_eligible=eligible_details,
+            compound_stage_details=compound_stages,
+            compound_stages_eligible=eligible_stages,
             omitted_weight=omitted,
             diagnostics=diagnostics,
             warnings=tuple(warnings),

@@ -1,7 +1,7 @@
 """Fixed-horizon outcomes on the exchange calendar and the issuance price basis."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -12,7 +12,13 @@ from elliottwaver.data.resample import weekly_bars
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import EventSpec, condition_hit
 from elliottwaver.schemas.market import Bar, FactorPoint, MarketDataBundle
-from elliottwaver.schemas.outlook import OutlookCase, OutlookPeriod
+from elliottwaver.schemas.outlook import (
+    OutlookCase,
+    OutlookCondition,
+    OutlookConditionAudit,
+    OutlookConditionObservation,
+    OutlookPeriod,
+)
 from elliottwaver.schemas.wave import PriceZone, WaveScenario
 from elliottwaver.timeframes import minutes
 
@@ -26,6 +32,7 @@ class Outcome:
     bar_id: str | None = None
     start_at: datetime | None = None
     end_at: datetime | None = None
+    condition_audit: OutlookConditionAudit | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +50,7 @@ class OutcomeWindow:
     mismatch_indices: frozenset[int] = frozenset()
     incomplete_indices: frozenset[int] = frozenset()
     source_bar_ids: tuple[str | None, ...] = ()
+    unverified_range_indices: frozenset[int] = frozenset()
 
     def close_bar(self, horizon: int) -> Bar | None:
         if 0 < horizon <= len(self.dates):
@@ -194,38 +202,62 @@ def outlook_window(
     issuance_factors: tuple[FactorPoint, ...] | None = None,
     outcome_as_of: date | datetime | None = None,
     price_scale: float = 1.0,
+    audit_conditions: bool = False,
+    require_actual_receipt: bool = False,
 ) -> OutcomeWindow:
     """Observe only available bars in the sessions frozen by the issuing brief."""
     selected = tuple(periods[:horizon])
     dates = tuple(period.end_session for period in selected)
     period_sessions = tuple(period.sessions for period in selected)
-    cutoff = bundle.as_of
+    receipt_cutoff = bundle.as_of
     if isinstance(outcome_as_of, datetime):
-        cutoff = min(cutoff, outcome_as_of)
+        receipt_cutoff = outcome_as_of
     elif outcome_as_of is not None:
         next_day = datetime.combine(
             outcome_as_of + timedelta(days=1), time.min, ZoneInfo(bundle.instrument.timezone)
         )
-        cutoff = min(cutoff, next_day - timedelta(microseconds=1))
+        receipt_cutoff = next_day - timedelta(microseconds=1)
+    cutoff = min(bundle.as_of, receipt_cutoff)
     weekly = bundle.timeframe == "1w"
     qfq = bundle.provenance.adjustment == "basis_date_qfq"
-    if weekly:
-        daily = bundle.raw_daily_context if qfq else bundle.daily_context
-    else:
-        daily = bundle.raw_bars if qfq else bundle.bars
-    observed = max(
-        (
-            bar.session_date
-            for bar in daily or bundle.bars
-            if bar.is_final and bar.usable_at <= cutoff
-        ),
-        default=decision,
+    analyzed_daily = bundle.daily_context if weekly else bundle.bars
+    raw_daily = bundle.raw_daily_context if weekly else bundle.raw_bars
+    daily = raw_daily if qfq else analyzed_daily
+    daily_pairs = (
+        {bar.session_date: (bar, raw) for bar, raw in zip(analyzed_daily, raw_daily, strict=True)}
+        if audit_conditions or require_actual_receipt
+        else {}
     )
+
+    def available(bar: Bar, pair: tuple[Bar, Bar] | None = None) -> datetime | None:
+        if not (audit_conditions or require_actual_receipt):
+            return bar.usable_at if bar.is_final and bar.usable_at <= cutoff else None
+        pair = pair or daily_pairs.get(bar.session_date)
+        if pair is None or not all(row.is_final for row in pair):
+            return None
+        nominal = max(row.usable_at for row in pair)
+        if nominal > cutoff:
+            return None
+        if not require_actual_receipt:
+            return nominal
+        receipt = max(nominal, *(row.observed_at for row in pair))
+        return receipt if receipt <= receipt_cutoff else None
+
+    observed_dates = (
+        (bar.session_date for bar in daily if available(bar) is not None)
+        if not weekly or daily
+        else (
+            bar.session_date
+            for bar, raw in zip(bundle.bars, bundle.raw_bars, strict=True)
+            if available(bar, (bar, raw)) is not None
+        )
+    )
+    observed = max(observed_dates, default=decision)
     expected = {day for period in selected for day in period.sessions}
     eligible = tuple(
-        bar
+        bar.model_copy(update={"available_at": ready}) if ready > bar.usable_at else bar
         for bar in daily
-        if bar.session_date in expected and bar.is_final and bar.usable_at <= cutoff
+        if bar.session_date in expected and (ready := available(bar)) is not None
     )
     if qfq and eligible:
         factors = bundle.factors
@@ -262,6 +294,8 @@ def outlook_window(
         declared_weeks.setdefault(day.isocalendar()[:2], []).append(day)
     bars: list[Bar | None] = []
     closing: list[Bar | None] = []
+    source_ids: list[str | None] = []
+    unverified_ranges: set[int] = set()
     mismatches = set()
     for period in selected:
         day = period.end_session
@@ -272,6 +306,7 @@ def outlook_window(
             mismatches.add(day)
             bars.append(None)
             closing.append(None)
+            source_ids.append(None)
             continue
         close_bar = by_date.get(day)
         closing.append(close_bar)
@@ -281,6 +316,22 @@ def outlook_window(
             bars.append(aggregates[0] if aggregates else None)
         else:
             bars.append(close_bar)
+        if not audit_conditions or bars[-1] is None:
+            source_ids.append(None)
+        elif weekly:
+            raw_week = weekly_bars(
+                tuple(daily_pairs[d][1] for d in period.sessions),
+                period.sessions,
+            )
+            source_ids.append(raw_week[0].bar_id if raw_week else None)
+        else:
+            source_ids.append(daily_pairs[day][1].bar_id)
+        if (
+            audit_conditions
+            and bars[-1] is not None
+            and any(row.range_source != "OHLC" for d in period.sessions for row in daily_pairs[d])
+        ):
+            unverified_ranges.add(len(bars) - 1)
     return OutcomeWindow(
         dates,
         tuple(bars),
@@ -288,6 +339,20 @@ def outlook_window(
         tuple(closing),
         period_sessions,
         frozenset(mismatches),
+        period_starts=tuple(period.start_at for period in selected) if audit_conditions else (),
+        period_ends=tuple(period.end_at for period in selected) if audit_conditions else (),
+        mismatch_indices=frozenset(i for i, day in enumerate(dates) if day in mismatches)
+        if audit_conditions
+        else frozenset(),
+        incomplete_indices=frozenset(
+            i
+            for i, (day, bar) in enumerate(zip(dates, bars, strict=True))
+            if day <= observed and bar is None and day not in mismatches
+        )
+        if audit_conditions
+        else frozenset(),
+        source_bar_ids=tuple(source_ids) if audit_conditions else (),
+        unverified_range_indices=frozenset(unverified_ranges),
     )
 
 
@@ -322,6 +387,7 @@ def intraday_outlook_window(
     observed = []
     eligible = []
     source_ids = {}
+    unverified_starts = set()
     for bar, raw in zip(bundle.bars, bundle.raw_bars, strict=True):
         available = max(bar.usable_at, raw.usable_at)
         if not bar.is_final or not raw.is_final or available > bar_cutoff:
@@ -335,6 +401,8 @@ def intraday_outlook_window(
             selected_bar = raw if qfq else bar
             eligible.append(selected_bar.model_copy(update={"available_at": available}))
             source_ids[bar.start_at] = raw.bar_id
+            if bar.range_source != "OHLC" or raw.range_source != "OHLC":
+                unverified_starts.add(bar.start_at)
     observed_through = max((bar.session_date for bar, _ in observed), default=decision)
     observed_at = max((available for _, available in observed), default=None)
     observed_end = max((bar.end_at for bar, _ in observed), default=None)
@@ -414,6 +482,9 @@ def intraday_outlook_window(
         mismatch_indices=frozenset(mismatch_indices),
         incomplete_indices=frozenset(incomplete_indices),
         source_bar_ids=tuple(source_ids.get(start) for start in starts),
+        unverified_range_indices=frozenset(
+            i for i, start in enumerate(starts) if start in unverified_starts
+        ),
     )
 
 
@@ -465,30 +536,97 @@ def first_touch(
     return Outcome("EXPIRED", window.dates[horizon - 1])
 
 
-def _outlook_stop(case: OutlookCase, bar: Bar) -> tuple[str | None, tuple[str, ...]]:
-    hits = [
-        item
-        for item in case.conditions
-        if item.role in {"INVALIDATION", "STAGE_EXIT"} and condition_hit(item.condition, bar)
-    ]
-    if not hits:
-        return None, ()
-    # A hard invalidation dominates a stage exit when both trigger on the same bar.
-    status = (
-        "INVALIDATED_FIRST"
-        if any(item.role == "INVALIDATION" for item in hits)
-        else "STAGE_EXIT_FIRST"
+_STOPS = frozenset({"INVALIDATION", "STAGE_EXIT"})
+
+
+def _typed_hit(item: OutlookCondition, window: OutcomeWindow, index: int, bar: Bar) -> bool | None:
+    level = item.condition
+    # Provider daily envelopes may start at midnight and finish after the
+    # exchange closes. Eligibility uses the frozen trading period instead.
+    opened = window.period_starts[index] if window.period_starts else bar.start_at
+    closed = window.period_ends[index] if window.period_ends else bar.end_at
+    if closed <= level.active_from:
+        return False
+    if level.side != "CLOSE" and (
+        opened < level.active_from or not _verified_range(window, index, bar)
+    ):
+        # Neither a partial interval nor an imputed high/low establishes
+        # whether the condition was first touched while active.
+        return None
+    return condition_hit(level, bar)
+
+
+def _verified_range(window: OutcomeWindow, index: int, bar: Bar) -> bool:
+    return bar.range_source == "OHLC" and index not in window.unverified_range_indices
+
+
+def _outlook_gates(
+    case: OutlookCase, window: OutcomeWindow, index: int, bar: Bar, *, check_advance: bool
+) -> tuple[str | None, tuple[OutlookCondition, ...], tuple[OutlookCondition, ...]]:
+    typed = case.condition_audit_version is not None
+    stops = []
+    advances = []
+    for item in case.conditions:
+        if item.role not in _STOPS and not (check_advance and item.role == "ADVANCE"):
+            continue
+        hit = _typed_hit(item, window, index, bar) if typed else condition_hit(item.condition, bar)
+        if hit is None:
+            return "INCOMPLETE_DATA", (), ()
+        if hit:
+            (advances if item.role == "ADVANCE" else stops).append(item)
+    roles = {item.role for item in stops}
+    if typed and roles == _STOPS:
+        stop = "AMBIGUOUS_SAME_BAR"
+    elif "INVALIDATION" in roles:
+        stop = "INVALIDATED_FIRST"
+    elif "STAGE_EXIT" in roles:
+        stop = "STAGE_EXIT_FIRST"
+    else:
+        stop = None
+    return stop, tuple(stops), tuple(advances)
+
+
+def _source_bar_id(window: OutcomeWindow, index: int, bar: Bar) -> str | None:
+    return window.source_bar_ids[index] if window.source_bar_ids else bar.bar_id
+
+
+def _condition_observation(
+    item: OutlookCondition, window: OutcomeWindow, horizon: int
+) -> OutlookConditionObservation:
+    eligible = False
+    observable = item.condition.active_from
+    for index, bar in enumerate(window.bars[:horizon]):
+        if window.period_ends and window.period_ends[index] <= item.condition.active_from:
+            continue
+        day = window.dates[index]
+        if bar is None:
+            return OutlookConditionObservation(
+                frozen=item, status=window.missing_index(index).status, session=day
+            )
+        hit = _typed_hit(item, window, index, bar)
+        if hit is None or _source_bar_id(window, index, bar) is None:
+            return OutlookConditionObservation(frozen=item, status="INCOMPLETE_DATA", session=day)
+        eligible |= bar.end_at > item.condition.active_from
+        observable = max(observable, bar.usable_at)
+        if hit:
+            return OutlookConditionObservation(
+                frozen=item,
+                status="TRIGGERED",
+                session=day,
+                bar_id=_source_bar_id(window, index, bar),
+                start_at=bar.start_at,
+                end_at=bar.end_at,
+                observable_at=observable,
+                observed_price=getattr(bar, item.condition.side.lower()),
+            )
+    if len(window.bars) < horizon:
+        return OutlookConditionObservation(frozen=item, status="RIGHT_CENSORED")
+    return OutlookConditionObservation(
+        frozen=item,
+        status="NOT_TOUCHED" if eligible else "NOT_ACTIVE",
+        session=window.dates[horizon - 1],
+        observable_at=observable if eligible else None,
     )
-    return status, tuple(item.condition.reason for item in hits)
-
-
-def _outlook_advance(case: OutlookCase, bar: Bar) -> tuple[bool, tuple[str, ...]]:
-    hits = [
-        item
-        for item in case.conditions
-        if item.role == "ADVANCE" and condition_hit(item.condition, bar)
-    ]
-    return bool(hits), tuple(item.condition.reason for item in hits)
 
 
 def _bar_outcome(
@@ -497,14 +635,20 @@ def _bar_outcome(
     index: int,
     bar: Bar,
     evidence: tuple[str, ...] = (),
+    *,
+    conditions: tuple[OutlookCondition, ...] = (),
+    typed: bool = False,
 ) -> Outcome:
     return Outcome(
         status,
         window.dates[index],
-        evidence=evidence,
-        bar_id=window.source_bar_ids[index] if window.source_bar_ids else bar.bar_id,
+        evidence=tuple(item.condition.reason for item in conditions) + evidence,
+        bar_id=_source_bar_id(window, index, bar),
         start_at=bar.start_at,
         end_at=bar.end_at,
+        condition_audit=OutlookConditionAudit(decision_bar_conditions=conditions)
+        if typed
+        else None,
     )
 
 
@@ -513,10 +657,40 @@ def evaluate_outlook_event(
     case: OutlookCase,
     window: OutcomeWindow,
 ) -> Outcome:
-    """Evaluate the new card-level advance and target events."""
+    """Settle the event and retain each typed condition even when no event is defined."""
+    outcome = (
+        Outcome("PRICE_BASIS_UNVERIFIED")
+        if case.condition_audit_version is not None and window.price_basis_unverified
+        else _evaluate_outlook_event(spec, case, window)
+    )
+    if case.condition_audit_version is None:
+        return outcome
+    return replace(
+        outcome,
+        condition_audit=OutlookConditionAudit(
+            available_bar_ids=tuple(
+                _source_bar_id(window, index, bar) if bar is not None else None
+                for index, bar in enumerate(window.bars[: spec.horizon])
+            ),
+            first_touches=tuple(
+                _condition_observation(item, window, spec.horizon) for item in case.conditions
+            ),
+            decision_bar_conditions=(
+                outcome.condition_audit.decision_bar_conditions if outcome.condition_audit else ()
+            ),
+        ),
+    )
+
+
+def _evaluate_outlook_event(
+    spec: EventSpec,
+    case: OutlookCase,
+    window: OutcomeWindow,
+) -> Outcome:
     issued = next((event for event in case.events if event.event_id == spec.event_id), None)
     if issued is not None and issued.state == "UNDEFINED":
         return Outcome("UNDEFINED_EVENT", evidence=(issued.reason,) if issued.reason else ())
+    typed = case.condition_audit_version is not None
     if spec.evaluator == "advance_first":
         if not any(item.role == "ADVANCE" for item in case.conditions):
             return Outcome("UNDEFINED_EVENT")
@@ -525,16 +699,18 @@ def evaluate_outlook_event(
         for index, bar in enumerate(window.bars[: spec.horizon]):
             if bar is None:
                 return window.missing_index(index)
-            stop, stop_evidence = _outlook_stop(case, bar)
-            advance, advance_evidence = _outlook_advance(case, bar)
-            if stop and advance:
-                return _bar_outcome(
-                    "AMBIGUOUS_SAME_BAR", window, index, bar, stop_evidence + advance_evidence
+            if typed and _source_bar_id(window, index, bar) is None:
+                return Outcome("INCOMPLETE_DATA", window.dates[index])
+            stop, stops, advances = _outlook_gates(case, window, index, bar, check_advance=True)
+            if stop or advances:
+                status = (
+                    "AMBIGUOUS_SAME_BAR"
+                    if stop not in {None, "INCOMPLETE_DATA"} and advances
+                    else stop or "CONFIRMED_FIRST"
                 )
-            if stop:
-                return _bar_outcome(stop, window, index, bar, stop_evidence)
-            if advance:
-                return _bar_outcome("CONFIRMED_FIRST", window, index, bar, advance_evidence)
+                return _bar_outcome(
+                    status, window, index, bar, conditions=stops + advances, typed=typed
+                )
         return _outlook_expiry(window, spec)
     if spec.evaluator == "target_first":
         if case.target is None or not any(
@@ -550,35 +726,59 @@ def evaluate_outlook_event(
         for index, bar in enumerate(window.bars[: spec.horizon]):
             if bar is None:
                 return window.missing_index(index)
-            stop, stop_evidence = _outlook_stop(case, bar)
-            advance, advance_evidence = _outlook_advance(case, bar)
+            if typed and _source_bar_id(window, index, bar) is None:
+                return Outcome("INCOMPLETE_DATA", window.dates[index])
+            stop, stops, advances = _outlook_gates(case, window, index, bar, check_advance=waiting)
+            if stop == "INCOMPLETE_DATA" or (
+                typed and not _verified_range(window, index, bar) and (not waiting or advances)
+            ):
+                return _bar_outcome("INCOMPLETE_DATA", window, index, bar, typed=typed)
             hit = target_hit(
                 case.target,
                 case.target_direction if case.target_direction != "UNKNOWN" else "UP",
                 bar,
             )
             if waiting:
-                if stop and advance:
+                if stop and advances:
                     return _bar_outcome(
-                        "AMBIGUOUS_SAME_BAR", window, index, bar, stop_evidence + advance_evidence
+                        "AMBIGUOUS_SAME_BAR",
+                        window,
+                        index,
+                        bar,
+                        conditions=stops + advances,
+                        typed=typed,
                     )
                 if stop:
-                    return _bar_outcome(stop, window, index, bar, stop_evidence)
-                if advance and hit:
+                    return _bar_outcome(stop, window, index, bar, conditions=stops, typed=typed)
+                if advances and hit:
                     return _bar_outcome(
-                        "AMBIGUOUS_SAME_BAR", window, index, bar, advance_evidence + target_evidence
+                        "AMBIGUOUS_SAME_BAR",
+                        window,
+                        index,
+                        bar,
+                        target_evidence,
+                        conditions=advances,
+                        typed=typed,
                     )
-                if advance:
+                if advances:
                     waiting = False
                 continue
             if stop and hit:
                 return _bar_outcome(
-                    "AMBIGUOUS_SAME_BAR", window, index, bar, stop_evidence + target_evidence
+                    "AMBIGUOUS_SAME_BAR",
+                    window,
+                    index,
+                    bar,
+                    target_evidence,
+                    conditions=stops,
+                    typed=typed,
                 )
             if stop:
-                return _bar_outcome(stop, window, index, bar, stop_evidence)
+                return _bar_outcome(stop, window, index, bar, conditions=stops, typed=typed)
             if hit:
-                return _bar_outcome("TARGET_FIRST", window, index, bar, target_evidence)
+                return _bar_outcome(
+                    "TARGET_FIRST", window, index, bar, target_evidence, typed=typed
+                )
         return _outlook_expiry(window, spec)
     return Outcome("UNDEFINED_EVENT")
 

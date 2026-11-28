@@ -6,9 +6,14 @@ from datetime import datetime
 
 from elliottwaver.engine.matcher import Candidate
 from elliottwaver.engine.rules import wave5_length_cap
+from elliottwaver.schemas.classical_guidance import ClassicalGuidance
 from elliottwaver.schemas.market import Bar
 from elliottwaver.schemas.outlook import ConditionRole, OutlookCondition
 from elliottwaver.schemas.wave import LevelCondition, PriceZone, ProjectedPoint
+
+BaseProjection = tuple[
+    tuple[LevelCondition, ...], tuple[PriceZone, ...], tuple[ProjectedPoint, ...]
+]
 
 
 def project(
@@ -19,7 +24,9 @@ def project(
     as_of: datetime,
     tick: float,
     timeframe: str = "1d",
-) -> tuple[tuple[LevelCondition, ...], tuple[PriceZone, ...], tuple[ProjectedPoint, ...]]:
+    *,
+    exact_percentages: bool = False,
+) -> BaseProjection:
     points = candidate.points
     p = [x.price for x in points]
     s = candidate.direction
@@ -84,7 +91,7 @@ def project(
                         "跌向镜像的浪4边界结束当前浪5阶段",
                         inclusive=False,
                     )
-                cap = wave5_length_cap(p, s)
+                cap = wave5_length_cap(p, s, exact_percentages=exact_percentages)
                 if cap is not None:
                     condition(
                         "INVALIDATION", cap, s > 0, "越界后按百分比计算浪3最短", inclusive=False
@@ -124,6 +131,12 @@ def project(
                 condition("CONFIRMATION", boundary, s > 0, "平台C进入A端点附近")
         target_floor = p[1] - s * 0.25 * a
         targets = [(p[2] + s * r * a, "fibonacci_extension") for r in (1.0, 1.618)]
+    elif candidate.template.name == "WXYXZ" or any(
+        rule.rule_id == "COMPOUND_COMPONENT_SUBDIVISION" for rule in candidate.rules
+    ):
+        # An unproved component cannot borrow invalidations or targets from a
+        # single zigzag or from the legacy endpoint-only double-zigzag heuristic.
+        pass
     elif candidate.template.name == "WXY":
         w = abs(p[1] - p[0])
         if candidate.stage == "X_DEVELOPING":
@@ -141,7 +154,14 @@ def project(
         a = abs(p[1] - p[0])
         origin = p[2]
         if candidate.stage == "B_DEVELOPING":
-            condition("INVALIDATION", p[0], s < 0, "锯齿B不可完全回撤A")
+            exact_touch_allowed = any(rule.rule_id == "ZIGZAG_B_ORIGIN" for rule in candidate.rules)
+            condition(
+                "INVALIDATION",
+                p[0],
+                s < 0,
+                "锯齿B不得越过A起点" if exact_touch_allowed else "锯齿B不可完全回撤A",
+                inclusive=not exact_touch_allowed,
+            )
         else:
             condition("INVALIDATION", p[2], s < 0, "越过已确认B终点否定当前C阶段", inclusive=False)
         if s * (p[1] - current) > tick:
@@ -219,6 +239,110 @@ class Projection:
     advance_direction: str
     advance_pending: bool = False
     stop_hit: bool = False
+    max_event_bars: int | None = None
+
+
+def project_completed_triangle(
+    guidance: ClassicalGuidance | None,
+    bars: Sequence[Bar],
+    coordinate_id: str,
+    as_of: datetime,
+    tick: float,
+    timeframe: str,
+) -> Projection:
+    """Project from accumulated evidence, never from the current bar alone."""
+    empty = Projection((), (), (), None, "UNKNOWN", "UNKNOWN")
+    observation = guidance.triangle_thrust if guidance is not None else None
+    if observation is None or (
+        observation.known_at > as_of
+        or observation.parent_relation_key is not None
+        or observation.coordinate_id != coordinate_id
+        or not bars
+        or observation.observed_through_bar >= len(bars)
+    ):
+        return empty
+    if observation.state in {"STAGE_EXIT", "AMBIGUOUS"}:
+        return Projection((), (), (), None, "UNKNOWN", "UNKNOWN", stop_hit=True)
+    if observation.state not in {
+        "WAITING_BREAKOUT",
+        "ACTIVE",
+        "REFERENCE_TOUCHED",
+        "EXTENSION_POSSIBLE",
+    }:
+        return empty
+    pending = observation.state == "WAITING_BREAKOUT"
+    advance = observation.direction == "UP"
+    current_reference = observation.state in {"WAITING_BREAKOUT", "ACTIVE"}
+    end = observation.observed_through_bar
+    size = observation.expires_after_bar - end - 1
+    if size <= 0:
+        return Projection((), (), (), None, "UNKNOWN", observation.direction, max_event_bars=0)
+    stop = OutlookCondition(
+        role="STAGE_EXIT",
+        condition=_condition(
+            "STAGE_EXIT",
+            observation.anchor.price,
+            not advance,
+            "反向越过三角形 E 端点，结束短推观察",
+            as_of=as_of,
+            coordinate_id=coordinate_id,
+        ),
+        source_index=int(pending),
+    )
+    conditions = (stop,)
+    if pending:
+        edge = observation.current_rail_price
+        sign = 1 if advance else -1
+        if (
+            edge is None
+            or min(
+                sign * (edge - observation.anchor.price),
+                sign * (observation.reference_price - edge),
+            )
+            < tick
+        ):
+            return empty
+        activation = _condition(
+            "CONFIRMATION",
+            edge,
+            advance,
+            "沿父浪方向越过本次冻结的 B–D 轨参考价",
+            as_of=as_of,
+            coordinate_id=coordinate_id,
+        ).model_copy(update={"side": "CLOSE"})
+        conditions = (OutlookCondition(role="ADVANCE", condition=activation, source_index=0), stop)
+    zones = ()
+    path = ()
+    if current_reference:
+        zones = (
+            PriceZone(
+                low=observation.reference_price,
+                high=observation.reference_price,
+                label="浪4三角形短推参考",
+                methods=("triangle_wave4_thrust",),
+                independent_method_count=1,
+            ),
+        )
+        path = (
+            ProjectedPoint(
+                label="三角形短推?",
+                target_price=observation.reference_price,
+                min_bars=1,
+                reference_bars=min(8, size),
+                max_bars=size,
+                timeframe=timeframe,
+            ),
+        )
+    return Projection(
+        conditions,
+        zones,
+        path,
+        None,
+        "UNKNOWN",
+        observation.direction,
+        advance_pending=pending,
+        max_event_bars=size,
+    )
 
 
 def active_wave_label(candidate: Candidate) -> str | None:
@@ -320,10 +444,13 @@ def _outlook_conditions(
         and candidate.stage != "B_DEVELOPING"
         and s * (p[2] - p[0]) < -tick
     ):
-        kept = [item for item in kept if "平台C" not in item.reason]
+        # The developing C base projection contains only the B boundary and
+        # the ordinary C confirmation. Neither is an outlook gate here.
+        kept = [item for item in kept if item.kind == "STAGE_EXIT"]
         suppress_targets = True
     if candidate.template.name == "TRIANGLE":
-        kept = [item for item in kept if "三角形" not in item.reason]
+        # The developing triangle's base exit is replaced with the typed gate.
+        kept = []
         kept.append(
             _condition(
                 "STAGE_EXIT",
@@ -395,9 +522,42 @@ def project_with_gates(
     tick: float,
     timeframe: str = "1d",
     variant: str | None = None,
+    *,
+    exact_percentages: bool = False,
 ) -> Projection:
     """Return the existing projection plus typed condition roles for the outlook."""
-    conditions, zones, path = project(candidate, bars, atr, coordinate_id, as_of, tick, timeframe)
+    return gate_projection(
+        candidate,
+        bars,
+        coordinate_id,
+        as_of,
+        tick,
+        project(
+            candidate,
+            bars,
+            atr,
+            coordinate_id,
+            as_of,
+            tick,
+            timeframe,
+            exact_percentages=exact_percentages,
+        ),
+        variant=variant,
+    )
+
+
+def gate_projection(
+    candidate: Candidate,
+    bars: Sequence[Bar],
+    coordinate_id: str,
+    as_of: datetime,
+    tick: float,
+    base: BaseProjection,
+    *,
+    variant: str | None = None,
+) -> Projection:
+    """Use the same base levels for the scenario and the typed outlook."""
+    conditions, zones, path = base
     current = bars[-1].close
     all_conditions, suppress_targets = _outlook_conditions(
         candidate, conditions, as_of, coordinate_id, tick
@@ -412,14 +572,9 @@ def project_with_gates(
         for condition in all_conditions
     )
     if variant == "DOUBLE_THREE":
-        gated = tuple(
-            item
-            for item in gated
-            if not any(
-                marker in item.condition.reason
-                for marker in ("双锯齿", "W终点", "X不可触及", "X端点")
-            )
-        )
+        if candidate.template.name == "WXY" and candidate.stage != "COMPLETE":
+            # Developing legacy WXY levels describe only a double zigzag.
+            gated = ()
         zones = ()
     if suppress_targets:
         zones = ()

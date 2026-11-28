@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from elliottwaver.errors import InputError
+from elliottwaver.schemas.classical_guidance import GuidelineId
 from elliottwaver.schemas.index_plan import IndexSizingInput
 from elliottwaver.timeframes import Timeframe, normalize_timeframe
 from elliottwaver.util import digest
@@ -20,7 +21,7 @@ class Section(BaseModel):
 
 class AnalysisConfig(Section):
     timeframe: Timeframe = "1d"
-    engine_profile: Literal["classic_v4", "hierarchical_v1"] = "classic_v4"
+    engine_profile: Literal["classic_v4", "hierarchical_v1", "classical_v1"] = "classic_v4"
     top_k: int = Field(3, ge=1, le=20)
     history_years: int = Field(5, ge=1, le=20)
     min_anchor_bars: int = Field(60, ge=6)
@@ -52,6 +53,9 @@ class SearchConfig(Section):
     max_expansions: int = Field(50000, ge=1, le=1000000)
     max_bridge_intervals: int = Field(5, ge=1, le=21)
     max_subwave_depth: int = Field(0, ge=0, le=2)
+    classical_max_candidates: int = Field(6000, ge=1, le=50000)
+    classical_max_exact_parent_links: int = Field(24000, ge=1, le=200000)
+    classical_interval_cache_weight: int = Field(40000, ge=0, le=400000)
 
     @field_validator("max_bridge_intervals")
     @classmethod
@@ -70,6 +74,16 @@ class ScoringConfig(Section):
     unclear_below: float = Field(45, ge=0, le=100)
     min_coverage: float = Field(0.70, ge=0, le=1)
     temperature: float = Field(12, gt=0)
+
+
+class ClassicalGuidanceConfig(Section):
+    disabled: tuple[GuidelineId, ...] = ()
+    appearance_rank_weight: float = Field(0, ge=0, le=5, exclude_if=lambda value: value == 0)
+
+    @field_validator("disabled")
+    @classmethod
+    def stable_clause_order(cls, value: tuple[GuidelineId, ...]) -> tuple[GuidelineId, ...]:
+        return tuple(sorted(set(value)))
 
 
 class DataConfig(Section):
@@ -159,6 +173,7 @@ class Settings(BaseSettings):
     analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     scoring: ScoringConfig = Field(default_factory=ScoringConfig)
+    classical_guidance: ClassicalGuidanceConfig = Field(default_factory=ClassicalGuidanceConfig)
     data: DataConfig = Field(default_factory=DataConfig)
     index_guidance: IndexGuidanceConfig = Field(default_factory=IndexGuidanceConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
@@ -167,15 +182,25 @@ class Settings(BaseSettings):
     @property
     def computation_hash(self) -> str:
         analysis = self.analysis.model_dump()
+        search = self.search.model_dump()
         # The classic profile must keep the exact 0.2.1 configuration identity.
         if self.analysis.engine_profile == "classic_v4":
             analysis.pop("engine_profile", None)
+        if self.analysis.engine_profile != "classical_v1":
+            search = {
+                key: value for key, value in search.items() if not key.startswith("classical_")
+            }
         return digest(
             {
                 "schema_version": self.schema_version,
                 "analysis": analysis,
-                "search": self.search,
+                "search": search,
                 "scoring": self.scoring,
+                **(
+                    {"classical_guidance": self.classical_guidance}
+                    if self.analysis.engine_profile == "classical_v1"
+                    else {}
+                ),
             }
         )
 

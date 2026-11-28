@@ -7,10 +7,29 @@ import tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from elliottwaver.engine.classical_guidance import channel_price
 from elliottwaver.engine.indicators import calculate
 from elliottwaver.errors import ExportError
 from elliottwaver.schemas.market import MarketDataBundle
 from elliottwaver.schemas.wave import AnalysisResult
+from elliottwaver.visualization.brief_text import (
+    alternation_lines,
+    appearance_lines,
+    candidate_title,
+    classical_channel_lines,
+    compound_stage_lines,
+    correction_ratio_lines,
+    degree_text,
+    guideline_target_lines,
+    impulse_detail_sections,
+    impulse_detail_summary,
+    retracement_lines,
+    triangle_thrust_lines,
+    wave_character_lines,
+    wave_multiple_lines,
+    wave_timing_lines,
+    zigzag_ambiguity_lines,
+)
 
 PLOTLY_RENDER_VERSION = "plotly-v2"
 
@@ -19,6 +38,73 @@ def bar_label(bar, result):
     if result.timeframe.endswith("m"):
         return bar.start_at.astimezone(ZoneInfo(result.instrument.timezone)).strftime("%m-%d %H:%M")
     return str(bar.session_date)
+
+
+def _chart_scenario_title(scenario):
+    if scenario.structure is not None and scenario.structure.version == "classical_structure_v1":
+        return f"{candidate_title(scenario)} · {degree_text(scenario)}"
+    return scenario.stage
+
+
+def guideline_traces(scenario, bars):
+    """Sample archived lines on the same ordinal price chart in both renderers."""
+    evidence = scenario.classical_guidance
+    if not evidence:
+        return
+    occupied = set()
+    for channel in evidence.channels:
+        start = max(channel.left.bar_index, channel.right.bar_index)
+        if channel.parallel is not None:
+            start = max(start, channel.parallel.bar_index)
+        if channel.phase_start is not None:
+            start = max(start, channel.phase_start.bar_index)
+        start = next(
+            (
+                index
+                for index in range(start, len(bars))
+                if bars[index].usable_at >= channel.known_at
+            ),
+            len(bars),
+        )
+        # Lines with identical anchors/geometry need only one trace, even if
+        # another reference leg asks to draw the same baseline again.
+        for parallel in (False, True) if channel.parallel else (False,):
+            key = (
+                channel.axis,
+                channel.left.bar_id,
+                channel.right.bar_id,
+                channel.parallel.bar_id if parallel else None,
+                start,
+            )
+            if key in occupied:
+                continue
+            occupied.add(key)
+            data = [
+                (index, channel_price(channel, index, parallel=parallel))
+                for index in range(start, len(bars))
+            ]
+            data = [(index, price) for index, price in data if price is not None]
+            if not data:
+                continue
+            positions, prices = zip(*data, strict=True)
+            label = (
+                f"{channel.clause} {channel.role} "
+                f"{'半对数' if channel.axis == 'LOG' else '线性'}"
+                f"{' 平行轨' if parallel else ''}"
+            )
+            yield label, positions, prices, channel.known_at
+
+
+def guideline_apices(scenario, *, last: int, future: float, cutoff):
+    evidence = scenario.classical_guidance
+    if evidence is not None:
+        yield from (
+            apex
+            for apex in evidence.triangle_apices
+            if apex.observed_through_bar == last
+            and apex.known_at <= cutoff
+            and last < apex.bar_index <= future
+        )
 
 
 def build_plotly(result: AnalysisResult, bundle: MarketDataBundle):
@@ -38,22 +124,37 @@ def build_plotly(result: AnalysisResult, bundle: MarketDataBundle):
     fig = make_subplots(
         rows=3, cols=1, shared_xaxes=True, row_heights=[0.65, 0.15, 0.20], vertical_spacing=0.035
     )
+    trusted = [
+        i
+        for i, (bar, raw) in enumerate(zip(bars, bundle.raw_bars, strict=True))
+        if bar.range_source == raw.range_source == "OHLC"
+    ]
     fig.add_trace(
         go.Candlestick(
-            x=x,
-            open=[b.open for b in bars],
-            high=[b.high for b in bars],
-            low=[b.low for b in bars],
-            close=[b.close for b in bars],
+            x=trusted,
+            open=[bars[i].open for i in trusted],
+            high=[bars[i].high for i in trusted],
+            low=[bars[i].low for i in trusted],
+            close=[bars[i].close for i in trusted],
             name="OHLC",
             text=[
                 f"{bar_label(b, result)} · {b.start_at.isoformat()} → {b.end_at.isoformat()}"
-                for b in bars
+                for i in trusted
+                for b in (bars[i],)
             ],
         ),
         row=1,
         col=1,
     )
+    if len(trusted) != len(bars):
+        missing = sorted(set(x) - set(trusted))
+        fig.add_trace(
+            go.Scatter(
+                x=missing, y=[bars[i].close for i in missing], name="Close only", mode="markers"
+            ),
+            row=1,
+            col=1,
+        )
     fig.add_trace(
         go.Bar(x=x, y=[b.volume for b in bars], name="Volume", marker_color="#8295b1"), row=2, col=1
     )
@@ -76,7 +177,7 @@ def build_plotly(result: AnalysisResult, bundle: MarketDataBundle):
                 customdata=[[str(w.pivot.extreme_at), str(w.pivot.confirmed_at)] for w in waves],
                 hovertemplate="%{text}<br>extreme=%{customdata[0]}<br>confirmed=%{customdata[1]}<extra></extra>",
                 visible=i == 0,
-                name=scenario.stage,
+                name=_chart_scenario_title(scenario),
             ),
             row=1,
             col=1,
@@ -105,6 +206,43 @@ def build_plotly(result: AnalysisResult, bundle: MarketDataBundle):
                     mode="lines+markers",
                     line={"dash": "dot", "color": "#4ab58c"},
                     name="Conditional reference path",
+                    visible=i == 0,
+                ),
+                row=1,
+                col=1,
+            )
+            indices.append(len(fig.data) - 1)
+        for label, px, py, known in guideline_traces(scenario, bars):
+            fig.add_trace(
+                go.Scatter(
+                    x=px,
+                    y=py,
+                    mode="lines+markers" if len(px) == 1 else "lines",
+                    name=label,
+                    line={"color": "#9b7dba", "dash": "dot", "width": 1},
+                    meta=known.isoformat(),
+                    hovertemplate="%{y:.2f}<br>可见 %{meta}<extra></extra>",
+                    visible=i == 0,
+                ),
+                row=1,
+                col=1,
+            )
+            indices.append(len(fig.data) - 1)
+        for apex in guideline_apices(
+            scenario,
+            last=len(bars) - 1,
+            future=future,
+            cutoff=result.evidence_as_of or result.as_of,
+        ):
+            fig.add_trace(
+                go.Scatter(
+                    x=[apex.bar_index],
+                    y=[apex.price],
+                    mode="markers",
+                    marker={"color": "#9b7dba", "size": 10, "symbol": "diamond-open"},
+                    meta=apex.known_at.isoformat(),
+                    name=f"G11 轨交点 ({apex.price_axis})",
+                    hovertemplate="栏位 %{x:.2f}<br>几何价 %{y:.2f}<br>可见 %{meta}<extra></extra>",
                     visible=i == 0,
                 ),
                 row=1,
@@ -148,7 +286,7 @@ def build_plotly(result: AnalysisResult, bundle: MarketDataBundle):
     for scenario, group, shapes in zip(result.scenarios, trace_groups, shape_groups, strict=True):
         buttons.append(
             dict(
-                label=f"{scenario.stage} | quality {scenario.score.quality_score:.0f}",
+                label=f"{_chart_scenario_title(scenario)} | quality {scenario.score.quality_score:.0f}",
                 method="update",
                 args=[
                     {"visible": [i < base_count or i in group for i in range(len(fig.data))]},
@@ -202,6 +340,10 @@ def svg_chart(result: AnalysisResult, bundle: MarketDataBundle, scenario_index=0
     for i in range(first, len(bars)):
         bar = bars[i]
         color = "#27896e" if bar.close >= bar.open else "#c55864"
+        if bar.range_source != "OHLC" or bundle.raw_bars[i].range_source != "OHLC":
+            axes[0].scatter(i, bar.close, color="#777777", s=10)
+            axes[1].bar(i, bar.volume, color="#777777", width=0.7)
+            continue
         axes[0].vlines(i, bar.low, bar.high, color=color, linewidth=0.8)
         axes[0].add_patch(
             Rectangle(
@@ -241,6 +383,15 @@ def svg_chart(result: AnalysisResult, bundle: MarketDataBundle, scenario_index=0
             "--o",
             color="#b98137",
         )
+        for _label, px, py, _known in guideline_traces(scenario, bars):
+            axes[0].plot(
+                px,
+                py,
+                color="#9b7dba",
+                linestyle=":",
+                linewidth=1,
+                marker="." if len(px) == 1 else None,
+            )
         for condition in scenario.conditions:
             axes[0].axhline(
                 condition.price,
@@ -260,6 +411,20 @@ def svg_chart(result: AnalysisResult, bundle: MarketDataBundle, scenario_index=0
                 [result.latest_price, point.target_price],
                 ":",
                 color="#379e78",
+            )
+        for apex in guideline_apices(
+            scenario,
+            last=len(bars) - 1,
+            future=future,
+            cutoff=result.evidence_as_of or result.as_of,
+        ):
+            axes[0].scatter(
+                [apex.bar_index],
+                [apex.price],
+                marker="D",
+                facecolors="none",
+                edgecolors="#9b7dba",
+                gid=f"g11-apex-{apex.price_axis.lower()}",
             )
     for axis in axes:
         axis.grid(alpha=0.15)
@@ -282,8 +447,85 @@ def svg_chart(result: AnalysisResult, bundle: MarketDataBundle, scenario_index=0
 
 
 def render_html(result: AnalysisResult, bundle: MarketDataBundle, renderer="plotly") -> str:
+    notice = ""
+    if evidence := zigzag_ambiguity_lines(result):
+        details = "".join(f"<li>{html.escape(line)}</li>" for line in evidence)
+        notice = f"<details><summary>同根双向歧义</summary><ul>{details}</ul></details>\n"
+    if stages := compound_stage_lines(result):
+        details = "".join(f"<li>{html.escape(line)}</li>" for line in stages)
+        notice += f"<details><summary>复合调整阶段</summary><ul>{details}</ul></details>\n"
+    if summary := impulse_detail_summary(result):
+        notice += f"<p>{html.escape(summary)}</p>\n"
+        for title, items in impulse_detail_sections(result):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in items)
+            notice += (
+                f"<details><summary>{html.escape(title)}</summary><ul>{details}</ul></details>\n"
+            )
+    for scenario in result.scenarios:
+        title = html.escape(candidate_title(scenario))
+        if retracements := retracement_lines(scenario.classical_guidance):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in retracements)
+            notice += (
+                f"<details><summary>{title} · 回撤区域参考</summary><ul>{details}</ul></details>\n"
+            )
+        if alternation := alternation_lines(scenario.classical_guidance):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in alternation)
+            notice += (
+                f"<details><summary>{title} · 交替观察</summary><ul>{details}</ul></details>\n"
+            )
+        if appearance := appearance_lines(
+            scenario.classical_guidance, scenario.score.appearance_rank_bonus
+        ):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in appearance)
+            notice += (
+                f"<details><summary>{title} · 浪级协调性</summary><ul>{details}</ul></details>\n"
+            )
+        if evidence := guideline_target_lines(scenario.classical_guidance) + correction_ratio_lines(
+            scenario.classical_guidance
+        ):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in evidence)
+            notice += (
+                f"<details><summary>{title} · 条件比例参考</summary><ul>{details}</ul></details>\n"
+            )
+        if scenario.classical_guidance and (
+            multiples := wave_multiple_lines(scenario.classical_guidance.multiples)
+        ):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in multiples)
+            notice += f"<details><summary>{title} · 已完结浪段比例对照</summary><ul>{details}</ul></details>\n"
+        if evidence := classical_channel_lines(
+            scenario.classical_guidance, result.instrument.canonical_symbol
+        ):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in evidence)
+            notice += (
+                f"<details><summary>{title} · 越轨观察</summary><ul>{details}</ul></details>\n"
+            )
+        if thrust := triangle_thrust_lines(
+            scenario.classical_guidance, result.instrument.canonical_symbol
+        ):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in thrust)
+            notice += (
+                f"<details><summary>{title} · 短推观察</summary><ul>{details}</ul></details>\n"
+            )
+        if timing := wave_timing_lines(
+            scenario.classical_guidance, result.instrument.canonical_symbol
+        ):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in timing)
+            notice += (
+                f"<details><summary>{title} · 时间观察</summary><ul>{details}</ul></details>\n"
+            )
+        if character := wave_character_lines(
+            scenario.classical_guidance, result.instrument.canonical_symbol
+        ):
+            details = "".join(f"<li>{html.escape(line)}</li>" for line in character)
+            notice += (
+                f"<details><summary>{title} · 浪位观察</summary><ul>{details}</ul></details>\n"
+            )
     if renderer == "plotly":
-        return build_plotly(result, bundle).to_html(include_plotlyjs=True, full_html=True)
+        chart = build_plotly(result, bundle).to_html(include_plotlyjs=True, full_html=True)
+        if not notice:
+            return chart
+        body, tail, end = chart.rpartition("</body>")
+        return body + notice + tail + end if tail else chart + notice
     choices, panels = [], []
     count = max(1, len(result.scenarios))
     for i in range(count):
@@ -298,6 +540,6 @@ def render_html(result: AnalysisResult, bundle: MarketDataBundle, renderer="plot
 <style>body{{font:15px system-ui;margin:24px;background:#f7f9fb;color:#1c3046}}.panel{{overflow:auto}}svg{{width:100%;height:auto}}select{{padding:10px}}code{{overflow-wrap:anywhere}}</style>
 <h1>{html.escape(result.instrument.canonical_symbol)} · {html.escape(bundle.provenance.provider)}</h1>
 <p>周期 {result.timeframe} · 行情截至 {result.market_asof} · {html.escape(result.feed)} · {html.escape(result.adjustment)} · {html.escape(result.mode)} · 决策截止 {result.as_of.isoformat()}。候选权重不是成功概率。</p>
-<select aria-label="切换剧本" onchange="document.querySelectorAll('.panel').forEach((p,i)=>p.style.display=i==this.value?'block':'none')">{"".join(choices)}</select>
+{notice}<select aria-label="切换剧本" onchange="document.querySelectorAll('.panel').forEach((p,i)=>p.style.display=i==this.value?'block':'none')">{"".join(choices)}</select>
 <label>缩放 <input aria-label="图表缩放" type="range" min="100" max="300" value="100" oninput="document.querySelectorAll('svg').forEach(s=>s.style.width=this.value+'%')"></label>
 {"".join(panels)}<p>输入快照：<code>{result.input_snapshot_id}</code></p></html>"""

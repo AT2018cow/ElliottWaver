@@ -1,0 +1,13 @@
+{
+  "purpose": "Pre-registered candidate day-use evidence. No candidate output used for selection. No formal holdout slots.",
+  "cases": [
+    {"id": "cn-trend", "slot": "cn_daily/1d/2026-05-25/session_close", "scope": "normal", "reason": "Largest positive raw 20-close return over covered CN non-holdout daily slots with 200 or more preceding bars (32.3501%)."},
+    {"id": "cn-drop", "slot": "cn_daily/1d/2025-10-10/session_close", "scope": "normal", "reason": "Largest negative raw close-to-close return over the same CN pool (-5.6141%)."},
+    {"id": "us-sideways", "slot": "us_daily/1d/2025-11-14/session_close", "scope": "normal", "reason": "Lowest raw 20-close directional efficiency over covered US non-holdout daily slots with 200 or more preceding bars (0.001352)."},
+    {"id": "cn-weekly", "slot": "cn_daily/1w/2025-10-10/week_close", "scope": "normal", "reason": "First registered completed CN week. Check the last original daily bar and derived weekly bar separately."},
+    {"id": "us-weekly", "slot": "us_daily/1w/2026-05-29/week_close", "scope": "normal", "reason": "Latest covered non-holdout US week and most preceding full weeks (79). Keep the earlier X03 unclear report."},
+    {"id": "cn-intraday", "slot": "cn_intraday/15m/2026-09-01/close_minus_1", "scope": "normal", "reason": "First covered non-holdout CN close-minus-one slot and explicit preceding 60m alignment test."},
+    {"id": "us-intraday", "slot": "us_intraday/15m/2026-10-02/close_minus_1", "scope": "normal", "reason": "Maximum available bars in a covered non-holdout US intraday slot (649). Keep the earlier X03 short-background report."},
+    {"id": "ndx-known-gap", "scope": "gap", "registration": "elliott-wave-prefix-cases-v1.json#natural_gap", "reason": "Independent NDX Yahoo source with six known missing child intervals. Must retain the signal and disclose loss of proof."}
+  ]
+}

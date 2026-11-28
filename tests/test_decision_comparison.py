@@ -1,18 +1,26 @@
 from datetime import timedelta
 
-from elliottwaver.brief import build_brief, compare_decisions
+import pytest
+
+from elliottwaver.brief import _difference, build_brief, compare_decisions
 from elliottwaver.config import Settings
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.schemas.market import AnalysisRequest
-from elliottwaver.schemas.wave import LevelCondition, WaveStructure
+from elliottwaver.schemas.wave import (
+    LevelCondition,
+    StructureLeg,
+    StructureNode,
+    StructurePoint,
+    WaveStructure,
+)
 
 
-def _run(*, advanced=True):
-    bundle = demo_bundle("AAPL")
+def _run(*, advanced=True, symbol="AAPL"):
+    bundle = demo_bundle(symbol)
     decision = bundle.bars[-30]
     run = build_brief(
         AnalysisRequest(
-            symbol="AAPL",
+            symbol=symbol,
             as_of=decision.usable_at,
             end=decision.session_date,
         ),
@@ -89,6 +97,118 @@ def test_history_reports_verified_depth_gain_at_the_same_subwave_status():
     assert comparison.events[0]["current_verified_depth"] == 1
 
 
+def _classical_card(run, *, key, variant=None, child_variant=None, different_end=False):
+    scenario = run.result.scenarios[0]
+    pivots = tuple(item.pivot for item in scenario.completed_waves)
+    assert len(pivots) >= 2
+    points = tuple(
+        StructurePoint(
+            point_id=f"p-{i}",
+            pivot=p,
+            bar_id=p.extreme_bar_id,
+            price_coordinate_id=run.brief.price_coordinate_id,
+        )
+        for i, p in enumerate(pivots)
+    )
+    root = StructureNode(
+        node_id="root",
+        pattern_type="FLAT",
+        variant=variant,
+        timeframe="1d",
+        direction="UP",
+        stage="COMPLETE",
+        points=points,
+        status="VERIFIED",
+        child_links=(
+            StructureLeg(
+                wave_label="A",
+                left_id=points[0].point_id,
+                right_id=points[-1].point_id,
+                child_node_id="a",
+                status="VERIFIED",
+            ),
+        ),
+    )
+    child_points = (
+        points
+        if not different_end
+        else (*points[:-1], points[-1].model_copy(update={"bar_id": "different-source-endpoint"}))
+    )
+    child = StructureNode(
+        node_id="a",
+        pattern_type="DIAGONAL",
+        variant=child_variant,
+        timeframe="1d",
+        direction="UP",
+        stage="COMPLETE",
+        points=child_points,
+        status="VERIFIED",
+    )
+    structure = WaveStructure(
+        version="classical_structure_v1", root_id="root", nodes=(root, child), status="VERIFIED"
+    )
+    return run.brief.cards[0].model_copy(
+        update={
+            "structure": structure,
+            "variant": variant,
+            "count_key": "same-raw-ends",
+            "structure_key": key,
+        }
+    )
+
+
+@pytest.mark.parametrize("schema", ["1.3", "1.4"])
+def test_classical_index_history_prefers_genuine_new_proof_over_an_equal_prior_alternate(schema):
+    bundle, _, run = _run(symbol="SPX")
+    initial = _classical_card(run, key="outer")
+    proven = _classical_card(run, key="proved", child_variant="CONTRACTING_DIAGONAL")
+    prior = run.brief.model_copy(
+        update={
+            "schema_version": schema,
+            "engine_version": "dev/classical_v1",
+            "cards": (initial, proven.model_copy(update={"role": "ALTERNATE"})),
+        }
+    )
+    now = prior.model_copy(update={"cards": (proven,)})
+    result = compare_decisions(prior, now, previous_source=bundle, current_source=bundle)
+    assert now.rich_comparison
+    assert result.change == result.structure_change == "EVIDENCE_CHANGED"
+    assert result.events[0]["first_difference"] == "classical_witness"
+
+
+@pytest.mark.parametrize("difference", ["subtype", "subwave_partition"])
+def test_past_alternate_promotion_is_not_downgraded_to_more_evidence(difference):
+    bundle, _, run = _run()
+    initial = _classical_card(run, key="old", variant="REGULAR_FLAT")
+    other = _classical_card(
+        run,
+        key="actual-alternative",
+        variant="EXPANDED_FLAT" if difference == "subtype" else "REGULAR_FLAT",
+        different_end=difference == "subwave_partition",
+    )
+    prior = run.brief.model_copy(
+        update={"schema_version": "1.3", "engine_version": "dev/classical_v1", "cards": (initial,)}
+    )
+    now = prior.model_copy(update={"cards": (other,)})
+    result = compare_decisions(prior, now, previous_source=bundle, current_source=bundle)
+    assert result.change == "COUNT_CHANGED" and result.events[0]["first_difference"] == difference
+    prior = prior.model_copy(
+        update={"cards": (initial, other.model_copy(update={"role": "ALTERNATE"}))}
+    )
+    promoted = compare_decisions(prior, now, previous_source=bundle, current_source=bundle)
+    assert promoted.change == "ALTERNATE_PROMOTED" and promoted.events[0]["alternate_promoted"]
+
+
+def test_alternative_card_does_not_describe_distinct_proven_subdivision_as_same_count():
+    _, _, run = _run()
+    current = run.result.scenarios[0]
+    a = _classical_card(run, key="a").structure
+    b = _classical_card(run, key="b", different_end=True).structure
+    first = current.model_copy(update={"structure": a})
+    second = current.model_copy(update={"structure": b})
+    assert _difference(first, second) == "正统端点相同，已证子浪不同"
+
+
 def test_search_limited_is_reported_as_an_input_independent_change():
     bundle, _decision, run = _run()
     current = run.brief.model_copy(update={"status": "SEARCH_LIMITED"})
@@ -97,6 +217,30 @@ def test_search_limited_is_reported_as_an_input_independent_change():
     )
     assert comparison.change == "SEARCH_LIMITED"
     assert "预算截断" in comparison.reason
+
+
+def test_consecutive_classical_budget_stops_do_not_certify_a_recount():
+    bundle, _, run = _run(symbol="SPX")
+    a = _classical_card(run, key="old", variant="REGULAR_FLAT")
+    b = _classical_card(run, key="new", variant="EXPANDED_FLAT")
+    prior = run.brief.model_copy(
+        update={"engine_version": "dev/classical_v1", "status": "SEARCH_LIMITED", "cards": (a,)}
+    )
+    latest = prior.model_copy(update={"cards": (b,)})
+    comparison = compare_decisions(prior, latest, previous_source=bundle, current_source=bundle)
+    assert comparison.change == "SEARCH_LIMITED"
+    assert comparison.structure_change == "COUNT_CHANGED"
+
+
+def test_classical_structure_key_migration_does_not_invent_new_proof():
+    bundle, _, run = _run(symbol="SPX")
+    old = _classical_card(run, key="old-encoding", variant="REGULAR_FLAT")
+    new = old.model_copy(update={"structure_key": "new-encoding"})
+    prior = run.brief.model_copy(update={"engine_version": "old/classical_v1", "cards": (old,)})
+    latest = prior.model_copy(update={"engine_version": "new/classical_v1", "cards": (new,)})
+    result = compare_decisions(prior, latest, previous_source=bundle, current_source=bundle)
+    assert result.change == "CONFIG_CHANGED"
+    assert result.structure_change == "SAME_COUNT"
 
 
 def test_hard_invalidation_replays_the_condition_and_bar():

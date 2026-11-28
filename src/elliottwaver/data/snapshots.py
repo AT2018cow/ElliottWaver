@@ -98,7 +98,12 @@ class SnapshotStore:
                 metadata = bundle.model_dump(mode="json", exclude=set(SERIES_FIELDS))
                 atomic_write(staging / "metadata.json", canonical_json(metadata))
                 for field in SERIES_FIELDS:
-                    records = [bar.model_dump() for bar in getattr(bundle, field)]
+                    series = getattr(bundle, field)
+                    records = [bar.model_dump() for bar in series]
+                    if any("range_source" in row for row in records):
+                        # Arrow otherwise infers columns from the first row only.
+                        for record, bar in zip(records, series, strict=True):
+                            record["range_source"] = bar.range_source
                     pq.write_table(pa.Table.from_pylist(records), staging / f"{field}.parquet")
                 hashes = {
                     path.name: hashlib.sha256(path.read_bytes()).hexdigest()

@@ -28,7 +28,7 @@ from elliottwaver.schemas.index_context import (
     IntradayVolume,
 )
 from elliottwaver.schemas.index_plan import IndexPlan
-from elliottwaver.schemas.market import MarketDataBundle
+from elliottwaver.schemas.market import WICK_UNVERIFIED, MarketDataBundle
 from elliottwaver.util import digest
 
 METHODS = ("TOUCH", "CLOSE", "RETEST")
@@ -39,6 +39,27 @@ class ParentIssuance:
     digest: str
     visible_at: datetime
     daily: MarketDataBundle
+    plan_digest: str | None = None
+
+
+def intraday_transition_id(
+    plan: IndexPlan, method: str, status: str, raw_id: str | None, *, identity: str | None = None
+) -> str:
+    return digest(
+        [
+            plan.mode,
+            plan.plan_id,
+            plan.revision,
+            identity or digest(plan),
+            method,
+            status,
+            None
+            if status == "TRIGGERED"
+            and plan.intraday_policy
+            and method == plan.intraday_policy.method
+            else raw_id,
+        ]
+    )[:24]
 
 
 def _input(
@@ -101,7 +122,8 @@ def verify_price_basis(
     daily = origin.daily
     underlying = daily.instrument
     if (
-        daily.snapshot_id != plan.input_snapshot_id
+        (origin.plan_digest is not None and origin.plan_digest != digest(plan))
+        or daily.snapshot_id != plan.input_snapshot_id
         or daily.timeframe != "1d"
         or underlying.canonical_symbol != plan.symbol
         or child.instrument.canonical_symbol != plan.symbol
@@ -126,17 +148,18 @@ def verify_price_basis(
     # Require two overlapping, completely observed sessions on both feeds.
     daily_bars = {
         raw.session_date: raw
-        for _, raw in available_pairs(daily.bars, daily.raw_bars, plan.decision_at)
+        for bar, raw in available_pairs(daily.bars, daily.raw_bars, plan.decision_at)
+        if bar.range_source == raw.range_source == "OHLC"
     }
     live = plan.mode == "LIVE"
     upper = observed_cutoff or child.as_of
     child_pairs = {
         raw.start_at: (raw, bar)
         for bar, raw in available_pairs(child.bars, child.raw_bars, child.as_of)
-        if bar_available(bar, raw, live) <= upper
+        if bar.range_source == raw.range_source == "OHLC" and bar_available(bar, raw, live) <= upper
     }
     child_bars = {start: raw for start, (raw, _) in child_pairs.items()}
-    if not child_bars:
+    if not child_bars or not daily_bars:
         return "PRICE_BASIS_UNVERIFIED", (), None
     try:
         first = max(min(daily_bars), min(bar.session_date for bar in child_bars.values()))
@@ -189,7 +212,18 @@ def _check_track(
         parent_visible_at=origin.visible_at,
         deadline=plan.activation_deadline,
         threshold=plan.trigger.price,
+        plan_digest=digest(plan),
     )
+    if origin.plan_digest is not None and origin.plan_digest != base["plan_digest"]:
+        return IntradayTrack(
+            horizon=plan.horizon,
+            status="PARENT_RECEIPT_UNAVAILABLE",
+            plan_id=plan.plan_id,
+            revision=plan.revision,
+            plan_digest=base["plan_digest"],
+            deadline=plan.activation_deadline,
+            threshold=plan.trigger.price,
+        )
     if policy is None:
         return IntradayTrack(status="POLICY_NOT_FROZEN", **base)
     base["selected_method"] = policy.method
@@ -247,6 +281,10 @@ def _check_track(
                 stopped = True
                 break
             bar, raw = item
+            if bar.range_source != "OHLC" or raw.range_source != "OHLC":
+                quality = WICK_UNVERIFIED
+                stopped = True
+                break
             prefix_at = max(prefix_at, bar_available(bar, raw, live))
             if prefix_at > plan.activation_deadline:
                 stopped = True
@@ -273,6 +311,7 @@ def _check_track(
                 break
             with_background = any(
                 h.session_date == bar.session_date
+                and h.range_source == original.range_source == "OHLC"
                 and bar_available(h, original, live) <= prefix_at
                 and h.end_at <= bar.end_at
                 and prefix_at - h.end_at <= timedelta(minutes=policy.background_max_age_minutes)
@@ -298,19 +337,9 @@ def _check_track(
                         bar_end_at=bar.end_at,
                         observable_at=prefix_at,
                         price=threshold if method == "TOUCH" else bar.close,
-                        transition_id=digest(
-                            [
-                                plan.mode,
-                                plan.plan_id,
-                                plan.revision,
-                                digest(plan),
-                                method,
-                                status,
-                                None
-                                if status == "TRIGGERED" and method == policy.method
-                                else raw.bar_id,
-                            ]
-                        )[:24],
+                        transition_id=intraday_transition_id(
+                            plan, method, status, raw.bar_id, identity=base["plan_digest"]
+                        ),
                     )
             elif touches:
                 quality = "BACKGROUND_60M_NOT_READY"
@@ -331,7 +360,7 @@ def _check_track(
         "AMBIGUOUS"
         if match is not None and match.status == "AMBIGUOUS"
         else quality
-        if quality in {"PARENT_INVALIDATED", "MISSING_15M_SLOT"}
+        if quality in {"PARENT_INVALIDATED", "MISSING_15M_SLOT", WICK_UNVERIFIED}
         else "PARENT_EXPIRED"
         if ready > plan.activation_deadline
         else idle_quality
@@ -374,10 +403,11 @@ def build_intraday_tracking(
         if plan is None:
             tracks.append(IntradayTrack(horizon=horizon, status="NO_DAILY_PLAN"))
             continue
-        origin = issuances.get(plan.plan_id)
+        identity = digest(plan)
+        origin = issuances.get(identity) or issuances.get(plan.plan_id)
         if track.observation.state not in WAIT_STATES or track.observation.quality != "OK":
             status = "PARENT_INACTIVE"
-        elif origin is None:
+        elif origin is None or (origin.plan_digest is not None and origin.plan_digest != identity):
             status = "PARENT_RECEIPT_UNAVAILABLE"
         else:
             evidence[("1d", origin.daily.snapshot_id)] = _input(origin.daily, live=live)
@@ -389,6 +419,7 @@ def build_intraday_tracking(
                 status=status,
                 plan_id=plan.plan_id,
                 revision=plan.revision,
+                plan_digest=identity,
                 deadline=plan.activation_deadline,
                 threshold=plan.trigger.price,
             )
@@ -399,7 +430,7 @@ def build_intraday_tracking(
         selected_method=applicable or policy.intraday_trigger,
         policy_hash=digest(
             [
-                "index-15m-v1",
+                "index-15m-v2-exact-plan",
                 [track.plan.intraday_policy if track.plan else None for track in latest.values()],
                 policy.volume_history_sessions,
                 policy.min_volume_sessions,

@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from typing import Literal
 
@@ -7,6 +8,8 @@ from elliottwaver.timeframes import Timeframe, normalize_timeframe
 from elliottwaver.util import digest
 
 Market = Literal["CN", "US"]
+PriceRangeSource = Literal["OHLC", "CLOSE_ONLY", "COMPONENT_EXTREMA", "AGGREGATED_UNVERIFIED"]
+WICK_UNVERIFIED = "UNVERIFIED_OHLC_RANGE"
 
 
 class Contract(BaseModel):
@@ -66,6 +69,7 @@ class Bar(Contract):
     observed_at: AwareDatetime
     is_final: bool = True
     source_revision: str = ""
+    range_source: PriceRangeSource = Field("OHLC", exclude_if=lambda value: value == "OHLC")
 
     @field_validator("start_at", "end_at", "available_at", "observed_at")
     @classmethod
@@ -80,6 +84,8 @@ class Bar(Contract):
             raise ValueError("bar availability cannot precede the end of its interval")
         if not self.low <= min(self.open, self.close) <= max(self.open, self.close) <= self.high:
             raise ValueError("inconsistent OHLC ordering")
+        if self.range_source == "CLOSE_ONLY" and not self.low == self.high == self.close:
+            raise ValueError("close-only bars cannot declare an observed interval range")
         return self
 
     @property
@@ -89,6 +95,11 @@ class Bar(Contract):
     @property
     def usable_at(self) -> datetime:
         return max(self.end_at, self.available_at or self.end_at)
+
+
+def aggregate_range_source(bars: Sequence[Bar]) -> PriceRangeSource:
+    """Time aggregation preserves real ranges only over observed child OHLC."""
+    return "AGGREGATED_UNVERIFIED" if any(b.range_source != "OHLC" for b in bars) else "OHLC"
 
 
 class FactorPoint(Contract):
@@ -214,10 +225,12 @@ class MarketDataBundle(Contract):
 class AnalysisRequest(Contract):
     symbol: str
     as_of: AwareDatetime
+    evidence_as_of: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     timeframe: Timeframe = "1d"
     mode: Literal["LIVE", "FROZEN_DATA_REPLAY", "POINT_IN_TIME_REPLAY"] = "LIVE"
     start: date | None = None
     end: date | None = None
+    bar_end_at: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     anchor: date | None = None
     anchor_at: AwareDatetime | None = None
     feed: Literal["sip", "iex"] | None = None
@@ -229,6 +242,11 @@ class AnalysisRequest(Contract):
     @classmethod
     def utc_asof(cls, value):
         return value.astimezone(UTC)
+
+    @field_validator("bar_end_at", "evidence_as_of")
+    @classmethod
+    def utc_bar_end(cls, value):
+        return value.astimezone(UTC) if value else None
 
     @field_validator("timeframe", mode="before")
     @classmethod
@@ -242,8 +260,14 @@ class AnalysisRequest(Contract):
 
     @model_validator(mode="after")
     def valid_range(self):
+        if self.evidence_as_of is not None and (
+            self.mode != "LIVE" or self.evidence_as_of < self.as_of
+        ):
+            raise ValueError("receipt cutoff is LIVE-only and cannot precede the market cutoff")
         if self.start and self.end and self.start > self.end:
             raise ValueError("start cannot follow end")
+        if self.bar_end_at is not None and self.bar_end_at > self.as_of:
+            raise ValueError("the requested bar interval has not ended at the cutoff")
         anchor_day = self.anchor_at.date() if self.anchor_at else self.anchor
         if self.anchor and self.anchor_at and self.anchor != self.anchor_at.date():
             raise ValueError("anchor date and timestamp disagree")
@@ -252,3 +276,7 @@ class AnalysisRequest(Contract):
         if anchor_day and self.end and anchor_day > self.end:
             raise ValueError("anchor cannot follow end")
         return self
+
+    @property
+    def knowledge_cutoff(self) -> datetime:
+        return self.evidence_as_of or self.as_of

@@ -1,7 +1,10 @@
 """Observable fit and evidence coverage, never a claimed success probability."""
 
 import math
+from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Literal, NamedTuple, cast
 
 import numpy as np
 
@@ -24,7 +27,81 @@ def fibonacci_fit(
     )
 
 
-def score(
+def _volume_mean(bars: Sequence[Bar]) -> float:
+    values = [bar.volume for bar in bars]
+    # Retain the established mean arithmetic for complete native series.
+    if not values:
+        return 0.0
+    return float(np.mean(values)) if all(v > 0 for v in values) else math.nan
+
+
+class ScoringRanges:
+    """Bounded, exact range statistics for one immutable analysis prefix."""
+
+    def __init__(self, bars: tuple[Bar, ...], indicators: Indicators, limit: int = 2048):
+        self.bars = bars
+        self.indicators = indicators
+        self._dif = indicators.dif.copy()
+        self._volume: OrderedDict[tuple[int, int], float] = OrderedDict()
+        self._peaks: OrderedDict[tuple[int, int, int], float] = OrderedDict()
+        self._limit = max(0, limit)
+
+    def _remember(self, cache, key, value):
+        if self._limit:
+            cache[key] = value
+            if len(cache) > self._limit:
+                cache.popitem(last=False)
+        return value
+
+    def mean_volume(self, span: slice) -> float:
+        key = span.start, span.stop
+        if (stored := self._volume.get(key)) is not None:
+            self._volume.move_to_end(key)
+            return stored
+        values = self.bars[span]
+        # Do not substitute prefix subtraction for the original mean. An
+        # ulp can move correction volume through the scored 0.85 boundary.
+        result = _volume_mean(values)
+        return self._remember(self._volume, key, result)
+
+    def peak(self, span: slice, direction: int) -> float:
+        key = span.start, span.stop, direction
+        if (stored := self._peaks.get(key)) is not None:
+            self._peaks.move_to_end(key)
+            return stored
+        return self._remember(self._peaks, key, max(direction * self._dif[span]))
+
+
+class _EvidenceRow(NamedTuple):
+    feature: str
+    group: str
+    weight: float
+    value: float | None
+    fit: float
+    status: Literal["AVAILABLE", "UNAVAILABLE", "NOT_APPLICABLE"]
+    explanation: str
+
+    def materialize(self) -> ScoreEvidence:
+        return ScoreEvidence(**self._asdict())
+
+
+@dataclass(frozen=True, slots=True)
+class ScoreDraft:
+    quality_score: float
+    fit_score: float
+    coverage: float
+    evidence: tuple[_EvidenceRow, ...]
+
+    def materialize(self) -> ScoreBreakdown:
+        return ScoreBreakdown(
+            quality_score=self.quality_score,
+            fit_score=self.fit_score,
+            coverage=self.coverage,
+            evidence=tuple(row.materialize() for row in self.evidence),
+        )
+
+
+def _score(
     candidate: Candidate,
     bars: Sequence[Bar],
     indicators: Indicators,
@@ -32,36 +109,62 @@ def score(
     volume_comparable: bool,
     profile: ScoringProfile = "ew_score_v2",
     subwave_fit: float | None = None,
-) -> ScoreBreakdown:
+    ranges: ScoringRanges | None = None,
+    draft: bool = False,
+    impulse_alternation: bool = True,
+) -> ScoreBreakdown | ScoreDraft:
     if profile not in {"ew_score_v1", "ew_score_v2"}:
         raise ValueError(f"Unsupported scoring profile: {profile}")
     points = candidate.points
     q = [candidate.direction * p.price for p in points]
-    evidence: list[ScoreEvidence] = []
+    evidence: list[ScoreEvidence | _EvidenceRow] = []
+    if ranges is not None and (ranges.bars is not bars or ranges.indicators is not indicators):
+        raise ValueError("scoring ranges do not match the current analysis prefix")
 
     def add(feature, group, weight, value, fit, explanation, *, applicable=True):
         status = (
             "NOT_APPLICABLE" if not applicable else "UNAVAILABLE" if value is None else "AVAILABLE"
         )
-        evidence.append(
-            ScoreEvidence(
-                feature=feature,
-                group=group,
-                weight=weight,
-                value=value,
-                fit=min(1, max(0, fit)),
-                status=status,
-                explanation=explanation,
+        bounded_fit = min(1, max(0, fit))
+        if draft:
+            row = _EvidenceRow(
+                feature, group, float(weight), value, float(bounded_fit), status, explanation
             )
-        )
+            # Rejected candidates still must surface a non-finite calculation.
+            if value is not None and not math.isfinite(value):
+                row.materialize()
+            evidence.append(row)
+        else:
+            evidence.append(
+                ScoreEvidence(
+                    feature=feature,
+                    group=group,
+                    weight=weight,
+                    value=value,
+                    fit=bounded_fit,
+                    status=status,
+                    explanation=explanation,
+                )
+            )
 
     def segment(j: int):
         end = len(bars) - 1 if candidate.developing and j == len(points) - 1 else points[j].index
         return slice(points[j - 1].index + 1, end + 1)
 
     def mean_volume(j: int) -> float:
-        data = bars[segment(j)]
-        return float(np.mean([b.volume for b in data])) if data else 0
+        span = segment(j)
+        if ranges is not None:
+            return ranges.mean_volume(span)
+        data = bars[span]
+        # Classic drafts verify positive source volume. Keep the legacy estimator
+        # unchanged so archived model and replay identities retain their meaning.
+        return float(np.mean([bar.volume for bar in data])) if data else 0.0
+
+    def peak(j: int) -> float:
+        span = segment(j)
+        if ranges is not None:
+            return ranges.peak(span, candidate.direction)
+        return max(candidate.direction * indicators.dif[span])
 
     ratios: list[
         tuple[str, float, tuple[float, ...], float, tuple[float, ...], float | None, str]
@@ -156,8 +259,8 @@ def score(
 
     impulse = impulse_like
     if impulse and len(points) >= 4:
-        p1 = max(candidate.direction * indicators.dif[segment(1)])
-        p3 = max(candidate.direction * indicators.dif[segment(3)])
+        p1 = peak(1)
+        p3 = peak(3)
         fit = float(p3 >= p1)
         add(
             "wave3_momentum",
@@ -168,8 +271,8 @@ def score(
             "截至分析时点浪3的有向DIF峰值与浪1比较",
         )
     if impulse and len(points) >= 6:
-        p3 = max(candidate.direction * indicators.dif[segment(3)])
-        p5 = max(candidate.direction * indicators.dif[segment(5)])
+        p3 = peak(3)
+        p5 = peak(5)
         applicable = q[5] > q[3]
         add(
             "wave5_divergence",
@@ -181,12 +284,15 @@ def score(
             applicable=applicable,
         )
     correction_ratios = []
-    for j in (2, 4):
-        if j < len(points):
-            base = mean_volume(j - 1)
-            if base > 0:
-                correction_ratios.append(mean_volume(j) / base)
-    vr = float(np.mean(correction_ratios)) if correction_ratios and volume_comparable else None
+    if volume_comparable:
+        for j in (2, 4):
+            if j < len(points):
+                base = mean_volume(j - 1)
+                if base > 0 and (ranges is None or math.isfinite(base)):
+                    correction = mean_volume(j)
+                    if ranges is None or math.isfinite(correction):
+                        correction_ratios.append(correction / base)
+    vr = float(np.mean(correction_ratios)) if correction_ratios else None
     add(
         "correction_volume",
         "momentum_volume",
@@ -197,10 +303,20 @@ def score(
     )
 
     if impulse and len(points) >= 5:
-        r2, r4 = (q[1] - q[2]) / l1, (q[3] - q[4]) / (q[3] - q[2])
-        t2, t4 = points[2].index - points[1].index, points[4].index - points[3].index
-        alternate = (r2 > 0.5 and r4 < 0.382 and t4 > t2) or (r4 > 0.5 and r2 < 0.382 and t2 > t4)
-        add("alternation", "guidelines", 10, abs(r2 - r4), float(alternate), "深浅回撤与耗时交替")
+        if ranges is None or (candidate.template.name == "IMPULSE" and impulse_alternation):
+            r2, r4 = (q[1] - q[2]) / l1, (q[3] - q[4]) / (q[3] - q[2])
+            t2, t4 = points[2].index - points[1].index, points[4].index - points[3].index
+            alternate = (r2 > 0.5 and r4 < 0.382 and t4 > t2) or (
+                r4 > 0.5 and r2 < 0.382 and t2 > t4
+            )
+            add(
+                "alternation",
+                "guidelines",
+                10,
+                abs(r2 - r4),
+                float(alternate),
+                "深浅回撤与耗时交替",
+            )
         x1, x2, x3, x4 = [p.index for p in points[1:5]]
         slope = (q[3] - q[1]) / (x3 - x1)
         expected = q[2] + slope * (x4 - x2)
@@ -235,11 +351,60 @@ def score(
     expected = sum(e.weight for e in evidence if e.status != "NOT_APPLICABLE")
     available = sum(e.weight for e in evidence if e.status == "AVAILABLE")
     contribution = sum(e.weight * e.fit for e in evidence if e.status == "AVAILABLE")
+    quality = min(100, 100 * contribution / expected) if expected else 0
+    fit = min(100, 100 * contribution / available) if available else 0
+    coverage = min(1, available / expected) if expected else 0
+    if draft:
+        return ScoreDraft(quality, fit, coverage, tuple(cast(list[_EvidenceRow], evidence)))
     return ScoreBreakdown(
-        quality_score=min(100, 100 * contribution / expected) if expected else 0,
-        fit_score=min(100, 100 * contribution / available) if available else 0,
-        coverage=min(1, available / expected) if expected else 0,
-        evidence=tuple(evidence),
+        quality_score=quality, fit_score=fit, coverage=coverage, evidence=evidence
+    )
+
+
+def score(
+    candidate: Candidate,
+    bars: Sequence[Bar],
+    indicators: Indicators,
+    *,
+    volume_comparable: bool,
+    profile: ScoringProfile = "ew_score_v2",
+    subwave_fit: float | None = None,
+) -> ScoreBreakdown:
+    return cast(
+        ScoreBreakdown,
+        _score(
+            candidate,
+            bars,
+            indicators,
+            volume_comparable=volume_comparable,
+            profile=profile,
+            subwave_fit=subwave_fit,
+        ),
+    )
+
+
+def score_draft(
+    candidate: Candidate,
+    ranges: ScoringRanges,
+    *,
+    volume_comparable: bool,
+    profile: ScoringProfile,
+    subwave_fit: float | None,
+    impulse_alternation: bool = True,
+) -> ScoreDraft:
+    return cast(
+        ScoreDraft,
+        _score(
+            candidate,
+            ranges.bars,
+            ranges.indicators,
+            volume_comparable=volume_comparable,
+            profile=profile,
+            subwave_fit=subwave_fit,
+            ranges=ranges,
+            draft=True,
+            impulse_alternation=impulse_alternation,
+        ),
     )
 
 
@@ -249,12 +414,12 @@ def weight_scenarios(
     if temperature <= 0 or top_k < 1:
         raise ValueError("positive temperature and top_k required")
     ordered = sorted(
-        scenarios, key=lambda s: (-s.score.quality_score, -s.score.coverage, s.scenario_id)
+        scenarios, key=lambda s: (-s.score.ranking_score, -s.score.coverage, s.scenario_id)
     )
     if not ordered:
         return (), 0
-    maximum = ordered[0].score.quality_score
-    values = [math.exp((s.score.quality_score - maximum) / temperature) for s in ordered]
+    maximum = ordered[0].score.ranking_score
+    values = [math.exp((s.score.ranking_score - maximum) / temperature) for s in ordered]
     total = sum(values)
     weighted = [
         s.model_copy(update={"relative_weight": v / total})

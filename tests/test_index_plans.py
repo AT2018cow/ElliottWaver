@@ -13,9 +13,17 @@ from elliottwaver.cli.main import app
 from elliottwaver.config import IndexGuidanceConfig, Settings
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.data.snapshots import SnapshotStore
-from elliottwaver.evaluation.index_plans import TimedOutcome, competing_risks
+from elliottwaver.engine.rules import RUNNING_FLAT_PROOF
+from elliottwaver.evaluation.index_plans import (
+    TimedOutcome,
+    apply_published_cancellation,
+    competing_risks,
+    published_plan_transitions,
+    settle_index_track,
+)
 from elliottwaver.history import HistoryStore
 from elliottwaver.index_guidance import (
+    _initial_transition,
     build_index_guidance,
     confirmation_evidence,
     next_index_price,
@@ -24,10 +32,19 @@ from elliottwaver.index_guidance import (
     size_index_tool,
     target_distance,
 )
+from elliottwaver.schemas.brief import BriefPrevious
 from elliottwaver.schemas.index_plan import IndexSizingInput
 from elliottwaver.schemas.market import AnalysisRequest, Bar, MarketDataBundle
 from elliottwaver.schemas.outlook import OutlookCase, OutlookCondition
-from elliottwaver.schemas.wave import LevelCondition, PriceZone
+from elliottwaver.schemas.wave import (
+    LevelCondition,
+    PriceZone,
+    RuleResult,
+    StructureLeg,
+    StructureNode,
+    StructurePoint,
+    WaveStructure,
+)
 from elliottwaver.util import digest
 from elliottwaver.visualization.brief_formatter import (
     DataError,
@@ -61,10 +78,15 @@ def origin():
     return run
 
 
-def projected(origin, policy=None, *, structure="A", close=98.0):
+def projected(origin, policy=None, *, structure="A", close=98.0, card_updates=None):
     b = origin.brief
     card = b.cards[0].model_copy(
-        update={"structure_key": structure, "next_leg_bias": "UP", "target_zones": (TARGET,)}
+        update={
+            "structure_key": structure,
+            "next_leg_bias": "UP",
+            "target_zones": (TARGET,),
+            **(card_updates or {}),
+        }
     )
     case = OutlookCase(
         scenario_id=card.scenario_id,
@@ -208,6 +230,19 @@ def test_index_outcomes_are_causal(origin, quotes, expected, reason):
     assert (obs.state, obs.reason) == (expected, reason)
 
 
+def test_daily_observation_does_not_settle_an_unverified_wick(origin):
+    plan = projected(origin).index_guidance.tracks[0].plan
+    good = subsequent(origin, plan, [(97, 102, 101), (97, 109, 107)])
+    actual, _ = observe_plan(plan, good)
+    assert actual.state == "TARGET_REACHED"
+    alleged_range = good.raw_bars[-1].model_copy(update={"range_source": "COMPONENT_EXTREMA"})
+    unproven = good.model_copy(update={"raw_bars": (*good.raw_bars[:-1], alleged_range)})
+    waiting, changes = observe_plan(plan, unproven)
+    assert waiting.state == "TRIGGERED" and waiting.quality == "DATA_PENDING"
+    assert waiting.reason == "UNVERIFIED_OHLC_RANGE"
+    assert [change.to_state for change in changes] == ["TRIGGERED"]
+
+
 def test_missing_session_blocks_future_hits_and_late_last_close_cannot_activate(origin):
     plan = projected(origin).index_guidance.tracks[0].plan
     lost = subsequent(origin, plan, [None, (97, 103, 101), (97, 109, 107)])
@@ -305,6 +340,200 @@ def test_transient_recount_preserves_frozen_plan_and_invalidates_once(origin):
     assert track.observation.state == "INVALIDATED"
     assert [t.to_state for t in track.transitions] == ["INVALIDATED"]
     assert observe_plan(first, source, track.observation)[1] == ()
+
+
+def _classical_plan_fixture(origin, plan_key, variant=None, *, omit_child=False):
+    points = tuple(
+        StructurePoint(
+            point_id=f"p{i}",
+            pivot=wave.pivot,
+            bar_id=wave.pivot.extreme_bar_id,
+            price_coordinate_id=origin.brief.price_coordinate_id,
+        )
+        for i, wave in enumerate(origin.result.scenarios[0].completed_waves)
+    )
+    assert len(points) >= 2
+    root = StructureNode(
+        node_id="root",
+        pattern_type="IMPULSE",
+        timeframe="1d",
+        status="VERIFIED",
+        direction="UP",
+        stage="COMPLETE",
+        points=points,
+        child_links=()
+        if omit_child
+        else (
+            StructureLeg(
+                wave_label="1",
+                left_id="p0",
+                right_id="p1",
+                child_node_id="one",
+                status="VERIFIED",
+            ),
+        ),
+    )
+    child = StructureNode(
+        node_id="one",
+        pattern_type="DIAGONAL",
+        timeframe="1d",
+        status="VERIFIED",
+        direction="UP",
+        stage="COMPLETE",
+        variant=variant,
+        points=points[:2],
+    )
+    tree = WaveStructure(
+        version="classical_structure_v1",
+        status="VERIFIED",
+        root_id=root.node_id,
+        nodes=(root,) if omit_child else (root, child),
+    )
+    return projected(
+        origin,
+        IndexGuidanceConfig(activation_sessions=5),
+        structure=plan_key,
+        card_updates={"structure": tree, "count_key": "fixed-orthodox-endpoints"},
+    )
+
+
+def test_evidence_updates_do_not_reissue_or_erase_the_frozen_plan(origin):
+    earlier = _classical_plan_fixture(origin, "initial")
+    verified = _classical_plan_fixture(origin, "proven", "CONTRACTING_DIAGONAL")
+    weak = _classical_plan_fixture(origin, "thin", omit_child=True)
+    competing = _classical_plan_fixture(origin, "competing", "EXPANDING_DIAGONAL")
+    initial = earlier.index_guidance.tracks[0]
+    proof = verified.index_guidance.tracks[0].structure_evidence
+    assert proof != initial.structure_evidence
+    assert "structure_evidence" not in projected(origin).index_guidance.tracks[0].model_dump()
+    quotes = [(97, 99, 98)] * 4
+
+    previous = earlier
+    for i, draft in enumerate((verified, weak, competing, competing), 1):
+        current = next_brief(previous, draft, subsequent(origin, initial.plan, quotes[:i]))
+        track = current.index_guidance.tracks[0]
+        if i < 4:
+            assert track.plan == initial.plan
+            assert track.structure_evidence == proof
+            assert track.pending_structure_key == ("competing" if i == 3 else None)
+            assert not track.transitions
+        previous = current
+
+    assert track.plan.parent_plan_id == initial.plan.plan_id
+    assert track.plan.revision == initial.plan.revision + 1
+    assert track.structure_evidence == competing.index_guidance.tracks[0].structure_evidence
+    assert [transition.reason for transition in track.transitions].count("STRUCTURE_REPLACED") == 1
+
+
+def test_activation_uses_frozen_terms_even_when_the_same_report_adds_proof(origin, tmp_path):
+    old = _classical_plan_fixture(origin, "original")
+    proof = _classical_plan_fixture(origin, "proven", "CONTRACTING_DIAGONAL")
+    issued = old.index_guidance.tracks[0].plan
+    newer = next_brief(old, proof, subsequent(origin, issued, [(98, 103, 101)]))
+    track = newer.index_guidance.tracks[0]
+    assert track.plan == issued
+    assert track.structure_evidence == proof.index_guidance.tracks[0].structure_evidence
+    assert track.observation.state == "TRIGGERED"
+    assert len(track.transitions) == 1 and track.transitions[0].plan_id == issued.plan_id
+
+    path = publish_brief(replace(origin, brief=proof), tmp_path, formats=())
+    saved, _ = read_brief_report(path)
+    assert saved.index_guidance.tracks == proof.index_guidance.tracks
+
+
+def test_switching_engine_on_same_signal_cancels_only_waiting_old_plans(origin):
+    earlier = projected(origin)
+    old = earlier.index_guidance.tracks[0]
+    updated = earlier.model_copy(update={"engine_version": "classical-new-engine"})
+    decision = SimpleNamespace(change="CONFIG_CHANGED", data_revision="NONE")
+    first = reconcile_index_guidance(updated, earlier, origin.prepared, decision)
+    assert first.comparison == "POLICY_CHANGED"
+    track = first.tracks[0]
+    assert track.plan == old.plan
+    assert track.observation.state == "CANCELLED"
+    assert [event.reason for event in track.transitions] == ["POLICY_CHANGED"]
+
+    triggered_source = subsequent(origin, old.plan, [(98, 103, 101)])
+    activated = next_brief(earlier, earlier, triggered_source)
+    active = activated.index_guidance.tracks[0]
+    assert active.observation.state == "TRIGGERED"
+    newer = activated.model_copy(update={"engine_version": "classical-new-engine"})
+    result = reconcile_index_guidance(newer, activated, triggered_source, decision)
+    assert result.tracks[0].observation.state == "TRIGGERED"
+    assert result.tracks[0].plan == old.plan
+
+
+def test_published_cancellation_binds_exact_frozen_terms_and_never_erases_earlier_activation(
+    origin,
+):
+    previous = projected(origin)
+    old_track = previous.index_guidance.tracks[0]
+    plan = old_track.plan
+    sibling = plan.model_copy(update={"max_entry_index_price": plan.max_entry_index_price + 0.25})
+    assert (sibling.plan_id, sibling.revision) == (plan.plan_id, plan.revision)
+    other_track = old_track.model_copy(
+        update={
+            "plan": sibling,
+            "transitions": (_initial_transition(sibling, old_track.observation.state),),
+        }
+    )
+    assert other_track.transitions[0].transition_id != old_track.transitions[0].transition_id
+    draft = previous.model_copy(update={"engine_version": "classical/new"})
+    revision = SimpleNamespace(change="CONFIG_CHANGED", data_revision="NONE")
+    cancelled = reconcile_index_guidance(draft, previous, origin.prepared, revision)
+    current = draft.model_copy(update={"index_guidance": cancelled})
+    by_plan = dict(published_plan_transitions(current, {}))
+    event = by_plan[digest(plan)]
+    assert event.plan_digest == digest(plan) and digest(sibling) not in by_plan
+
+    source = subsequent(origin, plan, [(98, 103, 101)])
+    recorded = settle_index_track(old_track, source)
+    other = settle_index_track(other_track, source)
+    assert recorded["observation"]["state"] == other["observation"]["state"] == "TRIGGERED"
+    assert apply_published_cancellation(other, event) == other
+    assert apply_published_cancellation(recorded, event)["observation"]["state"] == "CANCELLED"
+    late = event.model_copy(
+        update={
+            "observable_at": source.as_of + timedelta(seconds=1),
+            "effective_at": source.as_of + timedelta(seconds=1),
+        }
+    )
+    assert apply_published_cancellation(recorded, late) == recorded
+
+
+def test_legacy_cancellation_of_a_predecessor_needs_its_original_archived_terms(origin):
+    previous = projected(origin)
+    old_track = previous.index_guidance.tracks[0]
+    plan = old_track.plan
+    draft = previous.model_copy(update={"engine_version": "next-engine"})
+    comparison = SimpleNamespace(change="CONFIG_CHANGED", data_revision="NONE")
+    cancelled = reconcile_index_guidance(draft, previous, origin.prepared, comparison)
+    (event,) = cancelled.tracks[0].transitions
+    legacy = event.model_copy(update={"plan_digest": None})
+    successor = plan.model_copy(
+        update={"plan_id": "new-plan", "revision": 2, "parent_plan_id": plan.plan_id}
+    )
+    current_track = old_track.model_copy(update={"plan": successor, "transitions": (legacy,)})
+    current = draft.model_copy(
+        update={
+            "previous": BriefPrevious(
+                change="CONFIG_CHANGED", reason="fixture", previous_digest=previous.brief_digest
+            ),
+            "index_guidance": draft.index_guidance.model_copy(
+                update={"tracks": (current_track, draft.index_guidance.tracks[1])}
+            ),
+        }
+    )
+
+    def cancellations(archive):
+        return [
+            key
+            for key, item in published_plan_transitions(current, archive)
+            if item.reason == "POLICY_CHANGED"
+        ]
+
+    assert cancellations({}) == []
+    assert cancellations({previous.brief_digest: previous}) == [digest(plan)]
 
 
 def test_sizing_tool_inputs_use_whole_lots_and_preserve_sellable_quantity(origin):
@@ -496,6 +725,39 @@ def test_close_opposing_cards_at_the_frozen_score_boundary(origin, gap, reason):
         IndexGuidanceConfig(),
     )
     assert guidance.tracks[0].observation.reason == reason
+
+
+def test_pending_running_flat_explanation_blocks_new_plans(origin):
+    ready = projected(origin)
+    structure = WaveStructure(
+        version="classical_structure_v1",
+        root_id="root",
+        status="PENDING",
+        nodes=(
+            StructureNode(
+                node_id="root",
+                timeframe="1d",
+                pattern_type="FLAT",
+                variant="RUNNING_FLAT",
+                direction="DOWN",
+                stage="COMPLETE",
+                points=(),
+                status="PENDING",
+                rules=(RuleResult(rule_id=RUNNING_FLAT_PROOF, status="PENDING", reason="待证"),),
+            ),
+        ),
+    )
+    card = ready.cards[0].model_copy(update={"structure": structure})
+    blocked = build_index_guidance(
+        ready.model_copy(update={"cards": (card,)}),
+        origin.prepared,
+        origin.qualified,
+        [2.0] * len(origin.prepared.bars),
+        IndexGuidanceConfig(),
+    )
+    assert all(
+        t.plan is None and t.observation.reason == "STRUCTURE_PROOF_PENDING" for t in blocked.tracks
+    )
 
 
 def test_late_prefix_evidence_moves_confirmation_to_its_actual_availability(origin):

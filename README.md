@@ -4,7 +4,7 @@
 
 **中文终端摘要直接显示主备浪型、当前浪、短期目标区和需要重新数浪的价位。** 日线观察接下来的 5 个完整交易日，周线观察 2 个完整交易周，盘中周期观察发行后尚未开始的 5 根主周期 K 线。需要查看单周期候选细节或长历史时，用 `elliottwaver analyze`。CLI 也支持历史查询、自选批量和到期结算。 [版本说明](CHANGELOG.md)
 
-当前版本为 **0.8.0**。已有环境可安装新版 wheel 或从源码升级。用 `elliottwaver --version` 查看包版本，用报告中的 `engine_version` 核对分析规则。 [升级步骤](docs/USER_GUIDE.md#从已有安装升级)
+当前版本为 **0.9.0**，单指数日用入口默认采用经典规则。用 `elliottwaver --version` 查看已安装的包版本，用报告中的 `engine_version` 核对实际规则。 [发布包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.0) · [升级步骤](docs/USER_GUIDE.md#从已有安装升级)
 
 发布验收覆盖日线、完整周线和盘中 `1m/5m/15m/30m/60m`，`1h` 是 `60m` 的别名。沪深指数使用新浪无复权日线，盘中可配置免费 Tencent 或授权 Tushare。美股可用 Alpaca SIP/IEX 或免费 Yahoo，指数单独配置 Yahoo 或 Massive。候选权重表示相对评分，盘中事件概率保持未校准。 [来源与验收范围](docs/IMPLEMENTATION_STATUS.md)
 
@@ -158,11 +158,12 @@ SNAPSHOT_ID='替换为完整snapshot_id'
 
 验收覆盖波浪硬规则、个股与指数、多周期、盘中 5 根观察窗、冻结行情回放、结算和报告完整性。各次实测的输入范围和结果见[验收记录索引](docs/reviews/README.md)，本轮盘中范围见[盘中验收记录](docs/reviews/2026-11-23-intraday-acceptance.md)。
 
-默认模式枚举普通推动浪、ABC 锯齿，以及端点级的三角形、平台、楔形和双锯齿 WXY。父级认证要求端点吻合且子模板符合浪段规则，只有时间包含时标记 `PROVISIONAL`。子浪认证使用相同的浪段规则，逐腿报告 `VERIFIED / UNVERIFIED / UNAVAILABLE`；已完成收敛三角形还要求至少四腿为锯齿族、复杂腿最多一条，E 腿嵌套只标记 `PROVISIONAL`。
+0.9.0 的单指数日用经典规则支持驱动浪和调整浪的内部证明，包括楔形角色、截短、平台与三角形亚型，以及双重和三重组合。报告分开显示原始影线、正统端点、已核实的父子关系和待证项。目标区及各类比率是带条件的参考，不是预测概率。0.8.0 的旧模式和历史报告仍可用于复现。 [经典规则逐条证据](docs/reviews/2026-11-27-wave-theory-assertions.md)
 
 - [原始系统设计](DESIGN.md)：产品目标、核心思路和交互设想。
 - [中文使用手册](docs/USER_GUIDE.md)：安装、实际操作、结果解读、配置及排错。
 - [详细实现方案](docs/IMPLEMENTATION_PLAN.md)：外部实现参考、设计修订、数据契约、算法细节、开发任务和验收标准。
+- [经典波浪理论补全方案](docs/ELLIOTT_WAVE_THEORY_COMPLETION_PLAN.md)列出单指数数浪的理论范围、旧版反例、七批开发工作和逐条验收条件。
 - [实现及验收状态](docs/IMPLEMENTATION_STATUS.md)：当前完成范围、验收证据、已知边界和复现方式。
 - [个股多周期验证摘要 v3](docs/validation_20261118_ext5_v3.json)：输入/结果身份、覆盖区间、规则和前缀一致性。
 - [沪深京指数验证摘要 v3](docs/validation_20261118_cn_index_v3.json)：指数日线/周线与个股回归的快照、状态和前缀一致性。

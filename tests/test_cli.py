@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -10,6 +11,7 @@ from typer.testing import CliRunner
 
 from elliottwaver import __version__
 from elliottwaver import brief as brief_module
+from elliottwaver.cli import daily
 from elliottwaver.cli import main as cli
 from elliottwaver.cli.daily import intraday_availability
 from elliottwaver.cli.main import app
@@ -111,6 +113,9 @@ def test_daily_cli_runs_real_reports_with_mocked_market_data(tmp_path, monkeypat
         assert bars[-1].usable_at < now
         return source.model_copy(update={"bars": bars, "raw_bars": bars, "as_of": now})
 
+    # In the classical package the fetch receipt clock and analysis clock are
+    # checked independently. Keep both fixed in the simulated market run.
+    monkeypatch.setattr(cli, "datetime", Clock)
     monkeypatch.setattr(brief_module, "datetime", Clock)
     monkeypatch.setattr(cli, "parse_as_of", lambda *args: now)
     monkeypatch.setattr(cli, "fetch_bundle", fetch)
@@ -192,6 +197,55 @@ def test_symbol_mode_respects_market_hours_and_bar_availability(symbol, local_ti
     if now.tzinfo is None:
         now = now.replace(tzinfo=ZoneInfo(instrument.timezone))
     assert intraday_availability(instrument, now.astimezone(UTC), 20) == expected
+
+
+def test_candidate_daily_profile_preserves_local_configuration_and_explicit_replay(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(daily, "DAILY_INDEX_ENGINE_PROFILE", "classical_v1")
+    runner = CliRunner()
+    assert runner.invoke(app, ["init", "SPX", "--yes"]).exit_code == 0
+    local = Path("config.local.yaml")
+    assert local.is_file() and daily.daily_config_path(None) == local
+    old = local.read_bytes()
+    effective, displaced = daily.daily_index_rules(load_settings(local), route_symbol("SPX"))
+    assert effective.analysis.engine_profile == "classical_v1" and not displaced
+    assert local.read_bytes() == old
+
+    local.write_text(
+        "default_index: SPX\n"
+        "analysis:\n  engine_profile: hierarchical_v1\n"
+        "data:\n  us_index_feed: massive-index\n"
+        "cache:\n  directory: saved-cache\n"
+        "output:\n  directory: saved-reports\n  formats: [md]\n"
+    )
+    old = local.read_bytes()
+
+    class Summary(dict):
+        status = "OK"
+
+    def record(_symbol, *, settings, **kwargs):
+        assert settings.data.us_index_feed == "massive-index"
+        assert settings.cache.directory == Path("saved-cache")
+        assert settings.output.directory == Path("saved-reports")
+        assert settings.output.formats == ("md",)
+        assert kwargs["timeframe"] in {"auto", "15m"}
+        return SimpleNamespace(brief=Summary(engine=settings.analysis.engine_profile)), Path("mock")
+
+    monkeypatch.setattr(cli, "_run_brief_core", record)
+
+    def run(*args, profile, displaced):
+        result = runner.invoke(app, [*args, "--json"])
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["engine"] == profile
+        assert ("日用指数分析采用当前经典规则" in result.stderr) is displaced
+
+    run("brief", profile="classical_v1", displaced=True)
+    run("intraday", profile="classical_v1", displaced=True)
+    run("brief", "SPX", "--as-of", "2026-01-22", profile="hierarchical_v1", displaced=False)
+    run("brief", "AAPL", profile="hierarchical_v1", displaced=False)
+    assert local.read_bytes() == old
 
 
 def test_symbol_only_runs_periods_and_shows_previous_reports(tmp_path, monkeypatch):
@@ -349,6 +403,13 @@ def test_tushare_failure_keeps_daily_report_entry(tmp_path, monkeypatch, token, 
     )
     now = datetime(2024, 9, 19, 14, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
     bundle = demo_bundle("000688.SH")
+    # The synthetic demo's recording date is later than the simulated scan.
+    known = tuple(
+        bar.model_copy(update={"observed_at": bar.usable_at})
+        for bar in bundle.raw_bars
+        if bar.usable_at <= now
+    )
+    bundle = bundle.model_copy(update={"bars": known, "raw_bars": known})
 
     class Clock(datetime):
         @classmethod

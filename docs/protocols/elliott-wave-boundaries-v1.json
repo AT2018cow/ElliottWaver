@@ -1,0 +1,29 @@
+{
+  "version": "1",
+  "tick_size": 0.01,
+  "kind": "synoptic_endpoint_examples",
+  "cases": [
+    {"case": "wave2-one-tick-above", "clause": "M01.wave2", "pattern": "IMPULSE", "points": [100, 120, 100.01], "direction": 1, "observed": "100.01", "boundary": "100", "comparator": ">", "expected": "PASS"},
+    {"case": "wave2-touch", "clause": "M01.wave2", "pattern": "IMPULSE", "points": [100, 120, 100], "direction": 1, "observed": "100", "boundary": "100", "comparator": ">", "expected": "FAIL"},
+    {"case": "wave2-bearish-touch", "clause": "M01.wave2", "pattern": "IMPULSE", "points": [200, 180, 200], "direction": -1, "observed": "-200", "boundary": "-200", "comparator": ">", "expected": "FAIL"},
+    {"case": "wave3-touch", "clause": "M01.wave3", "pattern": "IMPULSE", "points": [100, 120, 108, 120], "direction": 1, "observed": "120", "boundary": "120", "comparator": ">", "expected": "FAIL"},
+    {"case": "wave3-progress", "clause": "M01.wave3", "pattern": "IMPULSE", "points": [100, 120, 108, 120.01], "direction": 1, "observed": "120.01", "boundary": "120", "comparator": ">", "expected": "PASS"},
+    {"case": "wave4-full-retrace", "clause": "M01.wave4", "pattern": "DIAGONAL", "points": [100, 120, 110, 130, 110], "direction": 1, "observed": "110", "boundary": "110", "comparator": ">", "expected": "FAIL"},
+    {"case": "wave4-cash-touch", "clause": "M01.cash_overlap", "pattern": "IMPULSE", "points": [100, 120, 108, 150, 120], "direction": 1, "observed": "120", "boundary": "120", "comparator": ">", "expected": "FAIL"},
+    {"case": "wave4-cash-room", "clause": "M01.cash_overlap", "pattern": "IMPULSE", "points": [100, 120, 108, 150, 120.01], "direction": 1, "observed": "120.01", "boundary": "120", "comparator": ">", "expected": "PASS"},
+    {"case": "five-cap-touch", "clause": "M02.cap", "pattern": "IMPULSE", "points": [100, 130, 125, 150, 140, 168], "direction": 1, "observed": "168", "boundary": "168", "comparator": "<=", "expected": "PASS"},
+    {"case": "five-cap-breach", "clause": "M02.cap", "pattern": "IMPULSE", "points": [100, 130, 125, 150, 140, 168.01], "direction": 1, "observed": "168.01", "boundary": "168", "comparator": "<=", "expected": "FAIL"},
+    {"case": "zigzag-b-touch", "clause": "C02.b_floor", "pattern": "ZIGZAG_ABC", "points": [100, 120, 100, 121], "direction": 1, "observed": "100", "boundary": "100", "comparator": ">=", "expected": "PASS"},
+    {"case": "zigzag-b-shadow", "clause": "C02.b_floor", "pattern": "ZIGZAG_ABC", "points": [100, 120, 104, 121], "direction": 1, "low": [2, 99.99], "observed": "99.99", "boundary": "100", "comparator": ">=", "expected": "FAIL"},
+    {"case": "flat-ninety", "clause": "C03.b_floor", "pattern": "FLAT", "points": [100, 140, 104, 140], "direction": 1, "observed": "9/10", "boundary": "9/10", "comparator": ">=", "expected": "PASS"},
+    {"case": "flat-under-ninety", "clause": "C03.b_floor", "pattern": "FLAT", "points": [100, 140, 104.01, 140], "direction": 1, "observed": "3599/4000", "boundary": "9/10", "comparator": ">=", "expected": "FAIL"},
+    {"case": "triangle-e-touch", "clause": "C08.leg_e", "pattern": "TRIANGLE", "points": [100, 130, 110, 126, 114, 126], "direction": 1, "observed": "126", "boundary": "126", "comparator": "<=", "expected": "PASS"},
+    {"case": "triangle-e-exceeds-c", "clause": "C08.leg_e", "pattern": "TRIANGLE", "points": [100, 130, 110, 126, 114, 126.01], "direction": 1, "observed": "126.01", "boundary": "126", "comparator": "<=", "expected": "FAIL"},
+    {"case": "triangle-b-ratio-upper", "clause": "C15.b_ratio", "pattern": "TRIANGLE", "points": [100, 120, 90, 128, 84, 132], "direction": 1, "observed": "3/2", "boundary": "3/2", "comparator": "<=", "expected": "PASS"},
+    {"case": "triangle-b-ratio-overshoot", "clause": "C15.b_ratio", "pattern": "TRIANGLE", "points": [100, 120, 89.99, 128, 84, 132], "direction": 1, "observed": "3001/2000", "boundary": "3/2", "comparator": "<=", "expected": "FAIL"},
+    {"case": "triangle-c-ratio-upper", "clause": "C15.c_ratio", "pattern": "TRIANGLE", "points": [100, 120, 96, 132, 91, 138], "direction": 1, "observed": "3/2", "boundary": "3/2", "comparator": "<=", "expected": "PASS"},
+    {"case": "triangle-c-ratio-overshoot", "clause": "C15.c_ratio", "pattern": "TRIANGLE", "points": [100, 120, 96, 132.01, 91, 138], "direction": 1, "observed": "3601/2400", "boundary": "3/2", "comparator": "<=", "expected": "FAIL"},
+    {"case": "triangle-d-ratio-upper", "clause": "C15.d_ratio", "pattern": "TRIANGLE", "points": [100, 120, 96, 126, 81, 133], "direction": 1, "observed": "3/2", "boundary": "3/2", "comparator": "<=", "expected": "PASS"},
+    {"case": "triangle-d-ratio-overshoot", "clause": "C15.d_ratio", "pattern": "TRIANGLE", "points": [100, 120, 96, 126, 80.99, 133], "direction": 1, "observed": "4501/3000", "boundary": "3/2", "comparator": "<=", "expected": "FAIL"}
+  ]
+}

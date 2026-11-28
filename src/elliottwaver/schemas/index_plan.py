@@ -10,6 +10,8 @@ from elliottwaver.schemas.market import Contract
 from elliottwaver.schemas.outlook import OutlookPeriod
 from elliottwaver.schemas.wave import LevelCondition, PriceZone
 
+PLAN_BINDING_ID = "exact-index-plan-binding-v1"
+
 Horizon = Literal["SHORT", "SWING"]
 PlanState = Literal[
     "WAITING",
@@ -209,6 +211,24 @@ class PlanTransition(Contract):
     observable_at: AwareDatetime
     source_bar_id: str | None
     coordinate_id: str
+    plan_digest: str | None = Field(
+        None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
+
+
+class PlanSubdivisionFact(Contract):
+    leg_path: tuple[str, ...]
+    partition_id: str | None  # The outer count has a separate identity.
+    subtype: tuple[str | None, str | None, str | None, str | None, str | None]
+
+
+class PlanStructureEvidence(Contract):
+    """Strongest compatible interpretation seen while carrying a frozen plan."""
+
+    count_key: str
+    variant: str | None
+    subdivisions: tuple[PlanSubdivisionFact, ...]
+    parent_roles: tuple[str, ...]
 
 
 class IndexTrack(Contract):
@@ -222,6 +242,9 @@ class IndexTrack(Contract):
     candidate_wait_reason: str | None = None
     pending_structure_key: str | None = None
     pending_since: AwareDatetime | None = None
+    structure_evidence: PlanStructureEvidence | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     transitions: tuple[PlanTransition, ...] = ()
 
 

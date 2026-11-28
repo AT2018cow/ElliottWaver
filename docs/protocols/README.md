@@ -2,6 +2,113 @@
 
 本目录保存短期走势与候选事件的评估协议。仓库中的 JSON 固定了样本、快照 ID、决策网格、数据截止、分段和发布门槛。手册说明如何阅读评估、训练和支持矩阵结果。[离线评估与概率研究](../USER_GUIDE.md#48-离线评估与概率研究)
 
+下一版的理论来源、规则强度和现有覆盖见[经典波浪理论覆盖台账](elliott-wave-theory-coverage.md)。阈值、证据字段、位置语法和手算预期见[引擎实现与验收约定](elliott-wave-engine-contract.md)。批次依赖和数据要求见[开发与验收方案](../ELLIOTT_WAVE_THEORY_COMPLETION_PLAN.md)。
+
+[日用版验收 v2](elliott-wave-release-acceptance-v2.md)分别签收理论正确性和实际 CLI。原历史网格、固定盲标包及旧倍率保留给研究复现，不决定默认切换。日用复验可用预登记的非留出代表格，无需为此开启正式留出。
+
+### 经典波浪的非留出前缀复验
+
+[`elliott-wave-prefix-cases-v1.json`](elliott-wave-prefix-cases-v1.json)预先登记两市场日、周和 15 分钟各一路及独立 NDX 自然缺栏。前缀探针在每一截止上用物理截断和含后续**非留出**栏的输入分别经过正式简报、发布和读回，只允许物理来源身份与报告生成时间等外层记录不同。NDX 只用于验证缺口降级，不代表 SPX 的正常盘中覆盖。该探针是 X03 开发复验，不是最终安装包的日用判定。
+
+```bash
+systemd-run --user --scope --quiet -p MemoryMax=768M -p MemorySwapMax=0 -- \
+  timeout -k 5s 75s env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  .venv/bin/python scripts/verify_wave_theory_prefix.py us-weekly \
+  --output reports/wave-theory-validation/development/frozen-prefix/us-weekly
+```
+
+T0 的[条款协议](elliott-wave-clauses-v1.yaml)按台账分组，每个断言依次记录性质、阶段、谓词、正例、边界或反例。原文及早期版本的处置登记在同一文件。`NOT_RUN` 是封存时的初始状态，当前逐项进度见[验收台账](../reviews/2026-11-27-wave-theory-assertions.md)。[量化边界夹具](elliott-wave-boundaries-v1.json)可先用精确分数独立复算。
+
+[历史协议](elliott-wave-history-v1.yaml)固定了基线版本、配置和样本，配套[网格封存](elliott-wave-history-grid-v1.json)记录每格截止、快照、信号栏和覆盖状态。周线格的信号栏是结束该周的日栏。已预选性能与盲标格子，后续引擎输出无需参与样本挑选。此协议使用行情的约定可用时间，模式为 `FROZEN_DATA_REPLAY`。
+
+```bash
+.venv/bin/python scripts/freeze_wave_theory_grid.py \
+    --protocol docs/protocols/elliott-wave-history-v1.yaml \
+    --output docs/protocols/elliott-wave-history-grid-v1.json --check
+.venv/bin/python -m pytest tests/test_wave_theory_protocol.py -q
+```
+
+成对回放使用 [replay_frozen_wave_theory.py](../../scripts/replay_frozen_wave_theory.py)。先用单个开发格冒烟。`--preset development` 和 `--preset calibration` 只读对应分段，不打开留出。无论使用 `--preset performance`、`--preset historical`，还是显式指定留出格，都必须先用下文的 `seal` 封存，再在回放命令加同一个 `--seal EVIDENCE/candidate-seal.json`。回放在读取行情前核对网格、候选源码、分析配置及指数报告政策。评阅回填也带同一个封存摘要。
+
+成对回放的两版各用独立进程和同一原始信号栏。周线同时核对最后一个日栏的原始 ID 和整个合成周栏的 ID，日线、周线、盘中分开汇总。基线核对 v0.8.0 wheel 摘要、配置和规则版本，候选核对源码和报告政策。每格写入结果，可用 `--resume` 接续并复算汇总。日用历史复验用 `--candidate-only`，逐个传事先登记的 `--slot`，不需旧 wheel，仍遵守同样的留出封存及报告读回；不能用 `--analysis-only` 替代。`--preset historical` 是全量网格研究，不是每次修复的门槛。
+
+有限域搜索的工程对照可以用 [verify_wave_theory_search_cache.py](../../scripts/verify_wave_theory_search_cache.py) 对已登记的非留出日线格顺序运行有、无区间留存的分析。桥接域由 `--bridge` 固定并随结果保存。两边必须都搜完指定域且完整业务结果一致才能对该域签收。达到保留上限的对照仍归档，但不能用来证明穷尽。这个命令不运行旧版、不决定日用签收。[X02 验收与结果](../reviews/2026-11-27-wave-theory-implementation.md#x02-有限域枚举与长窗缓存)
+
+旧性能专项 `--preset performance` 仍按 v1 做冷启动和三轮预热后测量。超时、输入不匹配、搜索受限、证据降级和缺次不计为有效配对，原因与完整分母照常保留。`p95_gate` 只描述该专项，`release_gate: NOT_EVALUATED` 表示命令没有签收日用版。完成诊断但旧倍率未达标时，默认仍正常退出。要复现旧基准的失败退出码，显式加 `--require-legacy-p95`。日用绝对耗时由实际单代码入口测量，不从该对照反推。
+
+本机按实测可用内存设置临时用户作用域。常规冒烟可先用 768 MiB，较大历史窗口诊断可独立用 2 GiB。两类均单独运行，作用域内不使用 Swap，并在结束后记录峰值和 OOM 计数。下例只打开开发格，`CANDIDATE.yaml` 明确选择 `classical_v1`，不改默认配置。进行成对研究时移除 `--candidate-only`，加上 `--wheel` 和已校验的 `--wheel-sha256`。
+
+```bash
+systemd-run --user --scope --quiet -p MemoryMax=768M -p MemorySwapMax=0 -- \
+  timeout -k 5s 95s .venv/bin/python scripts/replay_frozen_wave_theory.py \
+  --protocol docs/protocols/elliott-wave-history-v1.yaml \
+  --grid docs/protocols/elliott-wave-history-grid-v1.json \
+  --candidate-only --candidate-config CANDIDATE.yaml \
+  --slot cn_daily/1d/2025-10-09/session_close --timeout-seconds 40 \
+  --out .cache/theory-replay/cn-development.json
+```
+
+经典路径的概率研究协议须明确组合 `settings.analysis.engine_profile: classical_v1` 和 `feature_version: "6"`。旧引擎继续用 v2–v5。两者的评估清单、模型及待验的冻结候选不能混用。经典模型要经过同规则、同配置的正式前向留出。对指数事件还要核验该指数通过的概率分箱。现阶段没有获批的 v6 行情模型。
+
+### 旧预案的跨版本核销
+
+[迁移探针](../../scripts/probe_index_plan_migration.py)先由旧 wheel 发行预案与盘中回执，再由候选 wheel 从仓库外导入和核验。它使用合成行情及模拟收件时钟，不是自然前向证据。两次必须用同一个新的私有工件目录，脚本会核对实际导入路径并记录 wheel 摘要。
+
+```bash
+project=$PWD
+old_wheel=$project/dist/v0.8.0/elliottwaver-0.8.0-py3-none-any.whl
+new_wheel=/absolute/path/to/candidate.whl
+evidence=$project/reports/wave-theory-validation/development/wheel-migration-new
+(
+  cd /tmp &&
+  PYTHONPATH="$old_wheel" "$project/.venv/bin/python" \
+    "$project/scripts/probe_index_plan_migration.py" issue-old "$evidence" --wheel "$old_wheel" &&
+  PYTHONPATH="$new_wheel" "$project/.venv/bin/python" \
+    "$project/scripts/probe_index_plan_migration.py" verify-new "$evidence" --wheel "$new_wheel"
+)
+```
+
+核对 `issue-old.json` 和 `verify-new.json`，并保留两版回执、行情和结算账本。未触发旧预案只应有一次政策取消。先按旧条款触发的预案应继续按原持有期结算。旧盘中回执只可用于原发行且完整条款相同的计划。
+
+### 经典波浪的独立读图包
+
+[OHLC 独立读图入口](../../scripts/wave_theory_blind.py)支持日用代表格和 v1 预选的研究图。工具直接使用源快照，不从简报、模型或结构候选抽题。每张图显示封存窗内的线性价格、报价精度、栏号及 OHLC，按原始信号栏截断。缺栏、前缀变化或源身份不符会中止整包。市场、真实日期、快照和原始栏 ID 只保留在组织者的 `receipt.private.json`，只把匿名评阅材料交给复核者。
+
+日用读图在看候选输出前登记样本和理由。对已在网格中、没有前缀缺栏的开发或校订日线/15 分钟源格，重复传 `--day-use-slot` 即可，不要求每组 5 张或 v1 的跑分前缀长度。回执用 `DAY_USE_REVIEW` 区分此路径。最后把复核结果与最终候选、同组格的报告和差异归因一并入档。以下格仅作命令示例，实际以预登记为准。
+
+```bash
+.venv/bin/python scripts/wave_theory_blind.py export \
+  --protocol docs/protocols/elliott-wave-history-v1.yaml \
+  --grid docs/protocols/elliott-wave-history-grid-v1.json \
+  --day-use-slot cn_daily/1d/2025-10-09/session_close --out EVIDENCE/day-use-packet
+```
+
+`--development-slot` 留给开发冒烟。只有运行 v1 正式留出研究才使用以下流程，先封存当前候选源码、计算配置、指数报告政策和已登记网格。实际留出结果和独立评阅包使用同一份封存文件。
+
+```bash
+.venv/bin/python scripts/wave_theory_blind.py seal \
+  --protocol docs/protocols/elliott-wave-history-v1.yaml \
+  --grid docs/protocols/elliott-wave-history-grid-v1.json \
+  --candidate-config CANDIDATE.yaml --out EVIDENCE/candidate-seal.json
+.venv/bin/python scripts/wave_theory_blind.py export \
+  --protocol docs/protocols/elliott-wave-history-v1.yaml \
+  --grid docs/protocols/elliott-wave-history-grid-v1.json \
+  --candidate-config CANDIDATE.yaml --seal EVIDENCE/candidate-seal.json \
+  --out EVIDENCE/blind-packet
+```
+
+评阅者打开 `review/index.html`，另存 `labels-template.json` 到原始材料目录之外。只看随包行情，不看引擎输出或未来走势。每个案例填 `REVIEWED` 或 `ABSTAIN`。已读图案例应有一套 `PRIMARY`，也可有多个 `ALTERNATE`。每套数法填 `pattern`、`degree`、`stage` 和按栏号递增的 `endpoints`。端点形如 `{"bar": 18, "side": "HIGH", "label": "3"}`。阶段用 `COMPLETE`、`DEVELOPING` 或 `UNDETERMINED`，不确定浪级可填 `UNKNOWN`。弃权保留理由和空数法，不从分母移除。逐位复核者用不同的 `reviewer` 代号分别保存文件。
+
+```bash
+.venv/bin/python scripts/wave_theory_blind.py check-labels \
+  --packet EVIDENCE/blind-packet --labels EVIDENCE/reviewer-a.json \
+  --out EVIDENCE/reviewer-a-verified.json
+```
+
+校验回执、实际交付文件和提交的案例，确认端点属于可见原始栏。日用读图将 `--packet` 换为实际导出的 `day-use-packet`。输出 `LABELS_RECORDED_NOT_SCORED`，只证明材料和填写格式可追溯，不证明复核独立性、数浪正确性、识别命中率或通过发布。须等评阅者交回后再与对应候选比较。开发冒烟、日用复核与正式留出分开保存。
+
+读取正式留出结果后再改源码或计算配置，须另登记未开封的留出窗。不能在原留出格上另写一个新封存文件后重用原结果。
+
 ## `wave-engine-acceptance-v1*.json`
 
 多浪级高级引擎的结构验收协议。CN 与美股各自有 `classic_v4` 和 `hierarchical_v1` 两个版本，样本和截止网格相同，`events` 为空，仅用于结构/覆盖/性能对照。高级配置示例见仓库根目录 `config.advanced.example.yaml`。[首版验收](../reviews/2026-11-20-wave-engine-acceptance.md)

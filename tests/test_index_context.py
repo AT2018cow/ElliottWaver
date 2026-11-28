@@ -20,6 +20,7 @@ from elliottwaver.index_context import (
     describe_reference,
     describe_trend,
 )
+from elliottwaver.index_guidance import _initial_transition
 from elliottwaver.index_intraday import (
     ParentIssuance,
     build_intraday_tracking,
@@ -63,7 +64,14 @@ def daily():
                 "max_entry_index_price": 102,
             }
         )
-        tracks.append(track.model_copy(update={"plan": plan}))
+        tracks.append(
+            track.model_copy(
+                update={
+                    "plan": plan,
+                    "transitions": (_initial_transition(plan, track.observation.state),),
+                }
+            )
+        )
     b = run.brief.model_copy(
         update={
             "index_guidance": run.brief.index_guidance.model_copy(update={"tracks": tuple(tracks)})
@@ -156,6 +164,16 @@ def test_precise_touch_close_retest_and_missing_slot(daily):
     )
     result = build_intraday_tracking(brief, lost, daily.brief, origins, IndexGuidanceConfig())
     assert all(track.status == "MISSING_15M_SLOT" for track in result.tracks)
+
+
+def test_intraday_ignores_range_not_observed_on_the_index(daily):
+    child, brief, origins = trigger_fixture(daily)
+    fake = child.raw_bars[4].model_copy(update={"range_source": "COMPONENT_EXTREMA"})
+    child = child.model_copy(update={"raw_bars": (*child.raw_bars[:4], fake, *child.raw_bars[5:])})
+    result = build_intraday_tracking(brief, child, daily.brief, origins, IndexGuidanceConfig())
+    for track in result.tracks:
+        assert track.status == "UNVERIFIED_OHLC_RANGE"
+        assert all(variant.status == "WAITING" for variant in track.variants)
 
 
 def test_missing_background_ambiguity_and_future_parent(daily):
@@ -624,7 +642,12 @@ def test_exact_parent_origin_and_operational_lineage(daily, tmp_path):
     track = original.index_guidance.tracks[0]
     plan = track.plan
     other_plan = plan.model_copy(update={"max_entry_index_price": 103})
-    other_track = track.model_copy(update={"plan": other_plan})
+    other_track = track.model_copy(
+        update={
+            "plan": other_plan,
+            "transitions": (_initial_transition(other_plan, track.observation.state),),
+        }
+    )
     alternative = original.model_copy(
         update={
             "index_guidance": original.index_guidance.model_copy(

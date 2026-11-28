@@ -5,37 +5,54 @@ from shlex import quote
 from rich.console import Console
 from rich.table import Table
 
+from elliottwaver.engine.zigzag import ZIGZAG_AMBIGUITY_WARNING
 from elliottwaver.schemas.brief import Brief, forecast_message
 from elliottwaver.schemas.wave import AnalysisResult
-from elliottwaver.visualization.brief_formatter import structure_evidence
+from elliottwaver.visualization.brief_formatter import relation_evidence, structure_evidence
 from elliottwaver.visualization.brief_text import (
-    DEGREE,
     METRIC_NOTE,
     PLAN_REASON_TEXT,
     PLAN_STATE_TEXT,
     adjustment_text,
+    alternation_lines,
     anchor_text,
+    appearance_lines,
     candidate_title,
     card_role,
+    classical_purpose_text,
+    classical_terminology,
     comparison_text,
     condition_price_text,
+    correction_ratio_lines,
+    degree_text,
     diagnostic_text,
+    diagonal_unplaced_line,
     direction_text,
     feed_text,
+    fifth_ending_line,
+    flat_endpoint_line,
     forecast_row,
     guidance_sections,
+    guideline_target_lines,
+    has_confirmed_parent_step,
+    impulse_detail_sections,
+    impulse_detail_summary,
     index_context_sections,
     intraday_track_text,
     market_time_text,
     mode_text,
+    observation_scope_text,
     omission_text,
     outlook_heading,
     previous_change_text,
     price_text,
+    retracement_lines,
     status_text,
     summary_cards,
     target_range_text,
     timeframe_text,
+    zigzag_ambiguity_lines,
+    zigzag_c_evidence_line,
 )
 
 
@@ -58,31 +75,74 @@ def render_result(result: AnalysisResult) -> None:
         f" · 决策截止 {result.as_of.isoformat()}",
         markup=False,
     )
+    if result.evidence_as_of is not None:
+        console.print(f"实时证据截止 {result.evidence_as_of.isoformat()}", markup=False)
+    if scope := result.observation_scope:
+        console.print(
+            observation_scope_text(scope, result.instrument.canonical_symbol), markup=False
+        )
     for index, scenario in enumerate(result.scenarios, 1):
         zone = scenario.target_zones[0] if scenario.target_zones else None
         target = target_range_text(zone) if zone else "暂无目标"
         console.print(
-            f"候选 {index} · {candidate_title(scenario)} · {DEGREE[scenario.degree]} · 第一目标 {target}",
+            f"候选 {index} · {candidate_title(scenario)} · {degree_text(scenario)} · 第一目标 {target}",
             markup=False,
         )
         console.print(
-            f"  子浪{status_text(scenario.subwave_status)} · 质量分 {scenario.score.quality_score:.1f}/100"
+            ("  相对已证父腿低一级 · " if has_confirmed_parent_step(scenario) else "  ")
+            + f"子浪{status_text(scenario.subwave_status)} · 质量分 {scenario.score.quality_score:.1f}/100"
             f" · 证据覆盖 {scenario.score.coverage:.0%} · 候选权重 {scenario.relative_weight:.1%}",
             markup=False,
         )
         if scenario.structure is not None:
             for line in structure_evidence(scenario.structure):
                 console.print(f"  {line}", markup=False)
+        for line in guideline_target_lines(scenario.classical_guidance):
+            console.print(f"  {line}", markup=False)
+        for line in correction_ratio_lines(scenario.classical_guidance):
+            console.print(f"  {line}", markup=False)
+        for line in appearance_lines(
+            scenario.classical_guidance, scenario.score.appearance_rank_bonus
+        ):
+            console.print(f"  {line}", markup=False)
+        for line in alternation_lines(scenario.classical_guidance):
+            console.print(f"  {line}", markup=False)
+        for line in retracement_lines(scenario.classical_guidance):
+            console.print(f"  {line}", markup=False)
+        if purpose := classical_purpose_text(scenario, as_of=result.evidence_as_of or result.as_of):
+            console.print(f"  {purpose}", markup=False)
+    if summary := impulse_detail_summary(result):
+        console.print(summary, markup=False)
+        for title, items in impulse_detail_sections(result):
+            console.print(title, markup=False)
+            for line in items:
+                console.print(f"  {line}", markup=False)
     if result.scenarios:
         console.print(METRIC_NOTE, style="dim", markup=False)
     else:
         console.print("当前没有达到规则和证据要求的候选。")
+    _render_classical_terms(console, result.engine_version)
+    _render_zigzag_ambiguity(console, result)
     warnings = []
     for warning in result.warnings:
         code, _, message = warning.partition(":")
         warnings.append(diagnostic_text(code, message.strip()) if message else warning)
     for warning in dict.fromkeys(warnings):
         console.print(warning, style="yellow", markup=False)
+
+
+def _render_classical_terms(console: Console, engine_version: str) -> None:
+    if terms := classical_terminology(engine_version):
+        console.print("经典术语与旧称", style="bold")
+        for line in terms:
+            console.print(f"  {line}", markup=False)
+
+
+def _render_zigzag_ambiguity(console: Console, result: AnalysisResult | None) -> None:
+    if evidence := zigzag_ambiguity_lines(result):
+        console.print("同根双向歧义", style="bold")
+        for line in evidence:
+            console.print(f"  {line}", markup=False)
 
 
 def render_outlook(brief: Brief, *, console: Console | None = None) -> None:
@@ -125,6 +185,9 @@ def _summary_lines(
         yield f"与上次相比 · {previous_change_text(previous.change)}"
     if (cross := brief.cross_timeframe) and cross.state == "CONFLICT":
         yield f"主周期与{timeframe_text(cross.background_timeframe or '1w')}的方向有分歧。"
+    for issue in brief.issues:
+        if issue.code == ZIGZAG_AMBIGUITY_WARNING:
+            yield diagnostic_text(issue.code, issue.message)
 
     if guidance := brief.index_guidance:
         digits = 3 if brief.symbol.endswith((".SH", ".SZ", ".BJ")) else 2
@@ -244,6 +307,8 @@ def render_brief(brief: Brief, result: AnalysisResult | None = None) -> None:
         f"{mode_text(brief.mode)} · {feed_text(brief.feed)} · {adjustment_text(brief.adjustment)}",
         markup=False,
     )
+    if brief.evidence_as_of is not None:
+        console.print(f"实时证据截止 {brief.evidence_as_of.isoformat()}", markup=False)
     if intraday:
         console.print(
             f"市场时间 {market_time_text(brief.as_of, brief.symbol)} · "
@@ -308,10 +373,27 @@ def render_brief(brief: Brief, result: AnalysisResult | None = None) -> None:
         else:
             evidence = f" · 子浪{status_text(card.subwave_status)}"
         console.print(
-            f"{role} · {DEGREE[card.degree]} · 质量分 {card.quality_score:.1f}/100"
-            f" · 证据覆盖 {card.coverage:.0%} · 候选权重 {card.relative_weight:.1%}{evidence}",
+            f"{role} · {degree_text(card)} · 质量分 {card.quality_score:.1f}/100"
+            f" · 证据覆盖 {card.coverage:.0%} · 候选权重 {card.relative_weight:.1%}{evidence}"
+            + (" · 相对已证父腿低一级" if has_confirmed_parent_step(card) else ""),
             markup=False,
         )
+        if purpose := classical_purpose_text(card, as_of=brief.evidence_as_of or brief.as_of):
+            console.print(f"  {purpose}", markup=False)
+        for line in appearance_lines(card.classical_guidance, card.appearance_rank_bonus):
+            console.print(f"  {line}", markup=False)
+        for line in guideline_target_lines(card.classical_guidance, golden_only=True):
+            console.print(f"  {line}", markup=False)
+        if card.structure is not None and card.structure.nodes:
+            root = card.structure.nodes[0]
+            if ending := fifth_ending_line(root):
+                console.print(f"  {ending}", markup=False)
+            if unplaced := diagonal_unplaced_line(root):
+                console.print(f"  {unplaced}", markup=False)
+            if c_evidence := zigzag_c_evidence_line(root):
+                console.print(f"  {c_evidence}", markup=False)
+            if flat := flat_endpoint_line(root):
+                console.print(f"  {flat}", markup=False)
         if scenario := scenarios.get(card.scenario_id):
             counts = {
                 status: sum(rule.status == status for rule in scenario.rules)
@@ -322,6 +404,10 @@ def render_brief(brief: Brief, result: AnalysisResult | None = None) -> None:
                 f" · 证据不足 {counts['PENDING']}",
                 markup=False,
             )
+    _render_classical_terms(console, brief.engine_version)
+    _render_zigzag_ambiguity(console, result)
+    if summary := impulse_detail_summary(result):
+        console.print(f"{summary}，见详报核对依据。", markup=False)
     if omitted := omission_text(brief):
         console.print(omitted, style="dim", markup=False)
     for issue in dict.fromkeys(
@@ -329,8 +415,25 @@ def render_brief(brief: Brief, result: AnalysisResult | None = None) -> None:
     ):
         console.print(issue, style="yellow", markup=False)
     if brief.wave_relations:
+        label = "盘中跨周期父子浪" if intraday else "日周父子浪"
         console.print(
-            f"日周父子浪对应共 {len(brief.wave_relations)} 条，见报告的核对依据或 JSON。",
+            f"{label}对应共 {len(brief.wave_relations)} 条，见报告的核对依据或 JSON。",
             style="dim",
             markup=False,
         )
+    if related := relation_evidence(brief, terminal=True):
+        guidance = tuple(
+            row.classical_guidance for row in brief.wave_relations if row.classical_guidance
+        )
+        heading = (
+            "跨周期越轨与短推观察"
+            if any(item.triangle_thrust for item in guidance)
+            else "跨周期越轨观察"
+            if any(item.channels for item in guidance)
+            else "跨周期回撤参考"
+            if any(item.targets or item.observations for item in guidance)
+            else "跨周期形态核对"
+        )
+        console.print(heading, style="bold")
+        for line in related:
+            console.print(f"  {line}", markup=False)

@@ -17,6 +17,13 @@ from elliottwaver.util import atomic_write
 from elliottwaver.visualization.brief_text import feed_text
 
 LOCAL_CONFIG = Path("config.local.yaml")
+# A staged wheel can enable this after setting up the final day-use checks.
+# Keep library and explicit replay configurations independent of that cutover.
+DAILY_INDEX_ENGINE_PROFILE: Literal["classical_v1"] | None = "classical_v1"
+LEGACY_INDEX_ENGINE_NOTICE = (
+    "日用指数分析采用当前经典规则。配置中的旧引擎仅用于显式历史回放。"
+    "行情源、缓存和报告设置保持不变。"
+)
 INDEX_NAMES = {
     "000001.SH": "上证指数",
     "000016.SH": "上证50",
@@ -71,6 +78,24 @@ def with_index_feed_defaults(settings: Settings, instrument: Instrument) -> Sett
                 update={"data": settings.data.model_copy(update={key: default})}
             )
     return settings
+
+
+def daily_index_rules(
+    settings: Settings, instrument: Instrument, *, frozen: bool = False
+) -> tuple[Settings, bool]:
+    """Return the effective policy and whether an explicit old profile was superseded."""
+    profile = DAILY_INDEX_ENGINE_PROFILE
+    if (
+        profile is None
+        or instrument.asset_type != "INDEX"
+        or frozen
+        or settings.analysis.engine_profile == profile
+    ):
+        return settings, False
+    explicit = "engine_profile" in settings.analysis.model_fields_set
+    return settings.model_copy(
+        update={"analysis": settings.analysis.model_copy(update={"engine_profile": profile})}
+    ), explicit
 
 
 def intraday_availability(

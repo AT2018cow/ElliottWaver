@@ -1,7 +1,7 @@
 """Index-only settlement and descriptive competing-event statistics."""
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -14,10 +14,12 @@ from elliottwaver.index_guidance import (
     observe_plan,
     plan_bar_pairs,
     plan_prefix_evidence,
+    transition_plan_digest,
 )
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_plan import IndexTrack, PlanTransition
 from elliottwaver.schemas.market import MarketDataBundle
+from elliottwaver.util import digest
 
 Event = Literal["TARGET", "INVALIDATION", "OTHER", "UNKNOWN", "TARGET_OR_STAGE_EXIT", "CENSORED"]
 HORIZONS = (2, 5, 10, 20, 30)
@@ -128,6 +130,7 @@ def settle_index_track(
         "horizon": plan.horizon,
         "holding_sessions": plan.holding_sessions,
         "plan_id": plan.plan_id,
+        "plan_digest": digest(plan),
         "revision": plan.revision,
         "source_snapshot_id": source.snapshot_id,
         "observation": observation.model_dump(mode="json"),
@@ -236,7 +239,7 @@ def summarize_index_plans(rows: Iterable[dict], issuance_keys: Iterable[tuple] =
                 "holding_sessions",
             )
         )
-        groups[key][(row["plan_id"], row["revision"])] = row
+        groups[key][row.get("plan_digest") or (row["plan_id"], row["revision"])] = row
     counts = Counter(key for key, _ in set(issuance_keys))
     for key in counts:
         groups.setdefault(key, {})
@@ -265,10 +268,61 @@ def summarize_index_plans(rows: Iterable[dict], issuance_keys: Iterable[tuple] =
     ]
 
 
+def published_plan_transitions(
+    brief: Brief, archive: Mapping[str, Brief]
+) -> Iterable[tuple[str, PlanTransition]]:
+    """Yield transitions whose exact issued plan is preserved by the report lineage."""
+    if brief.index_guidance is None:
+        return
+    prior = archive.get(brief.previous.previous_digest) if brief.previous else None
+    known = (
+        {track.horizon: track for track in prior.index_guidance.tracks}
+        if prior
+        and prior.index_guidance is not None
+        and prior.symbol == brief.symbol
+        and prior.mode == brief.mode
+        and prior.retrospective == brief.retrospective
+        and prior.feed == brief.feed
+        and prior.adjustment == brief.adjustment
+        and prior.as_of <= brief.as_of
+        else {}
+    )
+    for track in brief.index_guidance.tracks:
+        for event in track.transitions:
+            if identity := transition_plan_digest(track, event, known.get(track.horizon)):
+                yield identity, event
+
+
 def apply_published_cancellation(row: dict, cancellation: PlanTransition) -> dict:
     """Keep a causally issued cancellation when replay spans several report directories."""
+    prior = row["observation"]
+    if (
+        cancellation.to_state != "CANCELLED"
+        or (row["plan_id"], row["revision"], row["horizon"], row["coordinate_id"])
+        != (
+            cancellation.plan_id,
+            cancellation.revision,
+            cancellation.horizon,
+            cancellation.coordinate_id,
+        )
+        or (
+            cancellation.plan_digest is not None
+            and cancellation.plan_digest != row.get("plan_digest")
+        )
+    ):
+        return row
+    activated = prior.get("activation_at")
+    terminal_at = prior.get("through_observed_at")
+    if (activated and datetime.fromisoformat(activated) <= cancellation.observable_at) or (
+        prior["state"] in TERMINAL_STATES - {"CANCELLED"}
+        and terminal_at
+        and datetime.fromisoformat(terminal_at) <= cancellation.observable_at
+    ):
+        # A publication can cancel waiting terms, but cannot erase evidence
+        # that already activated or terminated the old plan.
+        return row
     obs = {
-        **row["observation"],
+        **prior,
         "state": "CANCELLED",
         "reason": cancellation.reason,
         "exit_session": cancellation.session.isoformat(),

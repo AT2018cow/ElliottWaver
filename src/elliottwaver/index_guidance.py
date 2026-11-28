@@ -12,10 +12,18 @@ from zoneinfo import ZoneInfo
 from elliottwaver.config import IndexGuidanceConfig
 from elliottwaver.data.calendar import load_calendar
 from elliottwaver.data.periods import available_pairs, bar_available
+from elliottwaver.engine.rules import (
+    COMPOUND_PROOF,
+    RUNNING_FLAT_PROOF,
+    SHORT_C_PROOF,
+    SHORT_FIFTH_PROOF,
+)
+from elliottwaver.engine.structure_identity import compare_plan_structure, plan_structure_evidence
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import condition_hit
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_plan import (
+    PLAN_BINDING_ID,
     ConfirmationEvidence,
     DevelopingEvidence,
     IndexGuidance,
@@ -30,7 +38,7 @@ from elliottwaver.schemas.index_plan import (
     PlanTransition,
     TargetDistance,
 )
-from elliottwaver.schemas.market import Bar, MarketDataBundle
+from elliottwaver.schemas.market import WICK_UNVERIFIED, Bar, MarketDataBundle
 from elliottwaver.schemas.outlook import OutlookPeriod
 from elliottwaver.schemas.wave import PriceZone, WaveScenario
 from elliottwaver.util import digest
@@ -80,15 +88,20 @@ def size_index_tool(inputs: IndexSizingInput) -> IndexSizing:
 
 
 def confirmation_evidence(
-    scenario: WaveScenario, bundle: MarketDataBundle, atr: Sequence[float]
+    scenario: WaveScenario,
+    bundle: MarketDataBundle,
+    atr: Sequence[float],
+    *,
+    evidence_as_of: datetime | None = None,
 ) -> ConfirmationEvidence | None:
     # A developing endpoint can be displayed, but cannot anchor an issued plan.
+    cutoff = evidence_as_of or bundle.as_of
     pivots = [
         wave.pivot
         for wave in scenario.completed_waves
         if wave.pivot.state == "CONFIRMED"
         and wave.pivot.confirmed_at is not None
-        and wave.pivot.confirmed_at <= bundle.as_of
+        and wave.pivot.confirmed_at <= cutoff
     ]
     if not pivots:
         return None
@@ -108,14 +121,14 @@ def confirmation_evidence(
         bar = bundle.bars[index]
         value = float(atr[index])
         visible_at = max(
-            max(prior.usable_at, raw_prior.usable_at)
+            bar_available(prior, raw_prior, evidence_as_of is not None)
             for prior, raw_prior in zip(
                 bundle.bars[: index + 1],
                 bundle.raw_bars[: index + 1],
                 strict=True,
             )
         )
-        if visible_at > bundle.as_of:
+        if visible_at > cutoff or (evidence_as_of is not None and pivot.confirmed_at < visible_at):
             return None
         return ConfirmationEvidence(
             pivot_id=pivot.pivot_id,
@@ -180,6 +193,32 @@ def _market_gate(brief: Brief, policy: IndexGuidanceConfig) -> str | None:
         return "DATA_PENDING" if brief.cards or brief.status != "UNCLEAR" else "NO_QUALIFIED_CARD"
     if not brief.cards:
         return "NO_QUALIFIED_CARD"
+    structure = brief.cards[0].structure
+    if (
+        structure
+        and structure.nodes
+        and any(
+            rule.status == "PENDING" and rule.rule_id.startswith("SEGMENT_EXTREMA_")
+            for rule in structure.nodes[0].rules
+        )
+    ):
+        return "ORTHODOX_PROOF_PENDING"
+    if (
+        structure
+        and structure.nodes
+        and any(
+            rule.status == "PENDING"
+            and rule.rule_id
+            in {
+                SHORT_FIFTH_PROOF,
+                SHORT_C_PROOF,
+                RUNNING_FLAT_PROOF,
+                COMPOUND_PROOF,
+            }
+            for rule in structure.nodes[0].rules
+        )
+    ):
+        return "STRUCTURE_PROOF_PENDING"
     if brief.weekly_state == "INSUFFICIENT_DATA":
         return "BACKGROUND_MISSING"
     if brief.cross_timeframe and brief.cross_timeframe.state == "CONFLICT":
@@ -255,7 +294,11 @@ def build_index_guidance(
         else ()
     )
     reason = _market_gate(brief, policy)
-    confirmation = confirmation_evidence(scenario, prepared, atr) if scenario else None
+    confirmation = (
+        confirmation_evidence(scenario, prepared, atr, evidence_as_of=brief.evidence_as_of)
+        if scenario
+        else None
+    )
     advance = ()
     invalidations = ()
     stage_exits = ()
@@ -312,6 +355,13 @@ def build_index_guidance(
         )
     sizing = policy.sizing.get(brief.symbol)
     sizing_ready = sizing is not None and sizing.as_of <= brief.as_of <= sizing.valid_until
+    count_evidence = (
+        plan_structure_evidence(
+            primary.count_key, primary.variant, primary.structure, primary.parent_options
+        )
+        if primary is not None and not reason
+        else None
+    )
     tracks = []
     for horizon, holding in (("SHORT", policy.short_sessions), ("SWING", policy.swing_sessions)):
         length = policy.activation_sessions + holding - 1
@@ -352,6 +402,11 @@ def build_index_guidance(
                     brief.as_of,
                     brief.input_snapshot_id,
                     intraday_policy,
+                    *(
+                        (PLAN_BINDING_ID, brief.engine_version, brief.config_hash)
+                        if brief.engine_version.endswith("/classical_v1")
+                        else ()
+                    ),
                 ]
             )[:24],
             revision=1,
@@ -395,6 +450,7 @@ def build_index_guidance(
                 horizon=horizon,
                 holding_sessions=holding,
                 plan=plan,
+                structure_evidence=count_evidence,
                 observation=PlanObservation(
                     state=state,
                     next_index_price=next(
@@ -488,9 +544,20 @@ def _transition(
     effective_at: datetime | None = None,
 ) -> PlanTransition:
     session = session or period.end_session
+    identity = digest(plan)
     return PlanTransition(
         transition_id=digest(
-            [plan.mode, plan.plan_id, plan.revision, before, after, reason, session, source_id]
+            [
+                plan.mode,
+                plan.plan_id,
+                plan.revision,
+                identity,
+                before,
+                after,
+                reason,
+                session,
+                source_id,
+            ]
         )[:24],
         plan_id=plan.plan_id,
         revision=plan.revision,
@@ -503,7 +570,46 @@ def _transition(
         observable_at=observed_at,
         source_bar_id=source_id,
         coordinate_id=plan.index_coordinate_id,
+        plan_digest=identity,
     )
+
+
+def transition_plan_digest(
+    track: IndexTrack, transition: PlanTransition, previous: IndexTrack | None = None
+) -> str | None:
+    """Resolve legacy transitions only from the audited containing or preceding report."""
+    known = False
+    for candidate in (track, previous):
+        plan = candidate.plan if candidate else None
+        if plan is not None and (
+            plan.plan_id,
+            plan.revision,
+            plan.horizon,
+            plan.index_coordinate_id,
+        ) == (
+            transition.plan_id,
+            transition.revision,
+            transition.horizon,
+            transition.coordinate_id,
+        ):
+            known = True
+            identity = digest(plan)
+            if transition.plan_digest is None or transition.plan_digest == identity:
+                return identity
+    # A new report may carry a predecessor's cancellation after issuing a
+    # successor. It already contains the frozen digest even when the old
+    # report directory is not present in this settlement batch.
+    if (
+        not known
+        and track.plan is not None
+        and (
+            track.plan.parent_plan_id == transition.plan_id
+            and track.plan.revision == transition.revision + 1
+            and track.horizon == transition.horizon
+        )
+    ):
+        return transition.plan_digest
+    return None
 
 
 def compatible_plan_input(plan: IndexPlan, bundle: MarketDataBundle) -> bool:
@@ -609,6 +715,9 @@ def observe_plan(
         )
         if available > receipts_through:
             pending = "MISSING_SESSION_BAR"
+            break
+        if pair and (bar.range_source != "OHLC" or raw.range_source != "OHLC"):
+            pending = WICK_UNVERIFIED
             break
         prefix_available = available
         status, reason = obs.state, obs.reason
@@ -729,18 +838,31 @@ def _next_track(
         receipt_cutoff=max(brief.as_of, brief.generated_at),
     )
     kept = older.model_copy(update={"observation": observation, "transitions": changes})
-    if observation.quality != "OK" or observation.state == "TRIGGERED":
-        return kept
-    plan = draft.plan
-    new_bar = (
-        brief.last_bar_end_at is not None
-        and previous.last_bar_end_at is not None
-        and (brief.last_bar_end_at > previous.last_bar_end_at)
-    )
     policy_changed = (
         old_plan.policy_hash != brief.index_guidance.policy_hash
         or old_plan.analysis_config_hash != brief.config_hash
         or old_plan.engine_version != brief.engine_version
+    )
+    plan = draft.plan
+    compatible_count = plan is not None and plan.structure_key == old_plan.structure_key
+    if (
+        not policy_changed
+        and observation.quality == "OK"
+        and comparison.change not in {"NOT_COMPARABLE", "CONFIG_CHANGED"}
+        and older.structure_evidence is not None
+        and draft.structure_evidence is not None
+    ):
+        compatible_count, retains = compare_plan_structure(
+            older.structure_evidence, draft.structure_evidence
+        )
+        if compatible_count and retains:
+            kept = kept.model_copy(update={"structure_evidence": draft.structure_evidence})
+    if observation.quality != "OK" or observation.state == "TRIGGERED":
+        return kept
+    new_bar = (
+        brief.last_bar_end_at is not None
+        and previous.last_bar_end_at is not None
+        and (brief.last_bar_end_at > previous.last_bar_end_at)
     )
     if policy_changed and observation.state in WAIT_STATES:
         observed = (
@@ -786,7 +908,7 @@ def _next_track(
                 "pending_since": None,
             }
         )
-    if not policy_changed and plan.structure_key == old_plan.structure_key:
+    if not policy_changed and compatible_count:
         if observation.state in WAIT_STATES:
             observation = observation.model_copy(update={"reason": "WAIT_FOR_CLOSE"})
         return kept.model_copy(
@@ -856,11 +978,19 @@ def reconcile_index_guidance(
         previous.last_bar_end_at == brief.last_bar_end_at
         and previous.input_snapshot_id == brief.input_snapshot_id
         and earlier.policy_hash == guidance.policy_hash
+        and previous.config_hash == brief.config_hash
+        and previous.engine_version == brief.engine_version
         and guidance.sizing == earlier.sizing
     ):
         return earlier
     comparison_name = (
-        "POLICY_CHANGED" if earlier.policy_hash != guidance.policy_hash else comparison.change
+        "POLICY_CHANGED"
+        if (
+            earlier.policy_hash != guidance.policy_hash
+            or previous.config_hash != brief.config_hash
+            or previous.engine_version != brief.engine_version
+        )
+        else comparison.change
     )
     return guidance.model_copy(
         update={

@@ -25,7 +25,8 @@ from elliottwaver.data.tencent_provider import PARSER_VERSION as TENCENT_PARSER_
 from elliottwaver.data.tencent_provider import TencentProvider
 from elliottwaver.data.tushare_provider import PARSER_VERSION as TUSHARE_PARSER_VERSION
 from elliottwaver.data.tushare_provider import TushareProvider
-from elliottwaver.data.yahoo_provider import YahooIndexProvider
+from elliottwaver.data.yahoo_provider import DATED_INDEX_PARSER_VERSION, YahooIndexProvider
+from elliottwaver.data.yahoo_provider import PARSER_VERSION as YAHOO_PARSER_VERSION
 from elliottwaver.errors import DataError, InputError, SourceError
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
 from elliottwaver.timeframes import minutes
@@ -91,9 +92,13 @@ def fetch_bundle(
         raise InputError("--feed sip/iex applies only to US equities")
     try:
         if instrument.market == "US" and instrument.asset_type == "INDEX":
-            parser = "yahoo-chart-v1" if feed == "yahoo-index" else "massive-v1"
+            parser = (
+                (YAHOO_PARSER_VERSION if intraday else DATED_INDEX_PARSER_VERSION)
+                if feed == "yahoo-index"
+                else "massive-v1"
+            )
         elif instrument.market == "US":
-            parser = "yahoo-chart-v1" if feed == "yahoo" else "alpaca-rest-v1"
+            parser = YAHOO_PARSER_VERSION if feed == "yahoo" else "alpaca-rest-v1"
         elif feed in {"tencent-cn-index", "tencent-cn-equity"}:
             parser = TENCENT_PARSER_VERSION
         elif feed == "baostock":

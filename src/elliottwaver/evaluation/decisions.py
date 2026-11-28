@@ -9,6 +9,7 @@ import statistics
 from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -16,7 +17,7 @@ import pyarrow.parquet as pq
 from elliottwaver.brief import BriefRun, build_brief, compare_decisions
 from elliottwaver.config import Settings
 from elliottwaver.data.adjustment import provider_price_scale
-from elliottwaver.data.periods import as_weekly
+from elliottwaver.data.periods import as_weekly, sina_auction_empty, uses_sparse_sina_auction
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.engine.indicators import calculate
 from elliottwaver.engine.zigzag import extract
@@ -24,9 +25,11 @@ from elliottwaver.errors import DataError, InputError
 from elliottwaver.evaluation.events import EVENT_SPECS, INTRADAY_EVENTS
 from elliottwaver.evaluation.features import (
     FEATURE_VERSION,
+    INTRADAY_FEATURE_VERSIONS,
     SUPPORTED_FEATURE_VERSIONS,
     candidate_features,
     decision_features,
+    feature_version_matches_engine,
     intraday_outlook_features,
     outlook_features,
 )
@@ -90,6 +93,9 @@ def _load_protocol(path: Path) -> dict:
     feature_version = str(protocol.get("feature_version", FEATURE_VERSION))
     if feature_version not in SUPPORTED_FEATURE_VERSIONS:
         raise InputError("Unsupported feature_version")
+    engine = engine_rules_version(Settings(**protocol.get("settings", {})))
+    if not feature_version_matches_engine(feature_version, engine):
+        raise InputError("Evaluation feature version does not match the engine")
     if not protocol["samples"]:
         raise InputError("Protocol has no samples")
     for sample in protocol["samples"]:
@@ -137,7 +143,16 @@ def _decision_bars(bundle: MarketDataBundle, grid: dict, timeframe: str):
         bars = [bar for bar in bundle.bars if start <= bar.session_date <= end]
         if grid.get("cadence") == "EVERY_BAR":
             step = int(grid.get("step", 1))
-            return [(bar.start_at, bar) for bar in bars[::step]]
+            zone = ZoneInfo(bundle.instrument.timezone)
+            sparse = uses_sparse_sina_auction(bundle.instrument, timeframe, bundle.provenance.feed)
+            schedule = [
+                opened
+                for opened in bundle.expected_bar_starts
+                if start <= opened.astimezone(zone).date() <= end
+                and not (sparse and sina_auction_empty(opened))
+            ]
+            observed = {bar.start_at: bar for bar in bars}
+            return [(opened, observed.get(opened)) for opened in schedule[::step]]
         by_date = {bar.session_date: bar for bar in bars}
         return [(day, by_date[day]) for day in sorted(by_date)]
     sessions = bundle.sessions
@@ -163,12 +178,26 @@ def _confirmation_index(bars, pivot) -> int | None:
     return None
 
 
-def _confirmed_pivots(bars, raw_bars, atr, scales, tick_size) -> list[dict]:
+def _confirmed_pivots(
+    bars, raw_bars, atr, scales, tick_size, *, classical=False, live=False
+) -> list[dict]:
     rows = []
+    positions = {bar.bar_id: index for index, bar in enumerate(bars)} if classical else {}
     for scale in scales:
-        zigzag = extract(bars, atr, scale, tick_size)
+        zigzag = extract(
+            bars,
+            atr,
+            scale,
+            tick_size,
+            prefix_availability=classical,
+            receipt_bars=raw_bars if classical and live else None,
+        )
         for pivot in zigzag.confirmed:
-            confirm_index = _confirmation_index(bars, pivot)
+            confirm_index = (
+                positions.get(pivot.confirmed_bar_id)
+                if classical
+                else _confirmation_index(bars, pivot)
+            )
             raw_bar = raw_bars[pivot.index] if 0 <= pivot.index < len(raw_bars) else None
             raw_id = raw_bar.bar_id if raw_bar is not None else pivot.extreme_bar_id
             raw_price = pivot.price
@@ -191,6 +220,11 @@ def _confirmed_pivots(bars, raw_bars, atr, scales, tick_size) -> list[dict]:
                     ),
                     "price": pivot.price,
                     "raw_price": raw_price,
+                    **(
+                        {"raw_confirmation_bar_id": raw_bars[confirm_index].bar_id}
+                        if classical and confirm_index is not None
+                        else {}
+                    ),
                 }
             )
     return rows
@@ -318,9 +352,13 @@ def _window_source_hash(window, outcome, *, close_horizon: int | None = None) ->
 
 def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_scale=1.0):
     rows = []
+    feature_version = str(protocol.get("feature_version", FEATURE_VERSION))
     outlook = decision.get("outlook") or {}
     frozen_periods = tuple(
         OutlookPeriod.model_validate(period) for period in (outlook.get("periods") or ())
+    )
+    has_condition_audit = any(
+        case.get("condition_audit_version") for case in outlook.get("cases", ())
     )
     intraday = prepared.timeframe.endswith("m")
     allowed = (
@@ -352,6 +390,7 @@ def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_s
                     require_actual_receipt=decision.get("mode") == "LIVE",
                 )
             else:
+                audit_conditions = spec.outlook and has_condition_audit
                 window = outlook_window(
                     source,
                     prepared.bars[-1].session_date,
@@ -360,6 +399,8 @@ def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_s
                     issuance_factors=prepared.factors,
                     outcome_as_of=cutoff,
                     price_scale=price_scale,
+                    audit_conditions=audit_conditions,
+                    require_actual_receipt=audit_conditions and decision.get("mode") == "LIVE",
                 )
         else:
             window = outcome_window(
@@ -392,7 +433,8 @@ def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_s
                 else None
             )
         label_available_at = due_bar.usable_at.isoformat() if due_bar is not None else None
-        if intraday:
+        if intraday or (spec.outlook and has_condition_audit):
+            # A typed window is mature only once its entire prefix is observable.
             label_available_at = (
                 max(bar.usable_at for bar in window.bars).isoformat()
                 if len(window.bars) == horizon and all(window.bars)
@@ -412,6 +454,7 @@ def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_s
                         current,
                         atr,
                         rank=("PRIMARY", "ALTERNATE_1", "ALTERNATE_2").index(case.slot) + 1,
+                        feature_version=feature_version,
                     )
                     features.update(
                         outlook_features(
@@ -423,7 +466,7 @@ def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_s
                             window_state=(decision.get("window_comparison") or {}).get("state"),
                         )
                     )
-                    if intraday and str(protocol.get("feature_version", FEATURE_VERSION)) == "5":
+                    if intraday and feature_version in INTRADAY_FEATURE_VERSIONS:
                         features.update(
                             intraday_outlook_features(
                                 case,
@@ -466,6 +509,11 @@ def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_s
                         "trigger_bar_id": outcome.bar_id,
                         "value": outcome.value,
                         "triggers": list(outcome.evidence),
+                        **(
+                            {"condition_audit": outcome.condition_audit.model_dump(mode="json")}
+                            if outcome.condition_audit is not None
+                            else {}
+                        ),
                         "period_sessions": [list(item) for item in window.period_sessions],
                         "period_starts": [item.isoformat() for item in window.period_starts],
                         "period_ends": [item.isoformat() for item in window.period_ends],
@@ -507,7 +555,9 @@ def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_s
                     "source_hash": _window_source_hash(
                         window, outcome, close_horizon=horizon if is_close else None
                     ),
-                    "features": candidate_features(scenario, current, atr, rank=rank)
+                    "features": candidate_features(
+                        scenario, current, atr, rank=rank, feature_version=feature_version
+                    )
                     if scenario
                     else None,
                 }
@@ -664,7 +714,7 @@ def evaluate_protocol(
     cache_root = Path(protocol.get("cache_root", ".cache/elliottwaver"))
     settings = Settings(**protocol.get("settings", {}))
     store = SnapshotStore(cache_root)
-    advanced = settings.analysis.engine_profile == "hierarchical_v1"
+    advanced = settings.analysis.engine_profile != "classic_v4"
     forced_model = load_model(Path(model), operational=True) if model else None
     registry = ModelRegistry(Path(model_registry)) if model_registry else None
     if model_approved_at and forced_model is None:
@@ -699,12 +749,12 @@ def evaluate_protocol(
                 f"{source_timeframe} evaluation requires a matching snapshot for {symbol}"
             )
         timeframe = source_timeframe
-        raw_availability = {bar.start_at: bar.usable_at for bar in bundle.raw_bars}
+        raw_signal = {bar.start_at: bar for bar in bundle.raw_bars}
         superseded = set()
         if timeframe.endswith("m") and receipts is None:
             next_available = None
             for bar in reversed(bundle.bars):
-                paired = max(bar.usable_at, raw_availability[bar.start_at])
+                paired = max(bar.usable_at, raw_signal[bar.start_at].usable_at)
                 if next_available is not None and next_available <= paired:
                     superseded.add(bar.start_at)
                 next_available = paired if next_available is None else min(paired, next_available)
@@ -713,13 +763,21 @@ def evaluate_protocol(
         previous_run: BriefRun | None = None
         for decision_day, decision_bar in _decision_bars(bundle, protocol["grid"], timeframe):
             available_at = (
-                max(decision_bar.usable_at, raw_availability[decision_bar.start_at])
+                max(decision_bar.usable_at, raw_signal[decision_bar.start_at].usable_at)
                 if decision_bar is not None
                 else None
             )
+            signal_start = (
+                (decision_bar.start_at if decision_bar is not None else decision_day)
+                if timeframe.endswith("m")
+                else None
+            )
             decision_marker = (
-                decision_bar.start_at.isoformat()
-                if timeframe.endswith("m") and decision_bar is not None
+                signal_start.isoformat() if isinstance(signal_start, datetime) else decision_day
+            )
+            session_day = (
+                signal_start.astimezone(ZoneInfo(bundle.instrument.timezone)).date()
+                if isinstance(signal_start, datetime)
                 else decision_day
             )
             decision_id = digest(
@@ -734,11 +792,7 @@ def evaluate_protocol(
                 "mode": "FROZEN_DATA_REPLAY",
                 "feed": bundle.provenance.feed,
                 "adjustment": bundle.provenance.adjustment,
-                "decision_date": (
-                    decision_bar.session_date.isoformat()
-                    if timeframe.endswith("m") and decision_bar is not None
-                    else str(decision_day)
-                ),
+                "decision_date": str(session_day),
                 "decision_at": (
                     available_at.isoformat()
                     if timeframe.endswith("m") and available_at is not None
@@ -747,9 +801,14 @@ def evaluate_protocol(
                 "source_snapshot_id": snapshot_id,
                 "as_of": available_at.isoformat() if available_at is not None else None,
             }
-            if timeframe.endswith("m") and decision_bar is not None:
-                identity["last_bar_end_at"] = decision_bar.end_at.isoformat()
-                identity["signal_bar_start_at"] = decision_bar.start_at.isoformat()
+            if isinstance(signal_start, datetime):
+                identity["last_bar_end_at"] = (
+                    decision_bar.end_at.isoformat() if decision_bar else None
+                )
+                identity["signal_bar_start_at"] = signal_start.isoformat()
+                identity["grid_signal_bar_id"] = (
+                    raw_signal[signal_start].bar_id if decision_bar else None
+                )
             if decision_bar is not None and decision_bar.start_at in superseded:
                 decisions.append(
                     {
@@ -790,7 +849,9 @@ def evaluate_protocol(
             request = AnalysisRequest(
                 symbol=symbol,
                 as_of=decision_cutoff,
+                evidence_as_of=receipt.evidence_as_of if receipt is not None else None,
                 end=decision_bar.session_date if receipt is None else None,
+                bar_end_at=decision_bar.end_at if timeframe.endswith("m") else None,
                 mode="LIVE" if receipt is not None else "FROZEN_DATA_REPLAY",
                 timeframe=timeframe,
                 allow_gaps=protocol.get("allow_gaps", False),
@@ -811,12 +872,19 @@ def evaluate_protocol(
                         and receipt.window_comparison.reason != "未启用换窗复核"
                     ),
                 )
-                if receipt is not None and (
-                    (
-                        timeframe.endswith("m")
-                        and run.prepared.bars[-1].end_at != decision_bar.end_at
+                if timeframe.endswith("m") and (
+                    run.prepared.raw_bars[-1].end_at != decision_bar.end_at
+                    or (
+                        receipt is None
+                        and run.prepared.raw_bars[-1].bar_id
+                        != raw_signal[decision_bar.start_at].bar_id
                     )
-                    or run.result.result_digest != receipt.result_digest
+                ):
+                    raise DataError(
+                        "SIGNAL_INTERVAL_UNAVAILABLE: analysis did not use the registered bar"
+                    )
+                if receipt is not None and (
+                    run.result.result_digest != receipt.result_digest
                     or run.brief.outlook != receipt.outlook
                     or run.brief.window_comparison != receipt.window_comparison
                     or run.brief.wave_relations != receipt.wave_relations
@@ -884,6 +952,8 @@ def evaluate_protocol(
                     indicators.atr,
                     settings.analysis.scales,
                     prepared.instrument.tick_size,
+                    classical=settings.analysis.engine_profile == "classical_v1",
+                    live=receipt is not None,
                 )
                 pivot_rewrite_count = None
                 pivot_new_count = None
@@ -919,10 +989,23 @@ def evaluate_protocol(
                     if previous_run is not None
                     else None
                 )
+                structural_key_changed = primary_switch
+                if (
+                    settings.analysis.engine_profile == "classical_v1"
+                    and primary_switch is not None
+                ):
+                    primary_switch = (
+                        comparison.structure_change in {"COUNT_CHANGED", "ALTERNATE_PROMOTED"}
+                        if comparison is not None
+                        and comparison.input_change == "NONE"
+                        and comparison.change != "SEARCH_LIMITED"
+                        else None
+                    )
                 decision = {
                     **identity,
                     "decision_at": (issued.readable_at if issued else decision_cutoff).isoformat(),
                     "input_snapshot_id": prepared.snapshot_id,
+                    "signal_bar_id": prepared.raw_bars[-1].bar_id,
                     "status": result.status,
                     "analyzable": analyzable,
                     "engine_version": result.engine_version,
@@ -970,9 +1053,24 @@ def evaluate_protocol(
                     "pivot_rewrite_count": pivot_rewrite_count,
                     "pivot_new_count": pivot_new_count,
                     "primary_switch": primary_switch,
+                    **(
+                        {"primary_structure_key_changed": structural_key_changed}
+                        if settings.analysis.engine_profile == "classical_v1"
+                        else {}
+                    ),
                     "previous_change": comparison.change if comparison else None,
                     "previous_reason": comparison.reason if comparison else None,
                     "previous_events": comparison.events if comparison else (),
+                    **(
+                        {
+                            "previous_grouping_followups": tuple(
+                                item.model_dump(mode="json")
+                                for item in comparison.grouping_followups
+                            ),
+                        }
+                        if comparison and comparison.grouping_followups
+                        else {}
+                    ),
                     "previous_input_change": comparison.input_change if comparison else None,
                     "previous_structure_change": comparison.structure_change
                     if comparison
@@ -1003,7 +1101,11 @@ def evaluate_protocol(
                     decision.update(
                         as_of=decision_cutoff.isoformat(),
                         mode="LIVE",
+                        evidence_as_of=receipt.evidence_as_of.isoformat()
+                        if receipt.evidence_as_of
+                        else None,
                         issued_brief_digest=receipt.brief_digest,
+                        issued_source_snapshot_id=receipt.source_snapshot_id,
                         result_digest=result.result_digest,
                     )
                 if analyzable and result.status != "SEARCH_LIMITED":
@@ -1103,6 +1205,9 @@ def read_evaluation_manifest(directory: Path) -> dict:
         or not isinstance(protocol, dict)
         or manifest.get("feature_version") not in SUPPORTED_FEATURE_VERSIONS
         or manifest["feature_version"] != str(protocol.get("feature_version", FEATURE_VERSION))
+        or not feature_version_matches_engine(
+            manifest["feature_version"], manifest.get("engine_version")
+        )
         or set(manifest.get("files", {})) != {"decisions.jsonl", "events.parquet", "summary.json"}
     ):
         raise InputError(f"Unsupported evaluation manifest: {directory}")

@@ -42,6 +42,17 @@ def load_calendar(instrument: Instrument, start: date, end: date) -> TradingCale
         import exchange_calendars as xcals
         import pandas as pd
 
+        extended_end = end + timedelta(days=21)
+        if instrument.market == "CN":
+            from exchange_calendars.exchange_calendar_xshg import XSHGExchangeCalendar
+
+            # The extra days are convenient for callers, not required data.
+            # Providers already return a padded calendar. Resampling such an
+            # input near the last known year must not invalidate covered days.
+            through = XSHGExchangeCalendar.bound_max().date()
+            if end > through:
+                raise ValueError("requested date exceeds the published XSHG holiday calendar")
+            extended_end = min(extended_end, through)
         calendar = xcals.get_calendar(
             "XNYS" if instrument.market == "US" else "XSHG",
             start=(
@@ -49,13 +60,13 @@ def load_calendar(instrument: Instrument, start: date, end: date) -> TradingCale
                 if instrument.market == "CN"
                 else start - timedelta(days=50)
             ),
-            end=end + timedelta(days=21),
+            end=extended_end,
         )
         labels = calendar.sessions_in_range(
             max(start - timedelta(days=40), XSHG_MIN_DATE)
             if instrument.market == "CN"
             else start - timedelta(days=40),
-            end + timedelta(days=14),
+            min(end + timedelta(days=14), calendar.last_session.date()),
         )
         sessions = tuple(
             Session(

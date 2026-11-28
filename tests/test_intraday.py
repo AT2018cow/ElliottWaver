@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 import pyarrow.parquet as pq
 import pytest
+from exchange_calendars.exchange_calendar_xshg import XSHGExchangeCalendar
 from typer.testing import CliRunner
 
 import elliottwaver.brief as brief_module
@@ -22,8 +23,10 @@ from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.engine.hierarchical import IntervalMatch
 from elliottwaver.engine.intraday_link import link_intraday_timeframes
 from elliottwaver.engine.matcher import SearchBudget
+from elliottwaver.errors import DataError
 from elliottwaver.evaluation.decisions import evaluate_protocol
 from elliottwaver.evaluation.events import EVENT_SPECS
+from elliottwaver.evaluation.features import CLASSICAL_FEATURE_VERSION
 from elliottwaver.evaluation.outcomes import (
     OutcomeWindow,
     evaluate_outlook_event,
@@ -142,6 +145,46 @@ def test_background_resample_refuses_an_incomplete_coarse_window():
     broken = bundle.model_copy(update={"bars": tuple(bars), "raw_bars": tuple(bars)})
     result = resample_bundle(broken, "60m", as_of=broken.as_of)
     assert all(not (bar.start_at <= removed.start_at < bar.end_at) for bar in result.bars)
+
+
+def test_cn_background_stays_available_near_the_published_calendar_boundary():
+    base = demo_bundle("000688.SH", timeframe="15m")
+    limit = XSHGExchangeCalendar.bound_max().date()
+    end = limit - timedelta(days=20)
+    calendar = load_calendar(base.instrument, end - timedelta(days=7), end)
+    observed = max(row for row in calendar.dates if row <= end)
+    assert calendar.dates[-1] > observed
+    assert calendar.dates[-1] + timedelta(days=21) > limit
+    session = calendar.session(observed)
+    bars = tuple(
+        row.model_copy(
+            update={
+                "start_at": opened,
+                "end_at": closed,
+                "available_at": closed,
+                "observed_at": closed,
+                "session_date": observed,
+            }
+        )
+        for row, (opened, closed) in zip(base.bars[:16], intraday_windows(session, 15), strict=True)
+    )
+    source = base.model_copy(
+        update={
+            "as_of": session.close_at,
+            "bars": bars,
+            "raw_bars": bars,
+            "sessions": calendar.dates,
+            "expected_bar_starts": tuple(row.start_at for row in bars),
+        }
+    )
+    hourly = resample_bundle(source, "60m")
+    assert tuple((row.start_at, row.end_at) for row in hourly.raw_bars) == tuple(
+        intraday_windows(session, 60)
+    )
+    assert all(row.session_date == observed for row in hourly.bars)
+    assert max(hourly.sessions) <= limit
+    with pytest.raises(DataError, match="CALENDAR_UNAVAILABLE"):
+        load_calendar(base.instrument, limit, limit + timedelta(days=1))
 
 
 def test_daily_background_waits_for_native_bars_and_preserves_missing_sessions():
@@ -409,6 +452,47 @@ def test_daily_endpoint_maps_to_shortened_session_only_with_matching_complete_pr
     assert intraday_link_module._daily_endpoints(daily, broken)(point) is None
     different = point.model_copy(update={"price": native.high + 0.01})
     assert intraday_link_module._daily_endpoints(daily, hourly)(different) is None
+
+
+def test_classical_intraday_endpoint_requires_unique_price_and_exact_parent_ohlc():
+    fixture = demo_bundle("SPX", timeframe="15m")
+    children = tuple(
+        bar.model_copy(update={"open": p, "close": p, "high": p + 1, "low": p - 1})
+        for bar, p in zip(fixture.bars[:4], (101.0, 109.0, 104.0, 106.0), strict=True)
+    )
+    child = fixture.model_copy(update={"bars": children, "raw_bars": children})
+    hour = children[0].model_copy(
+        update={
+            "high": 110.0,
+            "low": 100.0,
+            "close": 106.0,
+            "end_at": children[-1].end_at,
+            "available_at": children[-1].end_at,
+        }
+    )
+    parent = fixture.model_copy(update={"timeframe": "60m", "bars": (hour,), "raw_bars": (hour,)})
+    pivot = PivotPoint(
+        pivot_id="high",
+        index=0,
+        extreme_at=hour.start_at,
+        extreme_bar_id=hour.bar_id,
+        price=110.0,
+        kind="HIGH",
+        state="CONFIRMED",
+        scale=1.0,
+        threshold_at_extreme=1.0,
+    )
+    find = intraday_link_module._intraday_endpoints
+    assert find(parent, child)(pivot) == 1
+    repeated = (*children[:2], children[2].model_copy(update={"high": 110.0}), children[3])
+    tied = child.model_copy(update={"bars": repeated, "raw_bars": repeated})
+    assert find(parent, tied)(pivot) is None
+    wrong_raw = (*children[:3], children[3].model_copy(update={"close": 105.0}))
+    mismatched = child.model_copy(update={"raw_bars": wrong_raw})
+    assert find(parent, mismatched)(pivot) is None
+    missing = (*children[:1], *children[2:])
+    incomplete = child.model_copy(update={"bars": missing, "raw_bars": missing})
+    assert find(parent, incomplete)(pivot) is None
 
 
 def test_intraday_replay_uses_only_bars_available_at_each_prefix():
@@ -854,6 +938,130 @@ def test_forward_evaluation_uses_same_day_live_receipts(
     assert pq.read_table(out / "events.parquet").num_rows > 0
 
 
+def test_forward_rebuilds_late_prefix_from_the_original_live_receipt(tmp_path):
+    bundle = demo_bundle("AAPL", timeframe="15m")
+    day = bundle.bars[-1].session_date
+    index = next(i for i, bar in enumerate(bundle.bars) if bar.session_date == day)
+    assert index >= 130 and bundle.bars[index + 1].session_date == day
+    rows = tuple(bar.model_copy(update={"observed_at": bar.end_at}) for bar in bundle.bars)
+    quotes = (107, 111, 152, 117)
+    session = tuple(
+        bar.model_copy(update=dict(open=p, high=p, low=p, close=p))
+        for bar, p in zip(rows[index - 3 : index + 1], quotes, strict=True)
+    )
+    rows = (*rows[: index - 3], *session, *rows[index + 1 :])
+    signal = rows[index]
+    market_at = signal.usable_at
+    late = market_at + timedelta(seconds=8)
+    raw = (
+        *rows[: index - 2],
+        rows[index - 2].model_copy(update={"observed_at": late}),
+        rows[index - 1],
+        signal.model_copy(update={"observed_at": market_at + timedelta(seconds=1)}),
+        *rows[index + 1 :],
+    )
+    source = bundle.model_copy(update={"bars": rows, "raw_bars": raw})
+    store = SnapshotStore(tmp_path / "cache")
+    source_id = store.save(source)
+    revised = raw[index].model_copy(update={"volume": raw[index].volume + 1})
+    outcome = source.model_copy(update={"raw_bars": (*raw[:index], revised, *raw[index + 1 :])})
+    outcome_id = store.save(outcome)
+    cfg = Settings(
+        analysis=dict(engine_profile="classical_v1", scales=(0.5,), max_analysis_bars=70),
+        search=dict(max_subwave_depth=0, max_expansions=3000),
+    )
+    issued = late + timedelta(seconds=1)
+    run = build_brief(
+        AnalysisRequest(symbol="AAPL", timeframe="15m", as_of=market_at, evidence_as_of=late),
+        source,
+        cfg,
+        check_windows=False,
+        outlook_issued_at=issued,
+    )
+    recorded = replace(run, brief=run.brief.model_copy(update={"generated_at": issued}))
+    reports = tmp_path / "issued"
+    publish_brief(recorded, reports, formats=(), clock=lambda: issued)
+
+    data = {
+        "protocol_version": "1",
+        "data_status": "SEALED_FORWARD_HOLDOUT",
+        "cache_root": str(store.root),
+        "feature_version": CLASSICAL_FEATURE_VERSION,
+        "settings": cfg.model_dump(mode="json"),
+        "samples": [
+            {
+                "symbol": "AAPL",
+                "asset_type": "EQUITY",
+                "source_timeframe": "15m",
+                "snapshot_id": outcome_id,
+            }
+        ],
+        "events": ["ADVANCE_FIRST_15M_5B_V1"],
+        "grid": {"cadence": "EVERY_BAR", "step": 26, "start": str(day), "end": str(day)},
+    }
+    path = tmp_path / "clock-protocol.json"
+    path.write_text(json.dumps(data))
+    out = tmp_path / "evaluation"
+    evaluate_protocol(path, out, issued_reports=reports)
+    (decision,) = [json.loads(line) for line in (out / "decisions.jsonl").read_text().splitlines()]
+    assert decision["last_bar_end_at"] == signal.end_at.isoformat()
+    assert decision["signal_bar_id"] == raw[index].bar_id
+    assert decision["grid_signal_bar_id"] == revised.bar_id != raw[index].bar_id
+    assert decision["source_snapshot_id"] == outcome_id
+    assert decision["issued_source_snapshot_id"] == source_id != outcome_id
+    assert (decision["as_of"], decision["evidence_as_of"], decision["decision_at"]) == tuple(
+        t.isoformat() for t in (market_at, late, issued)
+    )
+    assert decision["issued_brief_digest"] == run.brief.brief_digest
+    assert decision["result_digest"] == run.result.result_digest
+    (pivot,) = [p for p in decision["new_pivots"] if p["price"] == 152]
+    assert pivot["confirmed_at"] == late.isoformat()
+    assert pivot["raw_confirmation_bar_id"] == raw[index].bar_id
+    assert pivot["bars_to_confirm"] == 1
+
+
+def test_intraday_grid_keeps_missing_scheduled_slots_and_sampling_phase(tmp_path):
+    source = demo_bundle("SPX", timeframe="15m")
+    day = source.bars[-1].session_date
+    slots = tuple(bar for bar in source.bars if bar.session_date == day)
+    assert len(slots) >= 5
+    missing = slots[2]
+    raw = tuple(b for b in source.raw_bars if b.start_at != missing.start_at)
+    source = source.model_copy(update={"bars": raw, "raw_bars": raw})
+    store = SnapshotStore(tmp_path / "snapshots")
+    data = {
+        "protocol_version": "1",
+        "cache_root": str(store.root),
+        "samples": [
+            {
+                "symbol": "SPX",
+                "asset_type": "INDEX",
+                "source_timeframe": "15m",
+                "snapshot_id": store.save(source),
+            }
+        ],
+        "events": ["ADVANCE_FIRST_15M_5B_V1"],
+        "grid": {"cadence": "EVERY_BAR", "step": 2, "start": str(day), "end": str(day)},
+    }
+    path = tmp_path / "missing-protocol.json"
+    path.write_text(json.dumps(data))
+    out = tmp_path / "missing-evaluation"
+    evaluate_protocol(path, out)
+    rows = [json.loads(line) for line in (out / "decisions.jsonl").read_text().splitlines()]
+    assert [r["signal_bar_start_at"] for r in rows] == [b.start_at.isoformat() for b in slots[::2]]
+    absent = rows[1]
+    assert (absent["decision_date"], absent["status"], absent["grid_signal_bar_id"]) == (
+        str(day),
+        "INPUT_UNAVAILABLE",
+        None,
+    )
+    assert not absent["analyzable"]
+    assert all(
+        r["decision_id"] != absent["decision_id"]
+        for r in pq.read_table(out / "events.parquet").to_pylist()
+    )
+
+
 def test_same_day_intraday_history_orders_by_last_bar_not_insertion(tmp_path):
     bundle = demo_bundle("600519.SH", timeframe="60m")
     runs = []
@@ -1018,6 +1226,9 @@ def test_intraday_grid_supersedes_late_raw_bar(tmp_path):
     }
     skipped = decisions[older.start_at.isoformat()]
     assert skipped["status"] == "SUPERSEDED" and not skipped["analyzable"]
+    assert skipped["as_of"] == decisions[newer.start_at.isoformat()]["as_of"]
+    assert skipped["grid_signal_bar_id"] == raw[100].bar_id
+    assert decisions[newer.start_at.isoformat()]["signal_bar_id"] == raw[101].bar_id
     assert decisions[newer.start_at.isoformat()]["analyzable"]
     assert all(
         row["decision_id"] != skipped["decision_id"]

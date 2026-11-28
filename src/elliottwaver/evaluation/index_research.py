@@ -21,8 +21,9 @@ from elliottwaver.evaluation.index_execution import (
     matched_entries,
     replay_execution,
 )
-from elliottwaver.evaluation.index_plans import settle_index_track
-from elliottwaver.index_intraday import ParentIssuance, verify_price_basis
+from elliottwaver.evaluation.index_plans import published_plan_transitions, settle_index_track
+from elliottwaver.index_guidance import transition_plan_digest
+from elliottwaver.index_intraday import ParentIssuance, intraday_transition_id, verify_price_basis
 from elliottwaver.schemas.index_execution import (
     ExecutionSignal,
     Split,
@@ -154,6 +155,9 @@ def _next_split_cutoffs(grid):
 
 
 def _check_intraday_witness(plan, parent, issued, scan, received, track, store, *, live):
+    identity = digest(plan)
+    if track.plan_digest is not None and track.plan_digest != identity:
+        raise InputError("Intraday receipt refers to different frozen plan terms")
     context = scan.index_context.intraday
     witness = next((item for item in context.inputs if item.timeframe == "15m"), None)
     if witness is None or scan.input_snapshot_id != witness.snapshot_id:
@@ -174,7 +178,7 @@ def _check_intraday_witness(plan, parent, issued, scan, received, track, store, 
     daily = store.load(plan.input_snapshot_id)
     price_basis = verify_price_basis(
         plan,
-        ParentIssuance(parent.brief_digest, issued, daily),
+        ParentIssuance(parent.brief_digest, issued, daily, identity),
         child,
         observed_cutoff=received,
     )
@@ -187,6 +191,10 @@ def _check_intraday_witness(plan, parent, issued, scan, received, track, store, 
         pair = pairs.get(item.raw_bar_id)
         if (
             pair is None
+            or item.transition_id
+            != intraday_transition_id(
+                plan, item.method, item.status, item.raw_bar_id, identity=identity
+            )
             or pair[1].end_at != item.bar_end_at
             or item.observable_at is None
             or not bar_available(*pair, live) <= item.observable_at <= received
@@ -224,10 +232,12 @@ def _register_plans(
     observed = defaultdict(list)
     intraday = defaultdict(list)
     policy_rejected = set()
+    daily_archives = []
     for (timeframe, session, _), (brief, received) in archives.items():
         if brief.adjustment != protocol.index_adjustment or received > data_cutoff:
             continue
         if timeframe == "1d" and brief.feed == protocol.index_feed:
+            daily_archives.append((brief, received))
             if (
                 protocol.analysis_config_hash and brief.config_hash != protocol.analysis_config_hash
             ) or (
@@ -284,22 +294,17 @@ def _register_plans(
                     raise InputError("Live receipt has no contemporaneously preserved index bar")
                 market_bars.setdefault(session, (bar, raw, received))
     published_transitions = defaultdict(list)
-    for items in observed.values():
-        for newer, received in items:
-            if newer.index_guidance is None:
-                continue
-            for current in newer.index_guidance.tracks:
-                for transition in current.transitions:
-                    if transition.to_state in {
-                        "CANCELLED",
-                        "INVALIDATED",
-                        "STAGE_EXIT",
-                        "TARGET_REACHED",
-                        "AMBIGUOUS",
-                    }:
-                        published_transitions[(transition.plan_id, transition.revision)].append(
-                            max(received, transition.observable_at)
-                        )
+    daily_by_digest = {brief.brief_digest: brief for brief, _ in daily_archives}
+    for newer, received in daily_archives:
+        for key, transition in published_plan_transitions(newer, daily_by_digest):
+            if transition.to_state in {
+                "CANCELLED",
+                "INVALIDATED",
+                "STAGE_EXIT",
+                "TARGET_REACHED",
+                "AMBIGUOUS",
+            }:
+                published_transitions[key].append(max(received, transition.observable_at))
 
     next_split = _next_split_cutoffs(protocol.grid)
     verified_scans = set()
@@ -409,8 +414,7 @@ def _register_plans(
                 not plan
                 or plan.decision_session != slot.session
                 or not any(
-                    t.reason == "PLAN_ISSUED"
-                    and (t.plan_id, t.revision) == (plan.plan_id, plan.revision)
+                    t.reason == "PLAN_ISSUED" and transition_plan_digest(track, t) == digest(plan)
                     for t in track.transitions
                 )
             ):
@@ -446,16 +450,13 @@ def _register_plans(
                 continue
             related = [
                 (received, current)
-                for candidates in observed.values()
-                for newer, received in candidates
+                for newer, received in daily_archives
                 if issued <= received <= slot.label_by and newer.index_guidance
                 for current in newer.index_guidance.tracks
                 if current.plan == plan
             ]
             cancelled = [
-                at
-                for at in published_transitions[(plan.plan_id, plan.revision)]
-                if issued <= at <= slot.label_by
+                at for at in published_transitions[identity] if issued <= at <= slot.label_by
             ]
             # Purge the newest possible plan label and its availability at the split boundary.
             if plan.periods[-1].end_at > slot.label_by:
@@ -567,6 +568,11 @@ def _register_plans(
                     for scan, received, t in candidates
                     for item in t.variants
                     if item.method == method
+                    and t.plan_digest in {None, identity}
+                    and item.transition_id
+                    == intraday_transition_id(
+                        plan, method, "TRIGGERED", item.raw_bar_id, identity=identity
+                    )
                     and t.price_basis
                     == ("SAME_FEED" if scan.feed == plan.feed else "CROSS_FEED_VERIFIED")
                     and item.status == "TRIGGERED"

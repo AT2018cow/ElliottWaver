@@ -14,7 +14,7 @@ from elliottwaver.engine.templates import IMPULSE
 from elliottwaver.engine.timeframe_link import link_timeframes
 from elliottwaver.engine.zigzag import ZigZagResult
 from elliottwaver.schemas.market import AnalysisRequest, Bar, MarketDataBundle, Provenance
-from elliottwaver.schemas.wave import PivotPoint, WaveLabel, WaveScenario
+from elliottwaver.schemas.wave import PivotPoint, RuleResult, WaveLabel, WaveScenario
 from elliottwaver.service import AnalysisService
 from elliottwaver.util import digest
 
@@ -207,10 +207,17 @@ def _link_contexts(
     two_parents=False,
     historical=False,
     depth=1,
+    classical=False,
+    class_root=True,
+    stale_child_coordinate=False,
+    interior_revision=False,
+    work_limit=1000,
+    earlier_cutoff=False,
+    late_child_proof=False,
 ):
     from elliottwaver.data.periods import as_weekly
     from elliottwaver.engine.templates import TEMPLATES
-    from elliottwaver.schemas.wave import WaveStructure
+    from elliottwaver.schemas.wave import StructureNode, StructurePoint, WaveStructure
 
     prices = [
         110,
@@ -246,6 +253,8 @@ def _link_contexts(
     ]
     if equal_extreme:
         prices[8] = prices[9]
+    if interior_revision:
+        prices[13] = 158
     bars = []
     for index, price in enumerate(prices):
         day = date(2024, 1, 8) + timedelta(days=(index // 5) * 7 + index % 5)
@@ -301,6 +310,11 @@ def _link_contexts(
         )
         if raw_revision:
             raw_daily = daily_bars
+    if interior_revision:
+        # A middle week disagrees, even though the weeks that hold the two
+        # orthodox endpoints remain numerically identical across feeds.
+        changed = daily_bars[8].model_copy(update={"low": 121})
+        daily_bars = (*daily_bars[:8], changed, *daily_bars[9:])
     daily = MarketDataBundle(
         instrument=instrument,
         as_of=source.as_of,
@@ -341,11 +355,54 @@ def _link_contexts(
         labels = next(template.labels for template in TEMPLATES if template.name == pattern)
         completed = pivots if stage == "COMPLETE" else pivots[:-1]
         identifier = digest([pattern, stage, pivots])[:24]
-        # The matcher consumes the certificate status here. Child proof algorithms have
-        # separate tests with real finer pivots.
+        # Tests of cross-period mapping use an abstract root certificate. Separate tests
+        # exercise the child proof algorithm with real finer pivots.
+        nodes = (
+            (
+                StructureNode(
+                    node_id=identifier,
+                    pattern_type=pattern,
+                    timeframe="1d",
+                    direction="UP",
+                    stage=stage,
+                    points=tuple(
+                        StructurePoint(
+                            point_id=p.pivot_id,
+                            pivot=p,
+                            bar_id=daily.raw_bars[p.index].bar_id,
+                            price_coordinate_id=(
+                                "old-coordinate"
+                                if stale_child_coordinate
+                                else daily.provenance.price_coordinate_id
+                            ),
+                        )
+                        for p in pivots
+                    ),
+                    status="VERIFIED",
+                    verified_depth=1,
+                    rules=(
+                        RuleResult(
+                            rule_id="LATE_WITNESS",
+                            status="PASS",
+                            reason="later",
+                            known_at=source.as_of + timedelta(seconds=1),
+                        ),
+                    )
+                    if late_child_proof
+                    else (),
+                ),
+            )
+            if classical and class_root
+            else ()
+        )
         structure = (
             WaveStructure(
-                root_id=identifier, status="VERIFIED", requested_depth=1, verified_depth=1, nodes=()
+                version="classical_structure_v1" if classical else "hierarchical_v1",
+                root_id=identifier,
+                status="VERIFIED",
+                requested_depth=1,
+                verified_depth=1,
+                nodes=nodes,
             )
             if verified
             else None
@@ -366,7 +423,11 @@ def _link_contexts(
 
     upper_points = points(
         weekly,
-        [0, 1, 2, 3, 4, 5] if fixed_weekly else [0, 1, 2, 3, 4],
+        [0, 2, 3, 4, 5]
+        if interior_revision
+        else [0, 1, 2, 3, 4, 5]
+        if fixed_weekly
+        else [0, 1, 2, 3, 4],
         True,
         other_tip=not fixed_weekly,
     )
@@ -378,6 +439,8 @@ def _link_contexts(
         daily_indices = [9, 10, 11, 12, 13, 14]
     elif variant_pattern == "ZIGZAG_ABC":
         daily_indices = [19, 21, 22, 24]
+    elif interior_revision:
+        daily_indices = [4, 5, 6, 7, 8, 13]
     else:
         daily_indices = [4, 5, 6, 7, 8, 9] if not gap else [4, 5, 6, 7, 8]
     lower_points = points(daily, daily_indices, variant_pattern == "IMPULSE")
@@ -390,7 +453,14 @@ def _link_contexts(
     )
     upper = SimpleNamespace(qualified=parents, result=SimpleNamespace(scenarios=parents))
     return link_timeframes(
-        context, daily, upper, weekly, as_of=source.as_of, depth=depth, budget=SearchBudget(1000)
+        context,
+        daily,
+        upper,
+        weekly,
+        as_of=raw[14].usable_at if earlier_cutoff else source.as_of,
+        depth=depth,
+        budget=SearchBudget(work_limit),
+        classical=classical,
     )
 
 
@@ -400,6 +470,28 @@ def test_link_timeframes_marks_exact_weekly_leg():
     )
     assert (relation.status, relation.relation) == ("VERIFIED", "EXACT_LEG")
     assert len(relation.weekly_point_ids) == 2 and len(relation.daily_point_ids) == 6
+
+
+def test_classical_weekly_relative_step_needs_exact_leg_and_verified_root():
+    def selected(**kwargs):
+        return next(
+            r
+            for r in _link_contexts(depth=0, **kwargs)
+            if r.parent_wave_label == "1" and r.daily_scenario_id
+        )
+
+    link = selected(classical=True)
+    assert (link.status, link.relation) == ("VERIFIED", "EXACT_LEG")
+    assert link.relative_degree.levels == 1
+    assert link.relative_degree.known_at == datetime(2024, 1, 19, 21, tzinfo=UTC)
+    for kwargs in ({"classical": True, "class_root": False}, {}):
+        candidate = selected(**kwargs)
+        assert candidate.status != "VERIFIED" and candidate.relative_degree is None
+    gap_links = tuple(
+        r for r in _link_contexts(classical=True, gap=True) if r.parent_wave_label == "1"
+    )
+    assert gap_links
+    assert all(r.status != "VERIFIED" and r.relative_degree is None for r in gap_links)
 
 
 def test_link_timeframes_downgrades_unverified_subwaves():
@@ -414,10 +506,48 @@ def test_link_timeframes_marks_incomparable_price_basis_undetermined():
     assert not any(r.status == "VERIFIED" for r in _link_contexts(feed="iex"))
 
 
+@pytest.mark.parametrize("fault", ("stale_child_coordinate", "interior_revision"))
+def test_classical_weekly_relation_requires_same_proof_basis_for_the_entire_leg(fault):
+    results = _link_contexts(classical=True, depth=0, **{fault: True})
+    links = [row for row in results if row.parent_wave_label == "1"]
+    assert links and all(row.status != "VERIFIED" for row in links)
+    assert any("PRICE_COORDINATE_MISMATCH" in row.reason for row in links)
+
+
+def test_classical_weekly_relation_does_not_hide_cutoff_beneath_displayed_provisional_row():
+    links = [
+        row
+        for row in _link_contexts(classical=True, daily_proof=False, work_limit=5)
+        if row.parent_wave_label == "1"
+    ]
+    assert links and not any(row.relative_degree or row.status == "VERIFIED" for row in links)
+    assert any(row.status == "PROVISIONAL" for row in links)
+    assert any("SEARCH_LIMITED" in row.reason for row in links)
+
+
 def test_link_timeframes_accepts_proven_split_adjustment():
     assert any(
         r.parent_wave_label == "1" and r.status == "VERIFIED" for r in _link_contexts(adjusted=True)
     )
+
+
+def test_classical_weekly_bridge_cannot_use_later_sessions_to_certify_an_earlier_leg():
+    latest = _link_contexts(classical=True, depth=0, adjusted=True)
+    assert any(row.parent_wave_label == "1" and row.status == "VERIFIED" for row in latest)
+    early = _link_contexts(classical=True, depth=0, adjusted=True, earlier_cutoff=True)
+    links = [row for row in early if row.parent_wave_label == "1"]
+    assert links and all(row.status == "UNDETERMINED" for row in links)
+    assert any("PRICE_COORDINATE_MISMATCH" in row.reason for row in links)
+
+
+def test_classical_weekly_ignores_a_displayed_child_proof_not_yet_visible():
+    links = [
+        row
+        for row in _link_contexts(classical=True, depth=0, late_child_proof=True)
+        if row.parent_wave_label == "1"
+    ]
+    assert links and all(row.status != "VERIFIED" for row in links)
+    assert any("INCOMPLETE_DATA" in row.reason and "子浪证明" in row.reason for row in links)
 
 
 def test_link_timeframes_links_two_parent_candidates():

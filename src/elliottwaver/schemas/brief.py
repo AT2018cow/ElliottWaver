@@ -3,21 +3,38 @@
 from datetime import date
 from typing import Literal
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, model_validator
 
+from elliottwaver.schemas.classical_guidance import ClassicalGuidance
 from elliottwaver.schemas.index_context import IndexContext
-from elliottwaver.schemas.index_plan import IndexGuidance
+from elliottwaver.schemas.index_plan import IndexGuidance, PlanStructureEvidence
 from elliottwaver.schemas.market import Contract
 from elliottwaver.schemas.outlook import BriefOutlook
 from elliottwaver.schemas.wave import (
     Degree,
+    DegreeEstimate,
     LevelCondition,
     ParentContext,
     Pattern,
+    PivotPoint,
     PriceZone,
+    StructureStatus,
     SubwaveStatus,
+    WaveLabel,
+    WaveObservationScope,
+    WaveParentOption,
     WaveRelation,
     WaveStructure,
+    pivot_within,
+    scoped_proof_clock,
+    verify_leading_wave2_reference,
+    verify_scenario_channel_scope,
+    verify_scenario_diagonal_targets,
+    verify_scenario_golden_sections,
+    verify_scenario_retracement_scope,
+    verify_scenario_wave_multiples,
+    verify_triangle_thrust_parent,
+    wave_multiple_scope,
 )
 from elliottwaver.timeframes import Timeframe
 
@@ -47,6 +64,7 @@ class BriefCard(Contract):
     scenario_id: str
     original_rank: int = Field(ge=1)
     structure_key: str
+    count_key: str | None = Field(None, exclude_if=lambda value: value is None)
     role: Literal["PRIMARY", "ALTERNATE"]
     difference: str
     name: str
@@ -56,19 +74,45 @@ class BriefCard(Contract):
     next_leg_bias: Literal["UP", "DOWN", "UNKNOWN"]
     stage: str
     degree: Degree
+    degree_estimate: DegreeEstimate | None = Field(None, exclude_if=lambda value: value is None)
     parent_context: ParentContext
     parent_pattern: Pattern | None = None
     parent_degree: Degree | None = None
     parent_wave_label: str | None = None
+    parent_options: tuple[WaveParentOption, ...] = Field((), exclude_if=lambda value: not value)
     subwave_status: SubwaveStatus
     quality_score: float = Field(ge=0, le=100)
+    appearance_rank_bonus: float = Field(0, ge=0, le=5, exclude_if=lambda value: value == 0)
     coverage: float = Field(ge=0, le=1)
     relative_weight: float = Field(ge=0, le=1)
     conditions: tuple[LevelCondition, ...] = ()
     target_zones: tuple[PriceZone, ...] = ()
     warnings: tuple[str, ...] = ()
     structure: WaveStructure | None = Field(None, exclude_if=lambda value: value is None)
+    classical_guidance: ClassicalGuidance | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     forecasts: tuple["BriefForecast", ...] = Field((), exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def verify_channel_tree(self):
+        verify_scenario_channel_scope(self.structure, self.classical_guidance)
+        verify_scenario_retracement_scope(self.structure, self.classical_guidance)
+        verify_leading_wave2_reference(self.structure, self.classical_guidance)
+        verify_scenario_diagonal_targets(
+            self.structure, self.classical_guidance, self.parent_options
+        )
+        verify_scenario_golden_sections(self.structure, self.classical_guidance)
+        verify_scenario_wave_multiples(self.structure, self.classical_guidance, self.scenario_id)
+        if self.classical_guidance is not None and any(
+            leg.pattern is not None and leg.pattern != self.pattern_type
+            for leg in self.classical_guidance.leg_character
+        ):
+            raise ValueError("wave character must use its own issued pattern")
+        verify_triangle_thrust_parent(
+            self.classical_guidance, self.pattern_type, self.stage, self.parent_options
+        )
+        return self
 
 
 class BriefIssue(Contract):
@@ -85,6 +129,9 @@ class BriefPeriod(Contract):
     result_digest: str
     price_coordinate_id: str
     window: BriefWindow
+    observation_scope: WaveObservationScope | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     cards: tuple[BriefCard, ...] = ()
     omitted_weight: float = Field(0, ge=0, le=1)
     omitted_top_k_count: int | None = Field(None, ge=0)
@@ -136,6 +183,93 @@ class BriefForecast(Contract):
 BriefCard.model_rebuild()
 
 
+class GroupingReading(Contract):
+    """A qualified reading kept for a shared endpoint, apart from the outlook ranking."""
+
+    scenario_id: str
+    count_key: str
+    structure_key: str | None = Field(None, exclude_if=lambda value: value is None)
+    structure_evidence: PlanStructureEvidence | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    original_rank: int | None = Field(None, ge=1)
+    pattern_type: Literal["IMPULSE", "FLAT"]
+    stage: Literal["W3_DEVELOPING", "W5_DEVELOPING", "C_DEVELOPING"]
+    proof_status: StructureStatus
+    fixed_waves: tuple[WaveLabel, ...]
+    shared_point: PivotPoint
+    conditions: tuple[LevelCondition, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def evidence_matches_count(self):
+        if self.structure_evidence is not None and (
+            self.structure_key is None or self.structure_evidence.count_key != self.count_key
+        ):
+            raise ValueError("grouping evidence must identify the issued count and structure")
+        return self
+
+
+class GroupingAlternative(Contract):
+    """The same price extreme used as a developing tip or a confirmed flat B."""
+
+    bar_id: str
+    extension: GroupingReading
+    flat: GroupingReading
+
+    @model_validator(mode="after")
+    def shared_extreme(self):
+        a, b = self.extension, self.flat
+        if (
+            (a.pattern_type, b.pattern_type) != ("IMPULSE", "FLAT")
+            or a.stage not in {"W3_DEVELOPING", "W5_DEVELOPING"}
+            or b.stage != "C_DEVELOPING"
+            or a.scenario_id == b.scenario_id
+            or a.count_key == b.count_key
+            or any(r.proof_status == "REJECTED" for r in (a, b))
+            or a.shared_point.state != "DEVELOPING"
+            or b.shared_point.state != "CONFIRMED"
+            or len(b.fixed_waves) != 3
+            or b.fixed_waves[-1].label != "B"
+            or b.fixed_waves[-1].pivot != b.shared_point
+            or (
+                a.shared_point.index,
+                a.shared_point.extreme_bar_id,
+                a.shared_point.extreme_at,
+                a.shared_point.kind,
+                a.shared_point.price,
+            )
+            != (
+                b.shared_point.index,
+                b.shared_point.extreme_bar_id,
+                b.shared_point.extreme_at,
+                b.shared_point.kind,
+                b.shared_point.price,
+            )
+        ):
+            raise ValueError("grouping alternatives must use the same extreme in different roles")
+        return self
+
+
+class GroupingConditionHit(Contract):
+    condition: LevelCondition
+    bar_id: str
+    session: date
+    observed: float = Field(gt=0)
+    observable_at: AwareDatetime
+    after_gap: bool = False
+
+
+class GroupingFollowup(Contract):
+    scenario_id: str
+    count_key: str
+    pattern_type: Literal["IMPULSE", "FLAT"]
+    stage: Literal["W3_DEVELOPING", "W5_DEVELOPING", "C_DEVELOPING"]
+    status: Literal[
+        "NO_HIT", "OBSERVED", "INVALIDATED", "AMBIGUOUS", "INCOMPLETE", "NOT_COMPARABLE"
+    ]
+    hits: tuple[GroupingConditionHit, ...] = ()
+
+
 class BriefPrevious(Contract):
     change: Literal[
         "FIRST_RECORD",
@@ -166,6 +300,7 @@ class BriefPrevious(Contract):
     triggered_conditions: tuple[LevelCondition, ...] = ()
     events: tuple[dict, ...] = Field((), exclude_if=lambda value: not value)
     input_change: str | None = Field(None, exclude_if=lambda value: value is None)
+    grouping_followups: tuple[GroupingFollowup, ...] = Field((), exclude_if=lambda value: not value)
 
 
 class WindowParticipant(Contract):
@@ -201,6 +336,7 @@ class Brief(Contract):
     source_snapshot_id: str
     symbol: str
     as_of: AwareDatetime
+    evidence_as_of: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     mode: str
     engine_version: str
     config_hash: str
@@ -220,8 +356,15 @@ class Brief(Contract):
     last_bar_available_at: AwareDatetime | None = Field(
         None, exclude_if=lambda value: value is None
     )
+    last_bar_observed_at: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     window: BriefWindow
+    observation_scope: WaveObservationScope | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     cards: tuple[BriefCard, ...] = ()
+    grouping_alternatives: tuple[GroupingAlternative, ...] = Field(
+        (), max_length=2, exclude_if=lambda value: not value
+    )
     omitted_weight: float = Field(0, ge=0, le=1)
     omitted_top_k_count: int | None = Field(None, ge=0)
     omitted_top_k_weight: float | None = Field(None, ge=0, le=1)
@@ -246,13 +389,287 @@ class Brief(Contract):
     index_context: IndexContext | None = Field(None, exclude_if=lambda value: value is None)
     index_guidance: IndexGuidance | None = Field(None, exclude_if=lambda value: value is None)
 
+    @model_validator(mode="after")
+    def valid_evidence_window(self):
+        if (scope := self.observation_scope) is not None and (
+            not scope.matches(self.timeframe, self.market_asof, self.as_of)
+            or scope.end_at != self.last_bar_end_at
+        ):
+            raise ValueError("observation scope is outside its issuing window")
+        for period in (self.weekly, self.background):
+            if (
+                period is not None
+                and (scope := period.observation_scope) is not None
+                and (not scope.matches(period.timeframe, period.market_asof, self.as_of))
+            ):
+                raise ValueError("background observation scope is outside its issuing window")
+        if self.evidence_as_of is not None and (
+            self.mode != "LIVE"
+            or self.evidence_as_of < self.as_of
+            or self.last_bar_observed_at is None
+            or self.last_bar_observed_at > self.evidence_as_of
+        ):
+            raise ValueError("invalid LIVE evidence window")
+        if self.last_bar_observed_at is not None and self.evidence_as_of is None:
+            raise ValueError("receipt evidence needs its LIVE cutoff")
+        if scoped_proof_clock(self.engine_version):
+            cutoff = self.evidence_as_of or self.as_of
+            live = self.mode == "LIVE"
+            trees = (
+                card.structure
+                for view in (self, self.weekly, self.background)
+                if view is not None
+                for card in view.cards
+            )
+            if (
+                any(
+                    tree is not None and not tree.proof_clock_within(self.as_of, cutoff, live=live)
+                    for tree in trees
+                )
+                or any(
+                    (
+                        row.structure is not None
+                        and not row.structure.proof_clock_within(self.as_of, cutoff, live=live)
+                    )
+                    or (
+                        row.parent_evidence is not None
+                        and any(
+                            not pivot_within(wave.pivot, self.as_of, cutoff)
+                            for wave in row.parent_evidence.waves
+                        )
+                    )
+                    for row in self.wave_relations
+                )
+                or any(
+                    not pivot_within(pivot, self.as_of, cutoff)
+                    for pair in self.grouping_alternatives
+                    for reading in (pair.extension, pair.flat)
+                    for pivot in (
+                        reading.shared_point,
+                        *(wave.pivot for wave in reading.fixed_waves),
+                    )
+                )
+            ):
+                raise ValueError("wave proof is outside the issuing market or receipt cutoff")
+        if self.grouping_alternatives and not self.engine_version.endswith("/classical_v1"):
+            raise ValueError("alternative groupings require the classical profile")
+        for group in self.grouping_alternatives:
+            for reading in (group.extension, group.flat):
+                if any(
+                    condition.coordinate_id != self.price_coordinate_id
+                    for condition in reading.conditions
+                ):
+                    raise ValueError("grouping conditions must use the issuing price coordinate")
+                if reading is group.flat and (
+                    reading.shared_point.confirmed_at is None
+                    or reading.shared_point.confirmed_at > (self.evidence_as_of or self.as_of)
+                ):
+                    raise ValueError("the flat B endpoint must be confirmed by issuance")
+        for relation in self.wave_relations:
+            if relation.structure is not None and (
+                clue := relation.structure.expanding_action_clue()
+            ):
+                cutoff = self.evidence_as_of or self.as_of
+                if (
+                    self.timeframe != "1d"
+                    or clue.known_at > cutoff
+                    or relation.parent_evidence is None
+                    or any(
+                        wave.pivot.extreme_at > self.as_of
+                        or (
+                            wave.pivot.confirmed_at is not None and wave.pivot.confirmed_at > cutoff
+                        )
+                        for wave in relation.parent_evidence.waves
+                    )
+                    or any(
+                        p.price_coordinate_id != self.price_coordinate_id
+                        or p.pivot.extreme_at > self.as_of
+                        or (
+                            self.mode == "LIVE"
+                            and any(
+                                t is not None and t > cutoff
+                                for t in (p.extreme_observed_at, p.confirmation_observed_at)
+                            )
+                        )
+                        for p in clue.points
+                    )
+                ):
+                    raise ValueError("expanding action clue is outside the issuing evidence scope")
+            if (b_ratio := relation.triangle_b_retracement) is not None and (
+                b_ratio.coordinate_id != self.price_coordinate_id
+                or b_ratio.known_at > (self.evidence_as_of or self.as_of)
+            ):
+                raise ValueError("B retracement is outside the issuing evidence scope")
+            if (triangle := relation.owned_triangle_root()) is not None and (
+                triangle.timeframe != self.timeframe
+                or relation.relative_degree.known_at > (self.evidence_as_of or self.as_of)
+                or any(
+                    p.price_coordinate_id != self.price_coordinate_id
+                    or p.pivot.extreme_at > self.as_of
+                    for p in triangle.points
+                )
+            ):
+                raise ValueError("cross-period triangle is outside the issuing evidence scope")
+            if (confluence := relation.target_confluence) is not None and (
+                self.timeframe != "1d"
+                or self.weekly is None
+                or self.weekly.timeframe != "1w"
+                or confluence.coordinate_id != self.price_coordinate_id
+                or confluence.coordinate_id != self.weekly.price_coordinate_id
+                or confluence.known_at > (self.evidence_as_of or self.as_of)
+                or any(origin.source_end_at > self.as_of for origin in confluence.parent_origins)
+                or self.last_bar_end_at is None
+                or confluence.evaluation_known_at < self.last_bar_end_at
+            ):
+                raise ValueError("price confluence is outside the issuing time or price basis")
+            if relation.ratio_multiples and not wave_multiple_scope(
+                relation.multiple_root(),
+                relation.ratio_multiples,
+                timeframe=self.timeframe,
+                coordinate=self.price_coordinate_id,
+                market_at=self.as_of,
+                cutoff=self.evidence_as_of or self.as_of,
+            ):
+                raise ValueError(
+                    "period wave multiple is outside the issuing cutoff or price scope"
+                )
+            if relation.structure is not None and not relation.structure.nested_alternatives_within(
+                self.price_coordinate_id, self.as_of, self.evidence_as_of or self.as_of
+            ):
+                raise ValueError(
+                    "cross-period nested triangle is outside the issuing evidence scope"
+                )
+            if (guidance := relation.classical_guidance) is not None:
+                cutoff = self.evidence_as_of or self.as_of
+                diagonal = relation.diagonal_retracement_root() if guidance.observations else None
+                if (
+                    not guidance.observations_within(
+                        self.price_coordinate_id, cutoff, self.feed, market_at=self.as_of
+                    )
+                    or (
+                        diagonal is not None
+                        and (
+                            diagonal.timeframe != self.timeframe
+                            or any(
+                                point.price_coordinate_id != self.price_coordinate_id
+                                or point.pivot.extreme_at > self.as_of
+                                for point in diagonal.points
+                            )
+                        )
+                    )
+                    or any(
+                        rail.known_at > cutoff or rail.coordinate_id != self.price_coordinate_id
+                        for rail in guidance.channels
+                    )
+                    or any(event.known_at > cutoff for event in guidance.channel_events)
+                    or (
+                        guidance.triangle_thrust is not None
+                        and not guidance.triangle_thrust.within(
+                            self.price_coordinate_id, self.as_of, cutoff
+                        )
+                    )
+                ):
+                    raise ValueError("cross-period guidance is outside the issuing evidence scope")
+        for card in self.cards:
+            if card.structure is not None and not card.structure.leading_wave2_within(
+                self.price_coordinate_id,
+                self.timeframe,
+                self.as_of,
+                self.evidence_as_of or self.as_of,
+                live=self.mode == "LIVE",
+            ):
+                raise ValueError("leading wave-2 evidence is outside the issuing evidence scope")
+            if card.structure is not None and not card.structure.nested_alternatives_within(
+                self.price_coordinate_id, self.as_of, self.evidence_as_of or self.as_of
+            ):
+                raise ValueError("nested triangle is outside the issuing evidence scope")
+            if (
+                observed := card.classical_guidance
+            ) is not None and not observed.observations_within(
+                self.price_coordinate_id,
+                self.evidence_as_of or self.as_of,
+                self.feed,
+                market_at=self.as_of,
+            ):
+                raise ValueError("guidance is outside the issuing evidence scope")
+            if observed is not None and observed.multiples:
+                tree = card.structure
+                root = (
+                    next((n for n in tree.nodes if n.node_id == tree.root_id), None)
+                    if tree
+                    else None
+                )
+                if not wave_multiple_scope(
+                    root,
+                    observed.multiples,
+                    timeframe=self.timeframe,
+                    coordinate=self.price_coordinate_id,
+                    market_at=self.as_of,
+                    cutoff=self.evidence_as_of or self.as_of,
+                ):
+                    raise ValueError("wave multiple is outside the issuing cutoff or price scope")
+            if (
+                (guide := card.classical_guidance) is not None
+                and ((thrust := guide.triangle_thrust) is not None)
+                and not thrust.within(
+                    self.price_coordinate_id, self.as_of, self.evidence_as_of or self.as_of
+                )
+            ):
+                raise ValueError("triangle thrust is outside the issuing evidence scope")
+        if (market := self.index_context) is not None and market.wave_constituents:
+            cutoff = self.evidence_as_of or self.as_of
+            cards = {card.scenario_id: card for card in self.cards}
+            keys = set()
+            for item in market.wave_constituents:
+                card = cards.get(item.scenario_id)
+                guide = card.classical_guidance if card is not None else None
+                key = (item.scenario_id, item.method, item.label)
+                if (
+                    guide is None
+                    or key in keys
+                    or market.main_snapshot_id != self.input_snapshot_id
+                    or item.timeframe != self.timeframe
+                    or item.known_at > cutoff
+                    or item.dataset_sha256 != market.dataset_sha256
+                    or item.windows[-1].end_at > self.as_of
+                ):
+                    raise ValueError("constituent wave evidence is outside the issued count scope")
+                keys.add(key)
+                if item.method == "LEG_BREADTH":
+                    leg = next(
+                        (leg for leg in guide.leg_character if leg.label == item.label), None
+                    )
+                    if (
+                        leg is None
+                        or (item.windows[0].bar_ids, item.windows[1].bar_ids)
+                        != ((leg.left.bar_id,), (leg.right.bar_id,))
+                        or item.known_at < leg.known_at
+                        or leg.right.price == leg.left.price
+                        or item.direction != ("UP" if leg.right.price > leg.left.price else "DOWN")
+                    ):
+                        raise ValueError("wave breadth must use this card's exact leg evidence")
+                else:
+                    native = item.method.replace("VOLUME_PROXY", "NATIVE_VOLUME")
+                    label = "3/1" if native.endswith("3_VS_1") else "5/3"
+                    if item.label != label or not any(
+                        row.method == native
+                        and row.status in {"NO_VOLUME", "NONCOMPARABLE"}
+                        and row.known_at is not None
+                        and row.known_at <= item.known_at
+                        for row in guide.character_comparisons
+                    ):
+                        raise ValueError(
+                            "constituent proxy cannot replace an issued native observation"
+                        )
+        return self
+
     @property
     def rich_comparison(self) -> bool:
         return (
             self.schema_version == "1.2"
             or (
                 self.schema_version in {"1.3", "1.4"}
-                and self.engine_version.endswith("/hierarchical_v1")
+                and self.engine_version.endswith(("/hierarchical_v1", "/classical_v1"))
             )
             or self.timeframe.endswith("m")
         )

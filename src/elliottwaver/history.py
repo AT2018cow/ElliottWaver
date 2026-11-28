@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from elliottwaver.errors import DataError
+from elliottwaver.index_guidance import transition_plan_digest
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_plan import IndexPlan
 from elliottwaver.util import canonical_json, digest
@@ -253,7 +254,8 @@ class HistoryStore:
                 and track.plan.revision == revision
                 and (plan is None or track.plan == plan)
                 and any(
-                    t.reason == "PLAN_ISSUED" and t.plan_id == plan_id and t.revision == revision
+                    t.reason == "PLAN_ISSUED"
+                    and transition_plan_digest(track, t) == digest(track.plan)
                     for t in track.transitions
                 )
                 for track in brief.index_guidance.tracks
@@ -324,8 +326,7 @@ class HistoryStore:
                         if track.plan is not None
                         and any(
                             item.reason == "PLAN_ISSUED"
-                            and item.plan_id == track.plan.plan_id
-                            and item.revision == track.plan.revision
+                            and transition_plan_digest(track, item) == digest(track.plan)
                             for item in track.transitions
                         )
                     ),
@@ -375,6 +376,11 @@ class HistoryStore:
                                     "horizon": track.horizon,
                                     "plan_id": track.plan_id,
                                     "revision": track.revision,
+                                    **(
+                                        {"plan_digest": track.plan_digest}
+                                        if track.plan_digest
+                                        else {}
+                                    ),
                                     **item.model_dump(mode="json"),
                                 }
                             ),

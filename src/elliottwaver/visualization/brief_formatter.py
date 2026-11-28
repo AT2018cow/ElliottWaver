@@ -7,6 +7,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -14,33 +15,67 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from elliottwaver.brief import BriefRun
+from elliottwaver.compound_grammar import COMPOUND_PROOF
+from elliottwaver.engine.rules import RUNNING_FLAT_PROOF
 from elliottwaver.errors import DataError, ExportError
 from elliottwaver.schemas.brief import Brief, BriefCard, forecast_message
-from elliottwaver.schemas.wave import AnalysisResult, WaveScenario, WaveStructure
+from elliottwaver.schemas.wave import AnalysisResult, StructureNode, WaveScenario, WaveStructure
 from elliottwaver.util import atomic_write, canonical_json, digest
 from elliottwaver.visualization.brief_text import (
-    DEGREE,
+    CLASSICAL_TERMS_RENDER_VERSION,
+    COMPOUND_OUTLINES,
     METRIC_NOTE,
     PATTERN,
     adjustment_text,
+    alternation_lines,
     anchor_text,
+    appearance_lines,
     candidate_title,
     card_role,
+    classical_channel_lines,
+    classical_purpose_text,
+    classical_terminology,
     comparison_text,
+    compound_endpoint_lines,
+    compound_stage_lines,
     condition_text,
+    correction_ratio_lines,
+    degree_text,
     diagnostic_text,
+    diagonal_geometry_line,
+    diagonal_overlap_line,
+    diagonal_unplaced_line,
+    extension_evidence_lines,
     feed_text,
+    fifth_ending_line,
+    flat_endpoint_line,
     forecast_row,
     guidance_sections,
+    guideline_target_lines,
+    has_confirmed_parent_step,
+    impulse_detail_sections,
+    impulse_detail_summary,
     index_context_sections,
     market_time_text,
     mode_text,
     omission_text,
+    orthodox_excursion_lines,
     outlook_heading,
     price_text,
+    retracement_lines,
+    stage_text,
     status_text,
+    structure_pattern_text,
     summary_cards,
     timeframe_text,
+    triangle_course_line,
+    triangle_expansion_line,
+    triangle_geometry_line,
+    triangle_thrust_lines,
+    wave_multiple_lines,
+    wave_timing_lines,
+    zigzag_ambiguity_lines,
+    zigzag_c_evidence_line,
 )
 from elliottwaver.visualization.chart_builder import PLOTLY_RENDER_VERSION, render_html
 from elliottwaver.visualization.report_index import (
@@ -49,8 +84,9 @@ from elliottwaver.visualization.report_index import (
     catalog_metadata,
 )
 
-BRIEF_TEXT_RENDER_VERSION = "brief-render-v6"
+BRIEF_TEXT_RENDER_VERSION = "brief-render-v11"
 BRIEF_FORMATS = frozenset({"html", "md"})
+_PATTERN_CODE = re.compile(r"\b(?:" + "|".join(map(re.escape, PATTERN)) + r")\b", re.ASCII)
 
 
 class PublicationWindowElapsed(ExportError):
@@ -65,7 +101,7 @@ class PublicationWindowElapsed(ExportError):
 
 def _check_publication_time(brief: Brief, readable_at: datetime) -> None:
     outlook = brief.outlook
-    if readable_at < max(brief.as_of, brief.generated_at):
+    if readable_at < max(brief.evidence_as_of or brief.as_of, brief.generated_at):
         raise ValueError("publication clock precedes analysis")
     if outlook and outlook.issued_at and readable_at < outlook.issued_at:
         raise ValueError("publication clock precedes frozen outlook")
@@ -125,6 +161,12 @@ def rule_evidence(scenario: WaveScenario) -> tuple[str, ...]:
     price_rules = {
         "C_NEAR_A",
         "C_PROGRESS",
+        "TRIANGLE_C_EXPANDS",
+        "TRIANGLE_C_INSIDE",
+        "TRIANGLE_D_EXPANDS",
+        "TRIANGLE_D_INSIDE",
+        "TRIANGLE_E_EXPANDS",
+        "TRIANGLE_E_INSIDE",
         "TRIANGLE_NET_RETRACEMENT",
         "W2_OR_B_ORIGIN",
         "W3_PROGRESS",
@@ -135,6 +177,7 @@ def rule_evidence(scenario: WaveScenario) -> tuple[str, ...]:
         "W5_PROGRESS",
         "X_ORIGIN",
         "Y_BEYOND_W",
+        "ZIGZAG_B_ORIGIN",
     }
     lines = []
     for rule in scenario.rules:
@@ -144,8 +187,87 @@ def rule_evidence(scenario: WaveScenario) -> tuple[str, ...]:
             text += f" · 实测 {sign * rule.observed:.4f}"
         if rule.boundary is not None:
             text += f" · 判定边界 {sign * rule.boundary:.4f}"
+        if rule.evidence_bar_ids:
+            text += f" · 原始栏 {'、'.join(rule.evidence_bar_ids)}"
         lines.append(text)
     return tuple(lines)
+
+
+def _nested_triangle_lines(
+    parent: StructureNode,
+    nodes: dict[str, StructureNode],
+    *,
+    containing_at: datetime | None = None,
+) -> tuple[str, ...]:
+    if (
+        parent.pattern_type != "TRIANGLE"
+        or parent.variant != "CONTRACTING_TRIANGLE"
+        or parent.stage != "COMPLETE"
+        or parent.status != "VERIFIED"
+        or len(parent.points) != 6
+    ):
+        return ()
+    lines = []
+    choices = []
+    parent_times = tuple(p.pivot.confirmed_at for p in parent.points)
+    for leg in parent.child_links:
+        if (
+            leg.leg_number in {3, 4, 5}
+            and leg.relative_degree is not None
+            and (child := nodes.get(leg.child_node_id)) is not None
+            and child.pattern_type == "TRIANGLE"
+            and child.status == "VERIFIED"
+            and len(child.points) == 6
+            and len(parent.child_links) == 5
+            and all(peer.relative_degree is not None for peer in parent.child_links)
+            and all(stamp is not None for stamp in parent_times)
+        ):
+            known_at = max(
+                *(stamp for stamp in parent_times if stamp is not None),
+                *(peer.relative_degree.known_at for peer in parent.child_links),
+            )
+            choices.append((leg.leg_number, child, known_at, "采用分浪"))
+    for choice in parent.nested_triangle_alternatives:
+        inner = next(n for n in choice.tree.nodes if n.node_id == choice.tree.root_id)
+        choices.append((choice.leg_number, inner, choice.known_at, "同端点备选分浪"))
+    for number, inner, known_at, mode in choices:
+        points = (*parent.points[:number], *inner.points[1:], *parent.points[number + 1 :])
+        chain = " → ".join(price_text(p.pivot.price) for p in points)
+        if containing_at is not None:
+            known_at = max(known_at, containing_at)
+        lines.append(
+            f"浪 {'ABCDE'[number - 1]} 嵌套三角形 · {mode} · 展开为 9 段"
+            f" · {chain} · 已可见 {known_at.isoformat()}"
+        )
+    for reason in parent.reasons:
+        label, _, code = reason.partition(":")
+        if code == "NESTED_TRIANGLE_ALTERNATIVE_LIMIT":
+            lines.append(f"浪 {label} 的嵌套备选查证达到上限 · 原分浪不变")
+    return tuple(lines)
+
+
+def _triangle_compound_line(parent: StructureNode, nodes: dict[str, StructureNode]) -> str | None:
+    if (
+        parent.pattern_type != "TRIANGLE"
+        or parent.status != "VERIFIED"
+        or parent.stage != "COMPLETE"
+    ):
+        return None
+    children = tuple((leg, nodes.get(leg.child_node_id)) for leg in parent.child_links)
+    for leg, child in children:
+        if child is not None and child.variant in {"DOUBLE_ZIGZAG", "TRIPLE_ZIGZAG"}:
+            if (
+                leg.relative_degree is not None
+                and sum(
+                    peer is not None
+                    and peer.pattern_type == "ZIGZAG_ABC"
+                    and link.status == "VERIFIED"
+                    for link, peer in children
+                )
+                == 4
+            ):
+                return f"三角形已证五腿 · 四条单锯齿，浪 {leg.wave_label} 为{structure_pattern_text(child)}"
+    return None
 
 
 def structure_evidence(structure: WaveStructure) -> tuple[str, ...]:
@@ -156,21 +278,64 @@ def structure_evidence(structure: WaveStructure) -> tuple[str, ...]:
     reasons = {
         "ALL_ALLOWED_STRUCTURES_FAILED": "可用子浪均未通过规则",
         "BUDGET_EXHAUSTED": "搜索达到上限",
+        "COMPOUND_COMPONENT_EVIDENCE_NOT_READY": "组合的必要子浪证据不足",
         "DEPTH_DISABLED": "未开启更深层的子浪验证",
         "DEVELOPING_LEG": "这一浪仍在形成",
         "EMPTY_INTERVAL": "该浪没有足够的行情区间",
+        "INCOMPLETE_DATA": "浪内有尚不可用的必要行情",
         "INCOMPLETE_TEMPLATE_COVERAGE": "现有浪型无法覆盖这段结构",
         "INSUFFICIENT_FINER_PIVOTS": "细一级的已确认拐点不足",
+        "MANDATORY_SUBDIVISION_EVIDENCE_NOT_READY": "端点已见，但必要细分未证实",
         "NO_ALLOWED_TEMPLATE": "未找到适用的子浪模板",
+        "ORTHODOX_ENDPOINT_UNEXPLAINED": "端点已见，但越包络的必要子证不足",
+        "UNVERIFIED_OHLC_RANGE": "行情未提供可核验的真实区间高低价",
+        "RUNNING_FLAT_SUBDIVISION_UNVERIFIED": "顺势平台的 3-3-5 子浪尚未证实",
         "UNAVAILABLE_BAR_IN_INTERVAL": "浪内缺少必要 K 线",
         "UNCONFIRMED_BOUNDARY": "端点尚未确认",
         "WXY_SUBDIVISION_UNVERIFIED": "组合调整的子浪尚未确认",
     }
+    depth_type = (
+        "可选检查深度" if structure.verified_depth > structure.requested_depth else "检查深度"
+    )
     lines = [
-        f"{PATTERN.get(root.variant or '', PATTERN[root.pattern_type])} · "
+        f"{structure_pattern_text(root, classical=structure.version == 'classical_structure_v1')} · "
         f"{status_text(structure.status)} · 子浪已验证 {structure.verified_depth} 层，"
-        f"检查深度为 {structure.requested_depth} 层"
+        f"{depth_type}为 {structure.requested_depth} 层"
     ]
+    if root.points and (tip := root.points[-1]).pivot.state == "DEVELOPING":
+        lines.append(f"当前末端 {price_text(tip.pivot.price)} 尚未确认，不作为已完成端点")
+    if running_proof := next(
+        (r for r in root.rules if r.rule_id == RUNNING_FLAT_PROOF and r.status == "PASS"), None
+    ):
+        if running_proof.known_at is not None:
+            lines.append(f"3-3-5 子浪证据齐备 · 已可见 {running_proof.known_at.isoformat()}")
+
+    if evidence := triangle_course_line(root):
+        lines.append(evidence)
+    if rails := triangle_geometry_line(root):
+        lines.append(rails)
+    if ratios := triangle_expansion_line(root):
+        lines.append(ratios)
+    if structure.version == "classical_structure_v1" and (
+        parts := _triangle_compound_line(root, nodes)
+    ):
+        lines.append(parts)
+    lines.extend(_nested_triangle_lines(root, nodes))
+    if geometry := diagonal_geometry_line(root):
+        lines.append(geometry)
+    if overlap := diagonal_overlap_line(root):
+        lines.append(overlap)
+    if unplaced := diagonal_unplaced_line(root):
+        lines.append(unplaced)
+    if ending := fifth_ending_line(root):
+        lines.append(ending)
+    if c_evidence := zigzag_c_evidence_line(root):
+        lines.append(c_evidence)
+    if flat := flat_endpoint_line(root):
+        lines.append(flat)
+    lines.extend(compound_endpoint_lines(root))
+    lines.extend(extension_evidence_lines(root))
+    lines.extend(orthodox_excursion_lines(root))
 
     def visit(node, path: str) -> None:
         for leg in node.child_links:
@@ -182,9 +347,39 @@ def structure_evidence(structure: WaveStructure) -> tuple[str, ...]:
                     evidence += f" · {len(leg.failed_rule_ids)} 项规则未通过"
             else:
                 prices = " → ".join(f"{point.pivot.price:.4f}" for point in child.points)
-                pattern = PATTERN.get(child.variant or "", PATTERN[child.pattern_type])
+                pattern = structure_pattern_text(
+                    child, classical=structure.version == "classical_structure_v1"
+                )
                 evidence = f"{pattern} · {prices} · {status_text(child.status)}"
-            lines.append(f"浪 {label} · {status_text(leg.status)} · {evidence}")
+                if context := triangle_course_line(child):
+                    evidence += f" · {context}"
+                if geometry := diagonal_geometry_line(child):
+                    evidence += f" · {geometry}"
+                if overlap := diagonal_overlap_line(child):
+                    evidence += f" · {overlap}"
+                if unplaced := diagonal_unplaced_line(child):
+                    evidence += f" · {unplaced}"
+                if ending := fifth_ending_line(child):
+                    evidence += f" · {ending}"
+                if c_evidence := zigzag_c_evidence_line(child):
+                    evidence += f" · {c_evidence}"
+                if flat := flat_endpoint_line(child):
+                    evidence += f" · {flat}"
+            relative = " · 子结构低一级" if leg.relative_degree is not None else ""
+            function = {"ACTIONARY": "作用浪", "REACTIONARY": "反作用浪"}.get(leg.wave_function)
+            mode = {"MOTIVE": "驱动结构", "CORRECTIVE": "调整结构"}.get(leg.child_mode)
+            evidence_type = (
+                " · " + " / ".join(filter(None, (function, mode))) if function or mode else ""
+            )
+            lines.append(
+                f"浪 {label} · {status_text(leg.status)}{evidence_type} · {evidence}{relative}"
+            )
+            if child is not None:
+                lines.extend(f"浪 {label} 内 · {line}" for line in extension_evidence_lines(child))
+                lines.extend(
+                    f"浪 {label} 内 · {line}" for line in _nested_triangle_lines(child, nodes)
+                )
+                lines.extend(f"浪 {label} 内 · {line}" for line in compound_endpoint_lines(child))
             if child is not None and path.count(".") + 1 < structure.requested_depth:
                 visit(child, f"{label}.")
 
@@ -192,7 +387,7 @@ def structure_evidence(structure: WaveStructure) -> tuple[str, ...]:
     return tuple(lines)
 
 
-def relation_evidence(brief: Brief) -> tuple[str, ...]:
+def relation_evidence(brief: Brief, *, terminal: bool = False) -> tuple[str, ...]:
     daily = {card.scenario_id: card_role(index) for index, card in enumerate(brief.cards)}
     background_cards = (
         brief.background.cards if brief.background else brief.weekly.cards if brief.weekly else ()
@@ -206,20 +401,133 @@ def relation_evidence(brief: Brief) -> tuple[str, ...]:
         else "周线"
     )
     child_label = timeframe_text(brief.timeframe)
+    classical = bool(classical_terminology(brief.engine_version))
     lines = []
     for item in brief.wave_relations:
+        guidance = (
+            classical_channel_lines(item.classical_guidance, brief.symbol)
+            + triangle_thrust_lines(item.classical_guidance, brief.symbol)
+            + guideline_target_lines(item.classical_guidance, limit=1)
+            + correction_ratio_lines(item.classical_guidance)
+        )
+        tree = item.structure
+        node = (
+            next((row for row in tree.nodes if row.node_id == tree.root_id), None)
+            if tree is not None and item.status == "VERIFIED"
+            else None
+        )
+        ending = fifth_ending_line(node) if node is not None else None
+        flat = flat_endpoint_line(node) if node is not None else None
+        action_clue = tree.expanding_action_clue() if tree is not None else None
+        if terminal and not (
+            guidance
+            or item.relative_degree
+            or (ending and node is not None and node.fifth_ending == "TRUNCATED")
+        ):
+            continue
         parent = background.get(item.weekly_scenario_id or "", "其他候选")
+        if (evidence := item.parent_evidence) is not None:
+            pattern = PATTERN.get(evidence.variant or "", PATTERN[evidence.pattern_type])
+            stage = stage_text(evidence.stage)
+            if classical and not evidence.variant and evidence.pattern_type in COMPOUND_OUTLINES:
+                pattern = COMPOUND_OUTLINES[evidence.pattern_type]
+                if evidence.stage == "COMPLETE":
+                    stage = "轮廓已闭合"
+            parent += f"（{pattern}，{stage}）"
         child = (
             daily.get(item.daily_scenario_id, "其他候选") if item.daily_scenario_id else "历史区间"
         )
         reason = item.reason.removeprefix("SEARCH_LIMITED: ")
-        for key, value in PATTERN.items():
-            reason = reason.replace(key, value)
+        if classical:
+            names = {**PATTERN, **COMPOUND_OUTLINES}
+            if node is not None and node.pattern_type in COMPOUND_OUTLINES:
+                names[node.pattern_type] = structure_pattern_text(node, classical=True)
+            reason = _PATTERN_CODE.sub(lambda code, aliases=names: aliases[code[0]], reason)
+        else:
+            for key, value in PATTERN.items():
+                reason = reason.replace(key, value)
+        child_role = ""
+        geometry = None
+        overlap = None
+        if node is not None:
+            if node.diagonal_role is not None:
+                role_name = "引导楔形" if node.diagonal_role == "LEADING" else "终结楔形"
+                child_role = f" · {role_name}"
+                if node.diagonal_subdivision:
+                    child_role += f"（{node.diagonal_subdivision}）"
+            geometry = diagonal_geometry_line(node)
+            overlap = diagonal_overlap_line(node)
         wave = f"浪 {item.parent_wave_label}" if item.parent_wave_label else "浪段待定"
         lines.append(
             f"{parent_label}{parent} · {wave} · {child_label}{child}"
-            f" · {status_text(item.status)} · {reason}"
+            f" · {status_text(item.status)}{child_role} · {reason}"
+            + (
+                " · 子结构低一级 · 可核 "
+                + market_time_text(item.relative_degree.known_at, brief.symbol)
+                if item.relative_degree is not None
+                else ""
+            )
         )
+        if geometry:
+            lines.append(f"↳ {geometry}")
+        if overlap:
+            lines.append(f"↳ {overlap}")
+        if ending:
+            lines.append(f"↳ {ending}")
+        if flat:
+            lines.append(f"↳ {flat}")
+        if action_clue is not None:
+            prices = " → ".join(price_text(p.pivot.price) for p in action_clue.points)
+            lines.append(f"↳ Y 浪扩散几何（未证实） · {prices} · 不作确认或交易条件")
+        if node is not None:
+            if any(r.rule_id == COMPOUND_PROOF and r.status == "PASS" for r in node.rules):
+                children = {child.node_id: child for child in tree.nodes}
+                parts = " / ".join(
+                    f"{leg.wave_label} {structure_pattern_text(child)}"
+                    for leg in node.child_links
+                    if (child := children.get(leg.child_node_id)) is not None
+                )
+                lines.append(f"↳ {structure_pattern_text(node)} · {parts}")
+                if (terminal_c := tree.terminal_compound_diagonal()) is not None:
+                    label, diagonal = terminal_c
+                    lines.append(
+                        f"↳ 浪 {label}.C · 已证终结楔形（{diagonal.diagonal_subdivision}）"
+                    )
+            lines.extend(f"↳ {line}" for line in compound_endpoint_lines(node))
+        if node is not None and (triangle := triangle_geometry_line(node)):
+            lines.append(f"↳ {triangle}")
+            if evidence := triangle_course_line(node):
+                lines.append(f"↳ {evidence}")
+            if ratios := triangle_expansion_line(node):
+                lines.append(f"↳ {ratios}")
+            nodes = {n.node_id: n for n in tree.nodes}
+            if tree.version == "classical_structure_v1" and (
+                parts := _triangle_compound_line(node, nodes)
+            ):
+                lines.append(f"↳ {parts}")
+            containing_at = item.relative_degree.known_at if item.relative_degree else None
+            lines.extend(
+                f"↳ {line}"
+                for line in _nested_triangle_lines(node, nodes, containing_at=containing_at)
+            )
+        lines.extend(f"↳ {line}" for line in guidance)
+        if not terminal:
+            if (b_ratio := item.triangle_b_retracement) is not None:
+                form = "顺势" if b_ratio.form == "RUNNING" else "普通"
+                low, high = b_ratio.expected_band
+                lines.append(
+                    f"↳ {parent_label}锯齿 B 为已证{form}三角形 · 实际回撤 {b_ratio.value:.2%}"
+                    f" · 常见带 {low:.0%}–{high:.0%} · 不作为硬规则"
+                )
+            lines.extend(f"↳ {line}" for line in wave_multiple_lines(item.ratio_multiples))
+            if (pair := item.target_confluence) is not None:
+                basis = "点数" if pair.parent_axis == "POINTS" else "百分比"
+                first, last = pair.band
+                lines.append(
+                    f"↳ 同一父链双来源参考 {price_text(first)}–{price_text(last)}"
+                    f" · {parent_label}浪 1 {basis} ×{pair.parent_ratio:g}"
+                    f" · {child_label}三角形推力 · 非交易条件"
+                )
     return tuple(lines)
 
 
@@ -257,12 +565,28 @@ def _other_structures(brief: Brief, result: AnalysisResult | None) -> tuple[str,
     )
 
 
+def _other_triangle_timing(brief: Brief, result: AnalysisResult | None) -> tuple[str, ...]:
+    if result is None:
+        return ()
+    cards = {card.scenario_id for card in brief.cards}
+    return tuple(
+        f"分析候选 {rank} · {candidate_title(scenario)} · {line}"
+        for rank, scenario in enumerate(result.scenarios, 1)
+        if scenario.scenario_id not in cards
+        and (guide := scenario.classical_guidance)
+        and guide.triangle_apices
+        for line in wave_timing_lines(guide, brief.symbol)
+    )
+
+
 def _card_metrics(card: BriefCard) -> str:
     parent = f"父浪关系{status_text(card.parent_context)}"
     if card.parent_pattern is not None and card.parent_wave_label is not None:
         parent += f"（{PATTERN[card.parent_pattern]}的浪 {card.parent_wave_label}）"
+    if has_confirmed_parent_step(card):
+        parent += " · 相对已证父腿低一级"
     attributes = [
-        DEGREE[card.degree],
+        degree_text(card),
         parent,
         f"子浪{status_text(card.subwave_status)}",
         f"质量分 {card.quality_score:.1f}/100",
@@ -278,6 +602,10 @@ def _window_details(brief: Brief) -> tuple[str, ...]:
         f"决策截止 {brief.as_of.isoformat()}",
         f"分析范围 {window.start} 至 {window.end} · {window.bar_count} 根 K 线",
     ]
+    if brief.evidence_as_of is not None:
+        lines.insert(1, f"实时证据截止 {brief.evidence_as_of.isoformat()}")
+    if brief.last_bar_observed_at is not None:
+        lines.append(f"信号栏实际接收 {brief.last_bar_observed_at.isoformat()}")
     if window.start_at is not None and window.end_at is not None:
         lines.append(
             f"精确范围 {market_time_text(window.start_at, brief.symbol)} 至 "
@@ -356,8 +684,22 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
             _card_metrics(card),
             "",
         ]
+        if purpose := classical_purpose_text(card, as_of=brief.evidence_as_of or brief.as_of):
+            lines += [purpose, ""]
         if card.structure is not None:
             lines += [*_md_items(structure_evidence(card.structure)), ""]
+        if alternation := alternation_lines(card.classical_guidance):
+            lines += ["#### 交替观察", "", *_md_items(alternation), ""]
+        if appearance := appearance_lines(card.classical_guidance, card.appearance_rank_bonus):
+            lines += ["#### 浪级协调性", "", *_md_items(appearance), ""]
+        if golden := guideline_target_lines(card.classical_guidance, golden_only=True):
+            lines += ["#### 黄金分段", "", *_md_items(golden), ""]
+        if card.classical_guidance and (
+            multiples := wave_multiple_lines(card.classical_guidance.multiples)
+        ):
+            lines += ["#### 已完结浪段比例对照", "", *_md_items(multiples), ""]
+        if retracement := retracement_lines(card.classical_guidance):
+            lines += ["#### 回撤区域参考", "", *_md_items(retracement), ""]
         if scenario := scenarios.get(card.scenario_id):
             lines += ["#### 规则复核", "", *_md_items(rule_evidence(scenario)), ""]
     if brief.weekly is not None:
@@ -374,14 +716,25 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
             "",
         ]
     evidence = (
-        ("日周父子浪", relation_evidence(brief)),
+        ("经典术语与旧称", classical_terminology(brief.engine_version)),
+        (
+            "盘中跨周期父子浪" if brief.timeframe.endswith("m") else "日周父子浪",
+            relation_evidence(brief),
+        ),
         ("历史条件触发记录", transition_evidence(brief)),
+        ("同根双向歧义", zigzag_ambiguity_lines(result)),
+        ("复合调整阶段", compound_stage_lines(result)),
+        ("其他候选的三角形时间观察", _other_triangle_timing(brief, result)),
         ("其他候选的结构证据", _other_structures(brief, result)),
         ("数据与搜索提示", _display_issues(brief)),
     )
     for title, items in evidence:
         if items:
             lines += [f"### {title}", "", *_md_items(items), ""]
+    if summary := impulse_detail_summary(result):
+        lines += ["### 榜外推动证据", "", summary, ""]
+        for title, items in impulse_detail_sections(result):
+            lines += [f"#### {title}", "", *_md_items(items), ""]
     lines += [
         "原始代码、精确分析字段和快照标识可查 [摘要 JSON](brief.json) 与 [规则 JSON](daily.json)。",
         "",
@@ -433,12 +786,26 @@ def brief_html(brief: Brief, result: AnalysisResult | None = None) -> str:
         lines = _evidence_details(
             "子浪证据", structure_evidence(card.structure) if card.structure is not None else ()
         )
+        lines += _evidence_details("交替观察", alternation_lines(card.classical_guidance))
+        lines += _evidence_details(
+            "浪级协调性", appearance_lines(card.classical_guidance, card.appearance_rank_bonus)
+        )
+        lines += _evidence_details(
+            "黄金分段", guideline_target_lines(card.classical_guidance, golden_only=True)
+        )
+        if card.classical_guidance:
+            lines += _evidence_details(
+                "已完结浪段比例对照", wave_multiple_lines(card.classical_guidance.multiples)
+            )
+        lines += _evidence_details("回撤区域参考", retracement_lines(card.classical_guidance))
         if scenario := scenarios.get(card.scenario_id):
             lines += _evidence_details("规则复核", rule_evidence(scenario))
         title = f"{card_role(index)} · {candidate_title(card)}"
-        evidence.append(
-            f"<section><h3>{html.escape(title)}</h3><p>{html.escape(_card_metrics(card))}</p>{lines}</section>"
-        )
+        details = [_card_metrics(card)]
+        if purpose := classical_purpose_text(card, as_of=brief.evidence_as_of or brief.as_of):
+            details.append(purpose)
+        paragraphs = "".join(f"<p>{html.escape(line)}</p>" for line in details)
+        evidence.append(f"<section><h3>{html.escape(title)}</h3>{paragraphs}{lines}</section>")
     if weekly := brief.weekly:
         evidence.append(
             _evidence_details(
@@ -454,12 +821,24 @@ def brief_html(brief: Brief, result: AnalysisResult | None = None) -> str:
         )
     evidence.extend(
         (
-            _evidence_details("日周父子浪", relation_evidence(brief)),
+            _evidence_details("经典术语与旧称", classical_terminology(brief.engine_version)),
+            _evidence_details(
+                "盘中跨周期父子浪" if brief.timeframe.endswith("m") else "日周父子浪",
+                relation_evidence(brief),
+            ),
             _evidence_details("历史条件触发记录", transition_evidence(brief)),
+            _evidence_details("同根双向歧义", zigzag_ambiguity_lines(result)),
+            _evidence_details("复合调整阶段", compound_stage_lines(result)),
+            _evidence_details("其他候选的三角形时间观察", _other_triangle_timing(brief, result)),
             _evidence_details("其他候选的结构证据", _other_structures(brief, result)),
             _evidence_details("数据与搜索提示", _display_issues(brief)),
         )
     )
+    if summary := impulse_detail_summary(result):
+        evidence.append(f"<p>{html.escape(summary)}</p>")
+        evidence.extend(
+            _evidence_details(title, items) for title, items in impulse_detail_sections(result)
+        )
     metrics = f"<p>{METRIC_NOTE}</p>" if brief.cards else ""
     return f"""<!doctype html>
 <html lang="zh"><meta charset="utf-8">
@@ -558,6 +937,8 @@ def read_brief_report(
                 or result.input_snapshot_id != expected.input_snapshot_id
                 or result.instrument.canonical_symbol != brief.symbol
                 or result.as_of != brief.as_of
+                or result.evidence_as_of != brief.evidence_as_of
+                or result.observation_scope != expected.observation_scope
             ):
                 raise ValueError(f"analysis identity mismatch for {name}")
             return result
@@ -565,6 +946,11 @@ def read_brief_report(
         result = checked_analysis("daily.json", brief)
         if brief.weekly is not None:
             checked_analysis("weekly.json", brief.weekly)
+        for relation in brief.wave_relations:
+            if (pair := relation.target_confluence) is not None and pair.max_distance != max(
+                0.5 * (brief.decision_atr or 0), 2 * result.instrument.tick_size
+            ):
+                raise ValueError("invalid price confluence distance for its issuing input")
         planned_version = (
             "1.5"
             if brief.index_context is not None
@@ -615,6 +1001,8 @@ def publish_brief(
         renderer,
         BRIEF_TEXT_RENDER_VERSION if formats else "brief-render-v2",
     ]
+    if formats and classical_terminology(run.brief.engine_version):
+        render_identity.append(CLASSICAL_TERMS_RENDER_VERSION)
     if renderer == "plotly" and "html" in formats:
         render_identity.append(PLOTLY_RENDER_VERSION)
     live = run.brief.mode == "LIVE"

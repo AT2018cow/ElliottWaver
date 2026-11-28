@@ -5,15 +5,32 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from elliottwaver.brief_grouping import grouping_followups
 from elliottwaver.data.adjustment import adjust_from_issuance, provider_price_scale
-from elliottwaver.data.periods import background_bundle
+from elliottwaver.data.periods import as_weekly, available_pairs, background_bundle
 from elliottwaver.data.quality import missing_intervals
+from elliottwaver.engine.classical_guidance import (
+    attach_period_b_triangle_ratios,
+    attach_period_diagonal_retracement,
+    attach_period_ending_guidance,
+    attach_period_triangle_thrust,
+    attach_period_wave_multiples,
+)
 from elliottwaver.engine.indicators import calculate
 from elliottwaver.engine.intraday_link import link_intraday_timeframes
 from elliottwaver.engine.matcher import SearchBudget
+from elliottwaver.engine.structure_identity import (
+    classical_partition,
+    classical_partition_conflict,
+    classical_roles,
+    classical_root_subtype,
+    compare_plan_structure,
+    plan_structure_evidence,
+)
+from elliottwaver.engine.target_confluence import attach_period_target_confluence
 from elliottwaver.engine.timeframe_link import link_timeframes
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import condition_hit
@@ -36,11 +53,14 @@ from elliottwaver.schemas.brief import (
     BriefPrevious,
     BriefWindow,
     BriefWindowComparison,
+    GroupingAlternative,
+    GroupingFollowup,
+    GroupingReading,
     WindowParticipant,
     forecast_message,
 )
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
-from elliottwaver.schemas.wave import AnalysisResult, LevelCondition, WaveScenario
+from elliottwaver.schemas.wave import AnalysisResult, LevelCondition, PivotPoint, WaveScenario
 from elliottwaver.service import AnalysisService, engine_rules_version, prepare_bundle
 from elliottwaver.util import digest
 
@@ -60,7 +80,7 @@ class BriefRun:
     qualified: tuple[WaveScenario, ...] = ()
 
 
-def _structure_key(
+def _count_key(
     scenario: WaveScenario, prepared: MarketDataBundle, symbol: str, timeframe: str
 ) -> str:
     endpoints = []
@@ -80,9 +100,31 @@ def _structure_key(
         scenario.pattern_direction,
         endpoints,
     ]
-    if scenario.variant is not None:
+    classical = scenario.structure is not None and (
+        scenario.structure.version == "classical_structure_v1"
+    )
+    if classical:
+        identity.append("classical_structure_v1")
+    elif scenario.variant is not None:
         identity.append(scenario.variant)
     return digest(identity)[:24]
+
+
+def _structure_key(
+    scenario: WaveScenario, prepared: MarketDataBundle, symbol: str, timeframe: str
+) -> str:
+    base = _count_key(scenario, prepared, symbol, timeframe)
+    if scenario.structure is None or scenario.structure.version != "classical_structure_v1":
+        return base
+    return digest(
+        [
+            base,
+            scenario.variant,
+            classical_root_subtype(scenario.structure),
+            sorted(classical_partition(scenario.structure).items()),
+            sorted(classical_roles(scenario.parent_options)),
+        ]
+    )[:24]
 
 
 def _difference(primary: WaveScenario, alternate: WaveScenario) -> str:
@@ -107,6 +149,15 @@ def _difference(primary: WaveScenario, alternate: WaveScenario) -> str:
             )
     if len(primary.completed_waves) != len(alternate.completed_waves):
         return "已完成端点数不同"
+    if primary.structure and primary.structure.version == "classical_structure_v1":
+        if primary.variant != alternate.variant or classical_root_subtype(
+            primary.structure
+        ) != classical_root_subtype(alternate.structure):
+            return "正统端点相同，形态亚型不同"
+        if classical_partition(primary.structure) != classical_partition(alternate.structure):
+            return "正统端点相同，已证子浪不同"
+        if classical_roles(primary.parent_options) != classical_roles(alternate.parent_options):
+            return "正统端点相同，已证父位不同"
     return "结构相同"
 
 
@@ -117,11 +168,13 @@ def _card(
     role: str,
     difference: str,
     structure_key: str,
+    count_key: str | None = None,
 ) -> BriefCard:
     return BriefCard(
         scenario_id=scenario.scenario_id,
         original_rank=rank,
         structure_key=structure_key,
+        count_key=count_key,
         role=role,
         difference=difference,
         name=scenario.name,
@@ -131,18 +184,22 @@ def _card(
         next_leg_bias=scenario.next_leg_bias,
         stage=scenario.stage,
         degree=scenario.degree,
+        degree_estimate=scenario.degree_estimate,
         parent_context=scenario.parent_context,
         parent_pattern=scenario.parent_pattern,
         parent_degree=scenario.parent_degree,
         parent_wave_label=scenario.parent_wave_label,
+        parent_options=scenario.parent_options,
         subwave_status=scenario.subwave_status,
         quality_score=scenario.score.quality_score,
+        appearance_rank_bonus=scenario.score.appearance_rank_bonus,
         coverage=scenario.score.coverage,
         relative_weight=scenario.relative_weight,
         conditions=scenario.conditions,
         target_zones=scenario.target_zones,
         warnings=scenario.warnings,
         structure=scenario.structure,
+        classical_guidance=scenario.classical_guidance,
     )
 
 
@@ -152,6 +209,9 @@ def _select_cards(result: AnalysisResult, prepared: MarketDataBundle) -> tuple[B
     symbol = result.instrument.canonical_symbol
     timeframe = result.timeframe
     primary = result.scenarios[0]
+    classical = (
+        primary.structure is not None and primary.structure.version == "classical_structure_v1"
+    )
     primary_key = _structure_key(primary, prepared, symbol, timeframe)
     cards = [
         _card(
@@ -160,13 +220,16 @@ def _select_cards(result: AnalysisResult, prepared: MarketDataBundle) -> tuple[B
             role="PRIMARY",
             difference="主选",
             structure_key=primary_key,
+            count_key=_count_key(primary, prepared, symbol, timeframe)
+            if primary.structure and primary.structure.version == "classical_structure_v1"
+            else None,
         )
     ]
     seen = {primary_key}
     for rank, scenario in enumerate(result.scenarios[1:], 2):
         if len(cards) >= 3:
             break
-        if scenario.degree != primary.degree:
+        if not classical and scenario.degree != primary.degree:
             continue
         key = _structure_key(scenario, prepared, symbol, timeframe)
         if key in seen:
@@ -179,9 +242,111 @@ def _select_cards(result: AnalysisResult, prepared: MarketDataBundle) -> tuple[B
                 role="ALTERNATE",
                 difference=_difference(primary, scenario),
                 structure_key=key,
+                count_key=_count_key(scenario, prepared, symbol, timeframe)
+                if scenario.structure and scenario.structure.version == "classical_structure_v1"
+                else None,
             )
         )
     return tuple(cards)
+
+
+def _grouping_alternatives(
+    result: AnalysisResult,
+    prepared: MarketDataBundle,
+    qualified: tuple[WaveScenario, ...],
+) -> tuple[GroupingAlternative, ...]:
+    """Join exact extremes, not prices that happen to be equal on different bars."""
+    ranks = {item.scenario_id: i for i, item in enumerate(result.scenarios, 1)}
+
+    def usable(item: WaveScenario) -> bool:
+        return bool(
+            item.structure
+            and item.structure.version == "classical_structure_v1"
+            and item.structure.status != "REJECTED"
+            and item.conditions
+            and not any(rule.status == "FAIL" for rule in item.rules)
+        )
+
+    def extreme(point: PivotPoint):
+        return (
+            point.index,
+            point.extreme_bar_id,
+            point.extreme_at,
+            point.kind,
+            point.price,
+        )
+
+    tips = {}
+    for item in result.scenarios:
+        if (
+            item.pattern_type == "IMPULSE"
+            and item.stage in {"W3_DEVELOPING", "W5_DEVELOPING"}
+            and item.developing_tip.state == "DEVELOPING"
+            and usable(item)
+        ):
+            tips.setdefault(extreme(item.developing_tip), []).append(item)
+    if not tips:
+        return ()
+
+    def reading(item: WaveScenario, point: PivotPoint):
+        symbol, timeframe = result.instrument.canonical_symbol, result.timeframe
+        count_key = _count_key(item, prepared, symbol, timeframe)
+        return GroupingReading(
+            scenario_id=item.scenario_id,
+            count_key=count_key,
+            structure_key=_structure_key(item, prepared, symbol, timeframe),
+            structure_evidence=plan_structure_evidence(
+                count_key, item.variant, item.structure, item.parent_options
+            ),
+            original_rank=ranks.get(item.scenario_id),
+            pattern_type=item.pattern_type,
+            stage=item.stage,
+            proof_status=item.structure.status,
+            fixed_waves=item.completed_waves,
+            shared_point=point,
+            conditions=item.conditions,
+        )
+
+    matches = {}
+    for flat in qualified:
+        if (
+            flat.pattern_type != "FLAT"
+            or flat.stage != "C_DEVELOPING"
+            or len(flat.completed_waves) != 3
+        ):
+            continue
+        origin, a, b = flat.completed_waves
+        endpoint = b.pivot
+        if endpoint.state != "CONFIRMED" or endpoint.confirmed_at is None:
+            continue
+        key = extreme(endpoint)
+        if key not in tips or not usable(flat):
+            continue
+        for impulse in tips[key]:
+            # Opposite directions and strict B overshoot. The complete A/B grouping
+            # must sit inside the same still-developing motive leg.
+            if (
+                flat.pattern_direction == impulse.pattern_direction
+                or not impulse.completed_waves[-1].pivot.index < origin.pivot.index < a.pivot.index
+                or (endpoint.price - origin.pivot.price)
+                * (1 if impulse.pattern_direction == "UP" else -1)
+                <= 0
+            ):
+                continue
+            # At the same tip, present the oldest eligible origin for the highest
+            # ranked motive reading. A later nested fluctuation need not displace it.
+            priority = (ranks[impulse.scenario_id], origin.pivot.index)
+            if key not in matches or priority < matches[key][0]:
+                matches[key] = priority, impulse, flat, endpoint
+            break
+    return tuple(
+        GroupingAlternative(
+            bar_id=prepared.raw_bars[endpoint.index].bar_id,
+            extension=reading(impulse, impulse.developing_tip),
+            flat=reading(flat, endpoint),
+        )
+        for _, impulse, flat, endpoint in sorted(matches.values(), key=lambda match: match[0])[:2]
+    )
 
 
 def _window(
@@ -272,6 +437,7 @@ def _period(result: AnalysisResult, prepared: MarketDataBundle, details) -> Brie
         result_digest=result.result_digest,
         price_coordinate_id=result.price_coordinate_id,
         window=_window(result, prepared, details),
+        observation_scope=result.observation_scope,
         cards=cards,
         omitted_weight=result.omitted_weight,
         **_omitted_top_k(result, cards),
@@ -549,8 +715,16 @@ def build_brief(
     outlook_issued_at: datetime | None = None,
 ) -> BriefRun:
     service = AnalysisService(settings)
-    advanced = settings.analysis.engine_profile == "hierarchical_v1"
-    day_budget = SearchBudget(settings.search.max_expansions) if advanced else None
+    request = service.with_receipt_cutoff(request)
+    advanced = settings.analysis.engine_profile != "classic_v4"
+    classical = settings.analysis.engine_profile == "classical_v1"
+    live_evidence = classical and request.mode == "LIVE"
+    proof_at = request.knowledge_cutoff if live_evidence else request.as_of
+    day_budget = (
+        SearchBudget(settings.search.max_expansions, live_evidence=live_evidence)
+        if advanced
+        else None
+    )
     background_request = None
     background_prepared = None
     background_context = None
@@ -631,6 +805,9 @@ def build_brief(
 
     indicators = calculate(prepared.bars)
     cards = _select_cards(result, prepared)
+    grouping_alternatives = (
+        _grouping_alternatives(result, prepared, context.qualified) if classical else ()
+    )
     wave_relations = ()
     if advanced and background_context is not None and background_prepared is not None:
         wave_relations = link_intraday_timeframes(
@@ -638,10 +815,12 @@ def build_brief(
             background_prepared,
             context,
             prepared,
-            as_of=request.as_of,
+            as_of=proof_at,
             depth=settings.search.max_subwave_depth,
-            budget=SearchBudget(settings.search.max_expansions),
+            budget=SearchBudget(settings.search.max_expansions, live_evidence=live_evidence),
             scales=settings.analysis.scales,
+            classical=classical,
+            cache_weight=settings.search.classical_interval_cache_weight,
         )
     elif advanced and weekly_context is not None and weekly_prepared is not None:
         wave_relations = link_timeframes(
@@ -649,10 +828,57 @@ def build_brief(
             prepared,
             weekly_context,
             weekly_prepared,
-            as_of=request.as_of,
+            as_of=proof_at,
             depth=settings.search.max_subwave_depth,
-            budget=SearchBudget(settings.search.max_expansions),
+            budget=SearchBudget(settings.search.max_expansions, live_evidence=live_evidence),
+            classical=classical,
+            cache_weight=settings.search.classical_interval_cache_weight,
         )
+    if classical and "G09" not in settings.classical_guidance.disabled and wave_relations:
+        wave_relations = attach_period_ending_guidance(
+            wave_relations,
+            prepared,
+            as_of=proof_at,
+            live=live_evidence,
+            include_log="G08" not in settings.classical_guidance.disabled,
+        )
+    if classical and "G10" not in settings.classical_guidance.disabled and wave_relations:
+        wave_relations = attach_period_triangle_thrust(
+            wave_relations,
+            prepared,
+            as_of=proof_at,
+            live=live_evidence,
+            include_log="G08" not in settings.classical_guidance.disabled,
+        )
+    if (
+        classical
+        and wave_relations
+        and not {"G06", "G16"}.issubset(settings.classical_guidance.disabled)
+    ):
+        wave_relations = attach_period_diagonal_retracement(
+            wave_relations,
+            prepared,
+            as_of=proof_at,
+            live=live_evidence,
+            include_target="G06" not in settings.classical_guidance.disabled,
+            include_internal="G16" not in settings.classical_guidance.disabled,
+        )
+    if classical and wave_relations and "G16" not in settings.classical_guidance.disabled:
+        wave_relations = attach_period_b_triangle_ratios(wave_relations, as_of=proof_at)
+    if classical and wave_relations and "G17" not in settings.classical_guidance.disabled:
+        wave_relations = attach_period_wave_multiples(
+            wave_relations, prepared, as_of=proof_at, live=live_evidence
+        )
+        if weekly_prepared is not None and "G03" not in settings.classical_guidance.disabled:
+            wave_relations = attach_period_target_confluence(
+                wave_relations,
+                prepared,
+                weekly_prepared,
+                atr=float(indicators.atr[-1]),
+                market_at=request.as_of,
+                cutoff=proof_at,
+                live=live_evidence,
+            )
     forecast_weekly = weekly_result
     active_models = tuple(models) if models is not None else ((model,) if model is not None else ())
     if active_models and not include_weekly and source.timeframe == request.timeframe == "1d":
@@ -703,11 +929,13 @@ def build_brief(
     explicit_issue = outlook_issued_at
     if result.timeframe.endswith("m") and explicit_issue is None:
         explicit_issue = intraday_issued_at
+    if live_evidence and explicit_issue is not None and explicit_issue < proof_at:
+        raise DataError("LIVE outlook issuance precedes its receipt cutoff")
     issue_now = request.mode == "LIVE" and explicit_issue is None
     source_snapshot_id = source.snapshot_id
-    issued_at = explicit_issue or request.as_of
+    issued_at = explicit_issue or proof_at
     if issue_now:
-        issued_at = max(request.as_of, datetime.now(UTC))
+        issued_at = max(proof_at, datetime.now(UTC))
     outlook = build_outlook(cards, result, prepared, context.projections, issued_at=issued_at)
     forecast_inputs = dict(
         qualified=context.qualified,
@@ -725,7 +953,7 @@ def build_brief(
     )
     generated_at = datetime.now(UTC)
     while issue_now:
-        issued_at = max(request.as_of, generated_at)
+        issued_at = max(proof_at, generated_at)
         on_time = not outlook.periods or outlook.periods[0].start_at >= issued_at
         previous_cases = outlook.cases
         outlook = (
@@ -770,6 +998,7 @@ def build_brief(
         source_snapshot_id=source_snapshot_id,
         symbol=result.instrument.canonical_symbol,
         as_of=request.as_of,
+        evidence_as_of=result.evidence_as_of,
         mode=request.mode,
         engine_version=result.engine_version,
         config_hash=result.config_hash,
@@ -787,8 +1016,15 @@ def build_brief(
         last_bar_end_at=prepared.bars[-1].end_at,
         last_bar_id=prepared.bars[-1].bar_id,
         last_bar_available_at=prepared.bars[-1].usable_at,
+        last_bar_observed_at=(
+            max(prepared.bars[-1].observed_at, prepared.raw_bars[-1].observed_at)
+            if live_evidence
+            else None
+        ),
         window=_window(result, prepared, context.anchors),
+        observation_scope=result.observation_scope,
         cards=cards,
+        grouping_alternatives=grouping_alternatives,
         omitted_weight=result.omitted_weight,
         **_omitted_top_k(result, cards),
         issues=tuple(issues),
@@ -846,6 +1082,9 @@ def _source_revision(
     *,
     decision: date,
     cutoff: datetime,
+    through: datetime | None = None,
+    prior_received_by: datetime | None = None,
+    current_received_by: datetime | None = None,
 ) -> tuple[str, int, int, str]:
     if previous is None or current is None:
         return "NOT_COMPARABLE", 0, 0, "上一份源快照不可读"
@@ -863,12 +1102,18 @@ def _source_revision(
     previous_bars = {
         bar.start_at: bar
         for bar in previous.raw_bars
-        if bar.session_date <= decision and bar.usable_at <= cutoff
+        if bar.session_date <= decision
+        and bar.usable_at <= cutoff
+        and (through is None or bar.end_at <= through)
+        and (prior_received_by is None or bar.observed_at <= prior_received_by)
     }
     current_bars = {
         bar.start_at: bar
         for bar in current.raw_bars
-        if bar.session_date <= decision and bar.usable_at <= cutoff
+        if bar.session_date <= decision
+        and bar.usable_at <= cutoff
+        and (through is None or bar.end_at <= through)
+        and (current_received_by is None or bar.observed_at <= current_received_by)
     }
     common = sorted(set(previous_bars) & set(current_bars))
     if not common:
@@ -956,6 +1201,83 @@ class DecisionComparison:
     factor_revision_count: int = 0
     triggered_conditions: tuple[LevelCondition, ...] = ()
     events: tuple[dict, ...] = ()
+    grouping_followups: tuple[GroupingFollowup, ...] = ()
+
+
+def _past_alternate(
+    previous: Brief, current: BriefCard, followups: tuple[GroupingFollowup, ...]
+) -> tuple[str, str] | None:
+    for card in previous.cards[1:]:
+        if card.structure_key == current.structure_key:
+            return "CARD", card.scenario_id
+    continuing = {item.scenario_id for item in followups if item.status in {"NO_HIT", "OBSERVED"}}
+    for group in previous.grouping_alternatives:
+        for reading in (group.extension, group.flat):
+            if reading.scenario_id not in continuing or reading.count_key != current.count_key:
+                continue
+            if reading.structure_key == current.structure_key:
+                return "GROUPING", reading.scenario_id
+            if reading.structure_evidence is not None:
+                latest = plan_structure_evidence(
+                    current.count_key, current.variant, current.structure, current.parent_options
+                )
+                if latest and compare_plan_structure(reading.structure_evidence, latest) == (
+                    True,
+                    True,
+                ):
+                    return "GROUPING", reading.scenario_id
+    return None
+
+
+def _fixed_endpoints(scenario: WaveScenario, source: MarketDataBundle | None) -> tuple | None:
+    """Return original endpoint IDs independently of rank, scale, or adjusted price."""
+    tree = scenario.structure
+    root = (
+        next((node for node in tree.nodes if node.node_id == tree.root_id), None) if tree else None
+    )
+    tree_ids = (
+        {(point.pivot.extreme_at, point.pivot.kind): point.bar_id for point in root.points}
+        if root
+        else {}
+    )
+    pending = {wave.pivot.extreme_at for wave in scenario.completed_waves}
+    raw_ids = (
+        {bar.start_at: bar.bar_id for bar in source.raw_bars if bar.start_at in pending}
+        if source
+        else {}
+    )
+    signature = []
+    for wave in scenario.completed_waves:
+        at, kind = wave.pivot.extreme_at, wave.pivot.kind
+        raw_id = tree_ids.get((at, kind)) or raw_ids.get(at)
+        if not raw_id:
+            return None
+        signature.append((wave.label, kind, raw_id))
+    return tuple(signature)
+
+
+def _prior_evidence_conflict(previous: BriefCard, current: BriefCard, event: dict) -> bool:
+    replaced = classical_partition_conflict(previous.structure, current.structure)
+    subtype_conflict = (
+        previous.variant is not None
+        and current.variant is not None
+        and previous.variant != current.variant
+    )
+    old_roles = classical_roles(previous.parent_options)
+    new_roles = classical_roles(current.parent_options)
+    if replaced is not None or subtype_conflict:
+        event["first_difference"] = "subwave_partition" if replaced else "subtype"
+        if replaced:
+            event["leg_path"] = list(replaced)
+        return True
+    if not (old_roles <= new_roles or new_roles <= old_roles):
+        event.update(
+            first_difference="parent_role",
+            previous_parent_roles=sorted(old_roles),
+            current_parent_roles=sorted(new_roles),
+        )
+        return True
+    return False
 
 
 def _structure_transition(
@@ -964,8 +1286,10 @@ def _structure_transition(
     previous_result: AnalysisResult | None,
     current_result: AnalysisResult | None,
     previous_source: MarketDataBundle | None,
+    current_source: MarketDataBundle | None,
     *,
     legacy_view: bool,
+    followups: tuple[GroupingFollowup, ...] = (),
 ) -> tuple[str, str, tuple[dict, ...]]:
     current_cards = current.cards
     previous_cards = previous.cards
@@ -985,8 +1309,16 @@ def _structure_transition(
         )
     current_primary = current_cards[0]
     previous_primary = previous_cards[0]
-    old = previous_result.scenarios[0] if previous_result and previous_result.scenarios else None
-    new = current_result.scenarios[0] if current_result and current_result.scenarios else None
+
+    def result_case(result, card):
+        return (
+            next((item for item in result.scenarios if item.scenario_id == card.scenario_id), None)
+            if result
+            else None
+        )
+
+    old = result_case(previous_result, previous_primary)
+    new = result_case(current_result, current_primary)
     event = {
         "type": "structure",
         "previous": previous_primary.structure_key,
@@ -994,7 +1326,23 @@ def _structure_transition(
         "previous_stage": previous_primary.stage,
         "current_stage": current_primary.stage,
     }
-    if current_primary.structure_key == previous_primary.structure_key:
+    prior_count = previous_primary.count_key
+    same_classical_endpoints = (
+        not legacy_view and prior_count is not None and prior_count == current_primary.count_key
+    )
+    previous_tree, current_tree = previous_primary.structure, current_primary.structure
+    unchanged_interpretation = bool(
+        same_classical_endpoints
+        and previous_tree
+        and current_tree
+        and previous_tree.version == current_tree.version == "classical_structure_v1"
+        and previous_primary.variant == current_primary.variant
+        and classical_root_subtype(previous_tree) == classical_root_subtype(current_tree)
+        and classical_partition(previous_tree) == classical_partition(current_tree)
+        and classical_roles(previous_primary.parent_options)
+        == classical_roles(current_primary.parent_options)
+    )
+    if current_primary.structure_key == previous_primary.structure_key or unchanged_interpretation:
         tip_moved = (
             old is not None
             and new is not None
@@ -1007,8 +1355,6 @@ def _structure_transition(
                 )
             )
         )
-        previous_tree = previous_primary.structure
-        current_tree = current_primary.structure
         previous_proof = (
             (previous_tree.status, previous_tree.verified_depth) if previous_tree else (None, None)
         )
@@ -1042,10 +1388,33 @@ def _structure_transition(
                 }
             )
             return "TIP_MOVED", "已确认端点相同，暂定端点移动", (event,)
-        return "SAME_COUNT", "主选结构键与上次相同", (event,)
-    if current_primary.structure_key in {card.structure_key for card in previous_cards[1:]}:
-        event.update({"first_difference": "alternate_promoted"})
-        return "ALTERNATE_PROMOTED", "上次的备选成为本次主选", (event,)
+        reason = (
+            "主选正统端点、已证细分和父位与上次相同"
+            if unchanged_interpretation
+            else "主选结构键与上次相同"
+        )
+        return "SAME_COUNT", reason, (event,)
+    promotion = _past_alternate(previous, current_primary, followups)
+
+    def promoted(match: tuple[str, str]):
+        event.setdefault("first_difference", "alternate_promoted")
+        event.update(alternate_promoted=True, promoted_from=match[0], previous_alternate=match[1])
+        reason = (
+            "上次并列展示的数法成为本次主选" if match[0] == "GROUPING" else "上次的备选成为本次主选"
+        )
+        return "ALTERNATE_PROMOTED", reason, (event,)
+
+    if same_classical_endpoints:
+        if not _prior_evidence_conflict(previous_primary, current_primary, event):
+            event.update(
+                {"first_difference": "classical_witness", "count_key": current_primary.count_key}
+            )
+            return "EVIDENCE_CHANGED", "正统端点相同，细分或父位证据有变化", (event,)
+        if promotion:
+            return promoted(promotion)
+        return "COUNT_CHANGED", "正统端点相同，但细分或父位解释被替换", (event,)
+    if promotion:
+        return promoted(promotion)
     if (
         old is not None
         and previous_source is not None
@@ -1061,6 +1430,14 @@ def _structure_transition(
             for left, right in zip(old.completed_waves, new.completed_waves, strict=False)
         )
     ):
+        if previous_primary.count_key and current_primary.count_key and not legacy_view:
+            old_fixed = _fixed_endpoints(old, previous_source)
+            new_fixed = _fixed_endpoints(new, current_source)
+            if not old_fixed or not new_fixed or new_fixed[: len(old_fixed)] != old_fixed:
+                event["first_difference"] = "fixed_endpoint_identity"
+                return "COUNT_CHANGED", "阶段变化时未能续接相同的原始正统端点", (event,)
+            if _prior_evidence_conflict(previous_primary, current_primary, event):
+                return "COUNT_CHANGED", "阶段变化的同时替换了已证分组或父位", (event,)
         event.update(
             {
                 "first_difference": "stage",
@@ -1104,19 +1481,44 @@ def _intraday_triggered_conditions(
         if scale is None:
             return (), (), "PRICE_BASIS_UNVERIFIED: 发行时价格坐标无法核实"
     issued_at = previous.outlook.issued_at if previous.outlook is not None else None
-    start = max(previous.last_bar_end_at, previous.as_of, issued_at or previous.as_of)
+    classical = previous.engine_version.endswith(
+        "/classical_v1"
+    ) and current.engine_version.endswith("/classical_v1")
+    receipt_cutoff = (
+        (current.evidence_as_of or current.as_of) if classical and current.mode == "LIVE" else None
+    )
+    start = max(
+        previous.last_bar_end_at,
+        previous.as_of,
+        previous.evidence_as_of or previous.as_of,
+        issued_at or previous.as_of,
+    )
     end = current.last_bar_end_at
     qfq = previous.adjustment == "basis_date_qfq"
-    source_bars = tuple(
-        bar
-        for bar in (current_source.raw_bars if qfq else current_source.bars)
-        if bar.is_final
-        and bar.usable_at <= current.as_of
-        and start <= bar.start_at
-        and bar.end_at <= end
-    )
+    span_start = previous.last_bar_end_at if classical else start
+    duration = timedelta(minutes=int(current.timeframe[:-1]))
+    gaps = {
+        gap: gap + duration for gap in missing_intervals(current_source) if span_start <= gap < end
+    }
+    observed_pairs = []
+    for analysis, raw in zip(current_source.bars, current_source.raw_bars, strict=True):
+        if not (span_start <= raw.start_at and start < raw.end_at <= end):
+            continue
+        pricing = raw if qfq else analysis
+        known_at = max(analysis.usable_at, raw.usable_at) if classical else pricing.usable_at
+        if known_at > current.as_of or not pricing.is_final or (classical and not raw.is_final):
+            if classical:
+                gaps[raw.start_at] = raw.end_at
+            continue
+        if receipt_cutoff is not None:
+            known_at = max(known_at, raw.observed_at, analysis.observed_at)
+            if known_at > receipt_cutoff:
+                gaps[raw.start_at] = raw.end_at
+                continue
+        observed_pairs.append((pricing, raw if classical else pricing, known_at))
+    source_bars = tuple(pricing for pricing, _, _ in observed_pairs)
     if not source_bars:
-        return (), (), None
+        return (), (), "INCOMPLETE_DATA: 尚无可核实的后续栏" if classical and gaps else None
     bars = source_bars
     if qfq:
         try:
@@ -1134,17 +1536,34 @@ def _intraday_triggered_conditions(
             )
             for bar in source_bars
         )
-    gaps = tuple(gap for gap in missing_intervals(current_source) if start <= gap < end)
     triggered: list[LevelCondition] = []
     events: list[dict] = []
     issue = None
     card = previous.cards[0]
     for condition in card.conditions:
         active = max(start, condition.active_from)
-        for source_bar, bar in zip(source_bars, bars, strict=True):
-            if bar.start_at < active or not condition_hit(condition, bar):
+        prefix_at = active
+        unknown_range = False
+        for (_, source_bar, known_at), bar in zip(observed_pairs, bars, strict=True):
+            if classical and source_bar.end_at <= active:
                 continue
-            missing = any(active <= gap < bar.start_at for gap in gaps)
+            if classical:
+                prefix_at = max(prefix_at, known_at)
+                if condition.side != "CLOSE" and (
+                    bar.start_at < active
+                    or source_bar.range_source != "OHLC"
+                    or bar.range_source != "OHLC"
+                ):
+                    unknown_range = True
+                    continue
+            elif bar.start_at < active:
+                continue
+            if not condition_hit(condition, bar):
+                continue
+            missing = unknown_range or any(
+                (closed > active if classical else active <= opened) and opened < bar.start_at
+                for opened, closed in gaps.items()
+            )
             status = "OBSERVED_AFTER_GAP" if missing else "TRIGGERED"
             if not missing:
                 triggered.append(condition)
@@ -1164,9 +1583,12 @@ def _intraday_triggered_conditions(
                     "bar_id": source_bar.bar_id,
                     "start_at": source_bar.start_at.isoformat(),
                     "end_at": source_bar.end_at.isoformat(),
+                    **({"observable_at": prefix_at.isoformat()} if classical else {}),
                 }
             )
             break
+        if classical and (unknown_range or any(closed > active for closed in gaps.values())):
+            issue = "INCOMPLETE_DATA: 条件窗口有未核实的盘中栏"
     by_bar: dict[str, dict[str, str]] = {}
     for event in events:
         if event["type"] == "condition" and event["status"] == "TRIGGERED":
@@ -1206,13 +1628,51 @@ def _triggered_conditions(
         or current.timeframe not in {"1d", "1w"}
     ):
         return (), (), None
-    from elliottwaver.data.periods import as_weekly
-
-    future_source = (
-        as_weekly(current_source)
-        if current.timeframe == "1w" and current_source.timeframe == "1d"
-        else current_source
-    )
+    weekly = current.timeframe == "1w"
+    dates = period_dates(current_source.sessions, weekly=weekly)
+    horizon = sum(previous.market_asof < day <= current.market_asof for day in dates)
+    if not horizon:
+        return (), (), None
+    future_source = current_source
+    classical = current.engine_version.endswith("/classical_v1")
+    if classical and current.mode == "LIVE":
+        market_cutoff = min(current.as_of, current_source.as_of)
+        limit = dict(
+            end=current.last_bar_end_at,
+            observed_by=current.evidence_as_of or current.as_of,
+        )
+        pairs = available_pairs(
+            current_source.bars, current_source.raw_bars, market_cutoff, **limit
+        )
+        if not pairs:
+            return (), (), "INCOMPLETE_DATA: 条件窗口没有可核实的交易会话"
+        bars, raw = zip(*pairs, strict=True)
+        context = available_pairs(
+            current_source.daily_context, current_source.raw_daily_context, market_cutoff, **limit
+        )
+        daily, raw_daily = zip(*context, strict=True) if context else ((), ())
+        future_source = current_source.model_copy(
+            update={
+                "bars": bars,
+                "raw_bars": raw,
+                "daily_context": daily,
+                "raw_daily_context": raw_daily,
+                "as_of": market_cutoff,
+                "provenance": current_source.provenance.model_copy(
+                    update={"basis_date": bars[-1].session_date}
+                ),
+                "expected_bar_starts": tuple(
+                    start
+                    for start in current_source.expected_bar_starts
+                    if start <= bars[-1].start_at
+                ),
+            }
+        )
+    if weekly and future_source.timeframe == "1d":
+        try:
+            future_source = as_weekly(future_source)
+        except DataError:
+            return (), (), "INCOMPLETE_DATA: 条件窗口没有可核实的完整交易周"
     scale = 1.0
     if (
         previous.adjustment == "provider_all"
@@ -1220,12 +1680,8 @@ def _triggered_conditions(
         != current_source.provenance.price_coordinate_id
     ):
         scale = provider_price_scale(previous_source, current_source, previous.market_asof)
-    dates = period_dates(future_source.sessions, weekly=future_source.timeframe == "1w")
-    horizon = sum(previous.market_asof < day <= current.market_asof for day in dates)
     if scale is None:
         return (), (), "PRICE_BASIS_UNVERIFIED: 发行时价格坐标无法核实"
-    if not horizon:
-        return (), (), None
     window = outcome_window(
         future_source,
         previous.market_asof,
@@ -1238,7 +1694,10 @@ def _triggered_conditions(
         ),
         price_scale=scale,
     )
-    source_bars = {bar.session_date: bar for bar in future_source.bars}
+    source_bars = {
+        bar.session_date: bar
+        for bar in (future_source.raw_bars if classical else future_source.bars)
+    }
     triggered: list[LevelCondition] = []
     events: list[dict] = []
     card = previous.cards[0]
@@ -1335,17 +1794,41 @@ def compare_decisions(
     if previous is None:
         return DecisionComparison(change="FIRST_RECORD", reason="没有更早的同类摘要")
     legacy_view = not current.rich_comparison
-    structure_change, structure_reason, structure_events = _structure_transition(
-        previous, current, previous_result, current_result, previous_source, legacy_view=legacy_view
-    )
+    classical = previous.engine_version.endswith(
+        "/classical_v1"
+    ) and current.engine_version.endswith("/classical_v1")
     revision_state, revisions, factor_revisions, revision_reason = _source_revision(
         previous_source,
         current_source,
         decision=previous.market_asof,
         cutoff=previous.as_of,
+        through=previous.last_bar_end_at if classical else None,
+        prior_received_by=previous.evidence_as_of
+        if classical and previous.mode == "LIVE"
+        else None,
+        current_received_by=current.evidence_as_of
+        if classical and current.mode == "LIVE"
+        else None,
     )
     scope_change = _brief_scope_change(previous, current)
     config_change = _config_change(previous, current)
+    followups = grouping_followups(
+        previous,
+        current,
+        previous_source,
+        current_source,
+        comparable=scope_change is None and revision_state == "NONE",
+    )
+    structure_change, structure_reason, structure_events = _structure_transition(
+        previous,
+        current,
+        previous_result,
+        current_result,
+        previous_source,
+        current_source,
+        legacy_view=legacy_view,
+        followups=followups if config_change is None else (),
+    )
     input_change = "NONE"
     if scope_change is not None:
         change, scope_reason = scope_change
@@ -1390,7 +1873,9 @@ def compare_decisions(
     elif (
         not legacy_view
         and current.status == "SEARCH_LIMITED"
-        and previous.status != "SEARCH_LIMITED"
+        and (
+            previous.status != "SEARCH_LIMITED" or current.engine_version.endswith("/classical_v1")
+        )
         and change not in {"NOT_COMPARABLE", "CONFIG_CHANGED", "DATA_REVISED"}
     ):
         change = "SEARCH_LIMITED"
@@ -1406,6 +1891,7 @@ def compare_decisions(
         factor_revision_count=factor_revisions,
         triggered_conditions=triggered,
         events=(*structure_events, *condition_events),
+        grouping_followups=followups,
     )
 
 
@@ -1466,6 +1952,7 @@ def attach_previous(
             triggered_conditions=comparison.triggered_conditions,
             events=comparison.events if run.brief.rich_comparison else (),
             input_change=comparison.input_change if run.brief.rich_comparison else None,
+            grouping_followups=comparison.grouping_followups,
         )
     brief = run.brief.model_copy(
         update={

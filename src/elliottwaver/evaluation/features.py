@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import math
 
+from elliottwaver import CLASSICAL_RULES_ID
 from elliottwaver.evaluation.events import EVENT_SPECS
 from elliottwaver.schemas.outlook import OutlookCase
 from elliottwaver.schemas.wave import WaveScenario
 
 FEATURE_VERSION = "2"
-SUPPORTED_FEATURE_VERSIONS = {"2", "3", "4", "5"}
+CLASSICAL_FEATURE_VERSION = "6"
+TARGET_FEATURE_VERSIONS = frozenset({"3", "4", "5", CLASSICAL_FEATURE_VERSION})
+OUTLOOK_FEATURE_VERSIONS = frozenset({"4", "5", CLASSICAL_FEATURE_VERSION})
+INTRADAY_FEATURE_VERSIONS = frozenset({"5", CLASSICAL_FEATURE_VERSION})
+SUPPORTED_FEATURE_VERSIONS = TARGET_FEATURE_VERSIONS | {FEATURE_VERSION}
 
 DECISION_FEATURES = [
     "log_return_20",
@@ -112,6 +117,65 @@ STAGES = [
     "X_DEVELOPING",
     "Y_DEVELOPING",
 ]
+CLASSICAL_PATTERNS = [*PATTERNS, "WXYXZ"]
+CLASSICAL_STAGES = [*STAGES, "X1_DEVELOPING", "X2_DEVELOPING", "Z_DEVELOPING"]
+CLASSICAL_FEATURES = [
+    "classical_proof_present",
+    "classical_proof_verified",
+    "classical_verified_depth",
+    "classical_exact_parent_roles",
+    "classical_conflicting_parent_roles",
+    "classical_truncated_fifth",
+]
+
+
+def is_classical_engine(engine_version: str | None) -> bool:
+    return isinstance(engine_version, str) and CLASSICAL_RULES_ID in engine_version.split("/")
+
+
+def feature_version_matches_engine(feature_version: str, engine_version: str | None) -> bool:
+    return feature_version in SUPPORTED_FEATURE_VERSIONS and (
+        (feature_version == CLASSICAL_FEATURE_VERSION) == is_classical_engine(engine_version)
+    )
+
+
+def needs_index_holdout(feature_version: str, event_id: str) -> bool:
+    return feature_version == CLASSICAL_FEATURE_VERSION or EVENT_SPECS[event_id].unit == "BARS"
+
+
+def candidate_categories(feature_version: str) -> tuple[list[str], list[str]]:
+    if feature_version == CLASSICAL_FEATURE_VERSION:
+        return CLASSICAL_PATTERNS, CLASSICAL_STAGES
+    return PATTERNS, STAGES
+
+
+def _classical_features(scenario: WaveScenario) -> dict[str, float]:
+    structure = scenario.structure
+    if structure is None or structure.version != "classical_structure_v1":
+        return dict.fromkeys(CLASSICAL_FEATURES, 0.0)
+    root = next((node for node in structure.nodes if node.node_id == structure.root_id), None)
+    if root is None:
+        raise ValueError("Classical feature input is missing its root node")
+    verified = structure.status == root.status == "VERIFIED"
+    roles = {
+        (item.parent_pattern, item.leg_number, item.diagonal_role, item.parent_direction)
+        for item in scenario.parent_options
+        if item.status == "VERIFIED" and item.child_node_id == root.node_id
+    }
+    return dict(
+        zip(
+            CLASSICAL_FEATURES,
+            (
+                1.0,
+                float(verified),
+                float(structure.verified_depth),
+                float(len(roles)),
+                float(len(roles) > 1),
+                float(verified and root.fifth_ending == "TRUNCATED"),
+            ),
+            strict=True,
+        )
+    )
 
 
 def decision_features(
@@ -173,12 +237,17 @@ def target_geometry(
 
 
 def candidate_features(
-    scenario: WaveScenario, current: float, atr: float, *, rank: int = 1
+    scenario: WaveScenario,
+    current: float,
+    atr: float,
+    *,
+    rank: int = 1,
+    feature_version: str = FEATURE_VERSION,
 ) -> dict:
     confirmations = [c.price for c in scenario.conditions if c.kind == "CONFIRMATION"]
     invalidations = [c.price for c in scenario.conditions if c.kind == "INVALIDATION"]
     target = target_geometry(scenario, current, atr)
-    return {
+    features = {
         "quality": scenario.score.quality_score / 100,
         "coverage": scenario.score.coverage,
         "bias": {"UP": 1.0, "DOWN": -1.0}.get(scenario.next_leg_bias, 0.0),
@@ -201,6 +270,9 @@ def candidate_features(
         "inside_target_zone": target[1],
         "missing_target_geometry": target[2],
     }
+    if feature_version == CLASSICAL_FEATURE_VERSION:
+        features.update(_classical_features(scenario))
+    return features
 
 
 def outlook_features(
@@ -336,6 +408,10 @@ def feature_vector(
         elif name in OUTLOOK_FEATURES and candidate is not None:
             value = candidate.get(name, 0.0)
             values.append(float(value) if value is not None else 0.0)
+        elif name in CLASSICAL_FEATURES:
+            if candidate is None or name not in candidate:
+                raise ValueError(f"Missing classical feature: {name}")
+            values.append(float(candidate[name]))
         elif name in OUTLOOK_V5_PRICE_FEATURES or name in OUTLOOK_V5_CONTEXT_FEATURES:
             if candidate is None or name not in candidate:
                 raise ValueError(f"Missing v5 feature: {name}")
@@ -346,9 +422,9 @@ def feature_vector(
             values.append(float(candidate[name]))
         elif candidate is not None and name in CANDIDATE_FEATURES:
             values.append(float(candidate.get(name, 0.0)))
-        elif candidate is not None and name in PATTERNS:
+        elif candidate is not None and name in CLASSICAL_PATTERNS:
             values.append(float(candidate.get("pattern") == name))
-        elif candidate is not None and name in STAGES:
+        elif candidate is not None and name in CLASSICAL_STAGES:
             values.append(float(candidate.get("stage") == name))
         else:
             values.append(0.0)
@@ -361,11 +437,14 @@ def event_feature_order(event_id: str, feature_version: str = FEATURE_VERSION) -
     order = list(DECISION_FEATURES)
     spec = EVENT_SPECS[event_id]
     if spec.scope == "CARD":
-        order += CANDIDATE_FEATURES + PATTERNS + STAGES
-        if feature_version in {"3", "4", "5"} and spec.evaluator == "target_first":
+        patterns, stages = candidate_categories(feature_version)
+        order += CANDIDATE_FEATURES + patterns + stages
+        if feature_version == CLASSICAL_FEATURE_VERSION:
+            order += CLASSICAL_FEATURES
+        if feature_version in TARGET_FEATURE_VERSIONS and spec.evaluator == "target_first":
             order += TARGET_FEATURES
-        if feature_version in {"4", "5"}:
+        if feature_version in OUTLOOK_FEATURE_VERSIONS:
             order += OUTLOOK_FEATURES
-        if feature_version == "5" and spec.unit == "BARS":
+        if feature_version in INTRADAY_FEATURE_VERSIONS and spec.unit == "BARS":
             order += OUTLOOK_V5_PRICE_FEATURES + OUTLOOK_V5_CONTEXT_FEATURES
     return order

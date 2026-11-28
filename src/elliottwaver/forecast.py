@@ -14,13 +14,18 @@ import numpy as np
 from elliottwaver.evaluation.calibration import predict
 from elliottwaver.evaluation.events import EVENT_SPECS
 from elliottwaver.evaluation.features import (
+    CLASSICAL_FEATURE_VERSION,
     FEATURE_VERSION,
+    INTRADAY_FEATURE_VERSIONS,
     SUPPORTED_FEATURE_VERSIONS,
     candidate_features,
     decision_features,
     event_feature_order,
     feature_vector,
+    feature_version_matches_engine,
     intraday_outlook_features,
+    is_classical_engine,
+    needs_index_holdout,
     outlook_features,
 )
 from elliottwaver.schemas.brief import BriefForecast
@@ -75,6 +80,10 @@ def _validate_bins(support, classes, event_id, *, release=None) -> None:
 def validate_model(model: dict, *, operational: bool = False) -> dict:
     _model_expiry(model)
     label_available_at = _last_holdout_receipt(model)
+    version = str(model.get("feature_version", FEATURE_VERSION))
+    classical = version == CLASSICAL_FEATURE_VERSION
+    if not feature_version_matches_engine(version, model.get("engine_version")):
+        raise ValueError("MODEL_INVALID: feature version does not match the engine")
     models = model.get("models")
     if not isinstance(models, dict) or not models:
         raise ValueError("MODEL_INVALID: models must be a non-empty mapping")
@@ -131,7 +140,7 @@ def validate_model(model: dict, *, operational: bool = False) -> dict:
             raise ValueError(
                 "MODEL_INVALID: missing current release evidence or single-cohort scope"
             )
-        if new_outlook_events or new_close_event:
+        if new_outlook_events or new_close_event or classical:
             source = model.get("holdout_source_sha256")
             evidence = model.get("forward_evidence") or {}
             if (
@@ -189,12 +198,12 @@ def validate_model(model: dict, *, operational: bool = False) -> dict:
             raise ValueError(f"MODEL_INVALID: wrong event horizon for {event_id}")
         if spec.unit == "BARS" and (
             scope.get("outlook_version") != spec.outlook_version
-            or (model.get("feature_version") == "5" and contract is None)
+            or (version in INTRADAY_FEATURE_VERSIONS and contract is None)
         ):
             raise ValueError(f"MODEL_INVALID: missing matching intraday event scope for {event_id}")
         if status != "APPROVED":
             continue
-        if operational and spec.unit == "BARS" and model.get("feature_version") == "5":
+        if operational and spec.unit == "BARS" and version in INTRADAY_FEATURE_VERSIONS:
             if not all(
                 entry.get(key, 0) >= value
                 for key, value in (
@@ -206,10 +215,12 @@ def validate_model(model: dict, *, operational: bool = False) -> dict:
                 raise ValueError(
                     f"MODEL_INVALID: minimum intraday holdout evidence not met for {event_id}"
                 )
-            if label_available_at is None:
-                raise ValueError(
-                    f"MODEL_INVALID: missing last holdout label timestamp for {event_id}"
-                )
+        if (
+            operational
+            and label_available_at is None
+            and (classical or (spec.unit == "BARS" and version in INTRADAY_FEATURE_VERSIONS))
+        ):
+            raise ValueError(f"MODEL_INVALID: missing last holdout label timestamp for {event_id}")
         feature_order = entry.get("feature_order")
         classes = entry.get("classes")
         mean = entry.get("mean")
@@ -220,9 +231,7 @@ def validate_model(model: dict, *, operational: bool = False) -> dict:
             raise ValueError(f"MODEL_INVALID: missing feature_order/classes for {event_id}")
         if event_id not in CLOSE_EVENTS | CANDIDATE_EVENTS:
             raise ValueError(f"MODEL_INVALID: unknown event {event_id}")
-        if operational and feature_order != event_feature_order(
-            event_id, str(model.get("feature_version", FEATURE_VERSION))
-        ):
+        if operational and feature_order != event_feature_order(event_id, version):
             raise ValueError(f"MODEL_INVALID: feature order mismatch for {event_id}")
         if len(classes) not in {2, 3}:
             raise ValueError(f"MODEL_INVALID: unsupported class count for {event_id}")
@@ -257,7 +266,11 @@ def validate_model(model: dict, *, operational: bool = False) -> dict:
         support = entry.get("support_bins")
         if support is not None:
             _validate_bins(support, classes, event_id, release=release if operational else None)
-        if operational and scope.get("asset_types") == ["INDEX"] and spec.unit == "BARS":
+        if (
+            operational
+            and scope.get("asset_types") == ["INDEX"]
+            and needs_index_holdout(version, event_id)
+        ):
             local = entry.get("index_holdout")
             if not isinstance(local, dict) or not scope.get("symbols"):
                 raise ValueError(
@@ -533,12 +546,13 @@ class ModelRegistry:
         outlook_version: str | None = None,
         outlook_slot: str | None = None,
     ) -> bool:
-        if (
-            engine_version
-            and model.get("engine_version")
-            and model["engine_version"] != engine_version
-        ):
-            return False
+        if engine_version:
+            if not feature_version_matches_engine(
+                str(model.get("feature_version", FEATURE_VERSION)), engine_version
+            ):
+                return False
+            if model.get("engine_version") and model["engine_version"] != engine_version:
+                return False
         if config_hash and model.get("config_hash") and model["config_hash"] != config_hash:
             return False
         scope_info = model.get("scope") or {}
@@ -722,6 +736,14 @@ def _bin_supported(value: float, supported: list[dict]) -> bool:
     return False
 
 
+def _index_bins_supported(entry: dict, symbol: str, probabilities: dict[str, float]) -> bool:
+    evidence = (entry.get("index_holdout") or {}).get(symbol, {})
+    support = evidence.get("support_bins") or {}
+    return evidence.get("eligible") is True and all(
+        _bin_supported(value, support.get(name, [])) for name, value in probabilities.items()
+    )
+
+
 def forecasts_for_brief(
     result,
     prepared,
@@ -740,15 +762,22 @@ def forecasts_for_brief(
     issued_at: datetime | None = None,
 ) -> tuple[BriefForecast, ...]:
     model_at = max(prepared.as_of, issued_at) if issued_at is not None else prepared.as_of
+    result_engine = getattr(result, "engine_version", None)
+    classical = is_classical_engine(result_engine)
+    if classical and engine_version is None:
+        engine_version = result_engine.removesuffix("/classical_v1").rsplit("/", 1)[0]
     model_list = list(models) if models is not None else ([model] if model is not None else [])
     model_list = [
         item
         for item in model_list
         if item is not None
+        and feature_version_matches_engine(
+            str(item.get("feature_version", FEATURE_VERSION)), result_engine or engine_version
+        )
         and ((expiry := _model_expiry(item)) is None or model_at < expiry)
         and ModelRegistry._compatible(item, symbol=result.instrument.canonical_symbol)
         and (
-            not result.timeframe.endswith("m")
+            (not classical and not result.timeframe.endswith("m"))
             or ModelRegistry._compatible(
                 item,
                 timeframe=result.timeframe,
@@ -785,6 +814,7 @@ def forecasts_for_brief(
 
     forecasts = []
     for (event_id, model_slot), (active_model, entry) in selections.items():
+        version = str(active_model.get("feature_version", FEATURE_VERSION))
         scope = active_model.get("scope")
         model_id = active_model.get("model_id")
         model_expires_at = _model_expiry(active_model)
@@ -870,6 +900,7 @@ def forecasts_for_brief(
                 prepared.bars[-1].close,
                 atr,
                 rank=("PRIMARY", "ALTERNATE_1", "ALTERNATE_2").index(case.slot) + 1,
+                feature_version=version,
             )
             candidate.update(
                 outlook_features(
@@ -881,7 +912,7 @@ def forecasts_for_brief(
                     window_state=window_state,
                 )
             )
-            if active_model.get("feature_version") == "5" and EVENT_SPECS[event_id].unit == "BARS":
+            if version in INTRADAY_FEATURE_VERSIONS and EVENT_SPECS[event_id].unit == "BARS":
                 candidate.update(
                     intraday_outlook_features(
                         case,
@@ -917,23 +948,19 @@ def forecasts_for_brief(
                     )
                 )
                 continue
-            if result.instrument.asset_type == "INDEX" and EVENT_SPECS[event_id].unit == "BARS":
-                evidence = (entry.get("index_holdout") or {}).get(
-                    result.instrument.canonical_symbol, {}
+            if (
+                result.instrument.asset_type == "INDEX"
+                and needs_index_holdout(version, event_id)
+                and not _index_bins_supported(
+                    entry, result.instrument.canonical_symbol, probability_map
                 )
-                local_support = evidence.get("support_bins") or {}
-                if evidence.get("eligible") is not True or any(
-                    not _bin_supported(value, local_support.get(name, []))
-                    for name, value in probability_map.items()
-                ):
-                    forecasts.append(
-                        BriefForecast(
-                            **attrs,
-                            status="UNSUPPORTED_BIN",
-                            reason="概率落入该指数未获支持的档位",
-                        )
+            ):
+                forecasts.append(
+                    BriefForecast(
+                        **attrs, status="UNSUPPORTED_BIN", reason="概率落入该指数未获支持的档位"
                     )
-                    continue
+                )
+                continue
             forecasts.append(
                 BriefForecast(**attrs, status="APPROVED", probabilities=probability_map)
             )
@@ -996,7 +1023,9 @@ def forecasts_for_brief(
                 )
                 continue
             candidate = (
-                candidate_features(scenario, prepared.bars[-1].close, atr, rank=rank)
+                candidate_features(
+                    scenario, prepared.bars[-1].close, atr, rank=rank, feature_version=version
+                )
                 if scenario
                 else None
             )
@@ -1020,6 +1049,19 @@ def forecasts_for_brief(
                 forecasts.append(
                     BriefForecast(
                         **attrs, status="UNSUPPORTED_BIN", reason="概率落入未获支持的档位"
+                    )
+                )
+                continue
+            if (
+                result.instrument.asset_type == "INDEX"
+                and needs_index_holdout(version, event_id)
+                and not _index_bins_supported(
+                    entry, result.instrument.canonical_symbol, probability_map
+                )
+            ):
+                forecasts.append(
+                    BriefForecast(
+                        **attrs, status="UNSUPPORTED_BIN", reason="概率落入该指数未获支持的档位"
                     )
                 )
                 continue

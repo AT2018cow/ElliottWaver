@@ -1,6 +1,8 @@
 # 多浪级波浪引擎实施计划
 
 > 初次独立复核的问题与结果见[独立验收](reviews/2026-11-20-wave-engine-codex-review.md)。当前修复情况见[修复复验](reviews/2026-11-20-wave-engine-repair.md)。
+>
+> 本文保留 `hierarchical_v1` 的历史方案和门槛。下一版经典波浪引擎的默认切换以[日用版验收 v2](protocols/elliott-wave-release-acceptance-v2.md)为准。
 
 ## 交接范围与发布节点
 

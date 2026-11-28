@@ -1,0 +1,24 @@
+{
+  "purpose": "Supplement the original SPX weekly short-history result without replacing it. Register only raw coverage and the same non-holdout cutoff, before using the new data for analysis.",
+  "cases": [
+    {
+      "id": "spx-weekly-supplement",
+      "scope": "supplement",
+      "reason": "Use the same registered calibration cutoff with at least 190 complete weeks. The original 79-week candidate output stays in the denominator.",
+      "same_cutoff_as": "us_daily/1w/2026-05-29/week_close",
+      "symbol": "SPX",
+      "provider_symbol": "^GSPC",
+      "feed": "yahoo-index",
+      "provider_response": "reports/wave-theory-validation/release-audit/spx-weekly-supplement/provider-response.json",
+      "provider_response_sha256": "cce04bcf70cf819155bf4aa6341a9db847007d81f4b0d7c9a7c4a6ddfccca80b",
+      "provider_response_received_at": "2026-11-28T11:32:47.611150+00:00",
+      "start": "2021-01-04",
+      "through": "2026-05-29",
+      "cutoff": "2026-05-30T04:20:00+00:00",
+      "provider_period1": 1609736400,
+      "provider_period2": 1780113600,
+      "expected_original_days": 1357,
+      "minimum_complete_weeks": 190
+    }
+  ]
+}

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -20,6 +22,7 @@ from elliottwaver.evaluation.events import EVENT_SPECS, INTRADAY_EVENTS
 from elliottwaver.evaluation.index_plans import apply_published_cancellation, settle_index_track
 from elliottwaver.evaluation.outcomes import (
     Outcome,
+    OutcomeWindow,
     close_band,
     evaluate_outlook_event,
     first_touch,
@@ -31,7 +34,6 @@ from elliottwaver.forecast import ModelRegistry
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_plan import PlanTransition
 from elliottwaver.schemas.market import AnalysisRequest, Contract, MarketDataBundle
-from elliottwaver.schemas.outlook import OutlookCase
 from elliottwaver.service import prepare_bundle
 from elliottwaver.util import (
     canonical_json,
@@ -192,7 +194,7 @@ class SettlementStore:
             }
             if "evidence" not in revision_columns:
                 db.execute("ALTER TABLE settlement_revisions ADD COLUMN evidence TEXT")
-            for column in ("bar_id", "trigger_start_at", "trigger_end_at"):
+            for column in ("bar_id", "trigger_start_at", "trigger_end_at", "condition_audit"):
                 if column not in revision_columns:
                     db.execute(f"ALTER TABLE settlement_revisions ADD COLUMN {column} TEXT")
             db.execute(
@@ -219,7 +221,7 @@ class SettlementStore:
         brief: Brief,
         source: MarketDataBundle,
         *,
-        cancellations: dict[tuple[str, int], PlanTransition] | None = None,
+        cancellations: dict[str, PlanTransition] | None = None,
         receipt_cutoff: datetime | None = None,
     ) -> list[dict]:
         if brief.index_guidance is None:
@@ -229,7 +231,7 @@ class SettlementStore:
             if track.plan is None:
                 continue
             row = settle_index_track(track, source, receipt_cutoff=receipt_cutoff)
-            cancellation = (cancellations or {}).get((track.plan.plan_id, track.plan.revision))
+            cancellation = (cancellations or {}).get(row["plan_digest"])
             if (
                 cancellation is not None
                 and (receipt_cutoff or source.as_of) >= cancellation.observable_at
@@ -355,12 +357,29 @@ class SettlementStore:
                         "bar_id",
                         "trigger_start_at",
                         "trigger_end_at",
+                        "condition_audit",
                     )
                 )
                 if same:
                     return False
                 if latest["status"] == "SETTLED" and observation["status"] != "SETTLED":
                     return False
+                if latest["condition_audit"] and observation["condition_audit"]:
+
+                    def last_observed(audit):
+                        return max(
+                            (
+                                i
+                                for i, value in enumerate(json.loads(audit)["available_bar_ids"])
+                                if value
+                            ),
+                            default=-1,
+                        )
+
+                    if last_observed(observation["condition_audit"]) < last_observed(
+                        latest["condition_audit"]
+                    ):
+                        return False
                 revision = latest["revision"] + 1
                 supersedes = latest["revision"]
                 is_initial = 0
@@ -374,8 +393,8 @@ class SettlementStore:
                 (brief_digest, event_id, scope, revision, status, outcome, session,
                  value, settlement_snapshot_id, settlement_input_snapshot_id,
                  price_coordinate_id, evidence, source_hash, settled_at, is_initial,
-                 supersedes_revision, bar_id, trigger_start_at, trigger_end_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 supersedes_revision, bar_id, trigger_start_at, trigger_end_at, condition_audit)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     *key,
@@ -395,6 +414,7 @@ class SettlementStore:
                     observation["bar_id"],
                     observation["trigger_start_at"],
                     observation["trigger_end_at"],
+                    observation["condition_audit"],
                 ),
             )
             db.execute(
@@ -440,6 +460,7 @@ class SettlementStore:
                         AnalysisRequest(
                             symbol=brief.symbol,
                             as_of=brief.as_of,
+                            evidence_as_of=brief.evidence_as_of,
                             end=brief.market_asof,
                             mode=brief.mode,
                             timeframe=brief.timeframe,
@@ -476,32 +497,55 @@ class SettlementStore:
             ):
                 raise DataError("SETTLEMENT_ISSUANCE_MISMATCH")
         scenarios = {scenario.scenario_id: scenario for scenario in result.scenarios}
+        outlook = brief.outlook
+        cases = {case.scenario_id: case for case in outlook.cases} if outlook else {}
+        received_by = datetime.now(UTC)
         for event_id, scope, horizon, _unit in event_specs(brief):
+            outlook_event = event_id.startswith(("ADVANCE_FIRST_", "OUTLOOK_TARGET_FIRST_"))
+            case = cases.get(scope) if outlook_event else None
+            typed = case is not None and case.condition_audit_version is not None
+            require_receipt = typed and brief.mode == "LIVE"
             if price_scale is None:
-                outcome = Outcome("PRICE_BASIS_UNVERIFIED")
+                if typed and outlook is not None:
+                    periods = outlook.periods[:horizon]
+                    outcome = evaluate_outlook_event(
+                        EVENT_SPECS[event_id],
+                        case,
+                        OutcomeWindow(
+                            tuple(period.end_session for period in periods),
+                            (None,) * len(periods),
+                            brief.market_asof,
+                            price_basis_unverified=True,
+                        ),
+                    )
+                else:
+                    outcome = Outcome("PRICE_BASIS_UNVERIFIED")
                 used = ()
             else:
-                frozen_event = event_id == "CLOSE_BAND_2W_V1" or event_id.startswith(
-                    ("ADVANCE_FIRST_", "OUTLOOK_TARGET_FIRST_")
-                )
-                if frozen_event and brief.outlook is not None:
+                frozen_event = event_id == "CLOSE_BAND_2W_V1" or outlook_event
+                if frozen_event and outlook is not None:
                     if brief.timeframe in INTRADAY_EVENTS:
                         window = intraday_outlook_window(
                             source_bundle,
                             brief.market_asof,
-                            brief.outlook.periods,
+                            outlook.periods,
                             horizon,
                             issuance_factors=issuance_factors,
                             price_scale=price_scale,
+                            outcome_as_of=received_by if require_receipt else None,
+                            require_actual_receipt=require_receipt,
                         )
                     else:
                         window = outlook_window(
                             source_bundle,
                             brief.market_asof,
-                            brief.outlook.periods,
+                            outlook.periods,
                             horizon,
                             issuance_factors=issuance_factors,
                             price_scale=price_scale,
+                            outcome_as_of=received_by if require_receipt else None,
+                            require_actual_receipt=require_receipt,
+                            audit_conditions=typed,
                         )
                 else:
                     window = outcome_window(
@@ -517,17 +561,7 @@ class SettlementStore:
                     used = (window.close_bar(horizon),) if outcome.value is not None else ()
                 else:
                     scenario = scenarios.get(scope)
-                    if event_id.startswith(("ADVANCE_FIRST_", "OUTLOOK_TARGET_FIRST_")):
-                        case = next(
-                            (
-                                OutlookCase.model_validate(item)
-                                for item in (
-                                    brief.outlook.cases if brief.outlook is not None else ()
-                                )
-                                if item.scenario_id == scope
-                            ),
-                            None,
-                        )
+                    if outlook_event:
                         if case is None:
                             outcome = Outcome("UNDEFINED_EVENT")
                         else:
@@ -538,7 +572,7 @@ class SettlementStore:
                                     None,
                                 )
                                 if state is not None and state.reason:
-                                    outcome = Outcome("UNDEFINED_EVENT", evidence=(state.reason,))
+                                    outcome = replace(outcome, evidence=(state.reason,))
                     else:
                         outcome = (
                             Outcome("UNDEFINED_EVENT")
@@ -567,6 +601,9 @@ class SettlementStore:
                 "bar_id": outcome.bar_id,
                 "trigger_start_at": outcome.start_at.isoformat() if outcome.start_at else None,
                 "trigger_end_at": outcome.end_at.isoformat() if outcome.end_at else None,
+                "condition_audit": canonical_json(outcome.condition_audit)
+                if outcome.condition_audit is not None
+                else None,
             }
             self._record(observation)
         return self.rows(brief_digest=brief.brief_digest)
@@ -582,7 +619,14 @@ class SettlementStore:
                 """,
                 (brief_digest, event_id, scope),
             ).fetchall()
-        return [dict(row) for row in rows]
+        result = []
+        for row in rows:
+            item = dict(row)
+            raw = item.pop("condition_audit")
+            if raw:
+                item["condition_audit"] = json.loads(raw)
+            result.append(item)
+        return result
 
     def rows(self, *, brief_digest: str | None = None, symbol: str | None = None) -> list[dict]:
         clauses = []
@@ -676,9 +720,9 @@ def support_matrix(
             item["model_id"]: item
             for item in registry.active_models_at(
                 at or brief.as_of,
-                engine_version=brief.engine_version.removesuffix("/hierarchical_v1").rsplit("/", 1)[
-                    0
-                ],
+                engine_version=brief.engine_version.removesuffix("/classical_v1")
+                .removesuffix("/hierarchical_v1")
+                .rsplit("/", 1)[0],
                 config_hash=brief.config_hash,
                 timeframe=brief.timeframe,
                 asset_type=instrument.asset_type,

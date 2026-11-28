@@ -25,7 +25,9 @@ from elliottwaver.brief import attach_previous, build_brief
 from elliottwaver.cli.console_render import render_brief, render_brief_summary, render_result
 from elliottwaver.cli.daily import (
     DAILY_HELP,
+    LEGACY_INDEX_ENGINE_NOTICE,
     daily_config_path,
+    daily_index_rules,
     daily_instrument,
     init_index,
     intraday_availability,
@@ -50,6 +52,7 @@ from elliottwaver.data.workflow import fetch_bundle
 from elliottwaver.engine.templates import TEMPLATES
 from elliottwaver.errors import DataError, ElliottWaverError, InputError, SourceError
 from elliottwaver.evaluation.index_plans import (
+    published_plan_transitions,
     summarize_developing_evidence,
     summarize_index_plans,
     summarize_plan_stability,
@@ -57,7 +60,7 @@ from elliottwaver.evaluation.index_plans import (
 from elliottwaver.evaluation.replay import replay
 from elliottwaver.forecast import ModelRegistry, load_model
 from elliottwaver.history import HistoryStore, base_lineage_key
-from elliottwaver.schemas.market import AnalysisRequest
+from elliottwaver.schemas.market import AnalysisRequest, Instrument
 from elliottwaver.service import AnalysisService, engine_rules_version, prepare_bundle
 from elliottwaver.settlement import SettlementStore, support_matrix
 from elliottwaver.timeframes import TIMEFRAMES, Timeframe, normalize_timeframe
@@ -70,6 +73,7 @@ from elliottwaver.visualization.brief_formatter import (
     read_issuance,
 )
 from elliottwaver.visualization.brief_text import (
+    grouping_followup_text,
     market_time_text,
     mode_text,
     previous_change_text,
@@ -110,6 +114,15 @@ def _anchor(value):
         raise ValueError("anchor timestamp must include a timezone")
     moment = moment.astimezone(UTC)
     return moment.date(), moment
+
+
+def _effective_daily_rules(
+    settings: Settings, instrument: Instrument, *, frozen: bool = False
+) -> Settings:
+    effective, superseded = daily_index_rules(settings, instrument, frozen=frozen)
+    if superseded:
+        Console(stderr=True).print(LEGACY_INDEX_ENGINE_NOTICE, markup=False)
+    return effective
 
 
 def _refresh_report_entry(output: Path) -> None:
@@ -157,6 +170,8 @@ def run_analyze(
     timeframe=None,
 ):
     settings = load_settings(daily_config_path(config))
+    instrument = route_symbol(symbol)
+    settings = _effective_daily_rules(settings, instrument, frozen=bool(snapshot or as_of or end))
     if subwave_depth is not None and subwave_depth not in {0, 1, 2}:
         raise InputError("--subwave-depth must be 0, 1, or 2")
     if long_term:
@@ -170,7 +185,6 @@ def run_analyze(
             }
         )
     store = SnapshotStore(settings.cache.directory)
-    instrument = route_symbol(symbol)
     if offline and not snapshot:
         raise InputError("--offline requires --snapshot <snapshot-id>")
     if snapshot:
@@ -203,11 +217,13 @@ def run_analyze(
             timeframe or (bundle.timeframe if snapshot else settings.analysis.timeframe)
         ),
     )
+    service = AnalysisService(settings)
     if not snapshot:
         bundle = fetch_bundle(request, settings, refresh=refresh)
+        request = service.with_receipt_cutoff(request, datetime.now(UTC))
     bundle = prepare_bundle(request, bundle)
     store.save(bundle)
-    result = AnalysisService(settings).analyze_bundle(request, bundle)
+    result = service.analyze_bundle(request, bundle)
     formats = tuple(format.split(",")) if format is not None else settings.output.formats
     formats = tuple(x.strip() for x in formats if x.strip() and x.strip() != "json")
     output = publish_report(
@@ -330,6 +346,7 @@ def _run_brief_core(
     )
     if source is None:
         source = fetch_bundle(request, settings, refresh=refresh)
+        request = AnalysisService(settings).with_receipt_cutoff(request, datetime.now(UTC))
     model_cutoff = cutoff
     if end:
         decision_bundle = prepare_bundle(request, source)
@@ -397,9 +414,10 @@ def _run_brief_core(
     request_key = (
         digest(
             [
-                "live-brief-v1",
-                request,
+                "live-brief-v2" if request.evidence_as_of is not None else "live-brief-v1",
+                request.model_copy(update={"evidence_as_of": None}),
                 source.snapshot_id,
+                *([run.prepared.snapshot_id] if request.evidence_as_of is not None else []),
                 engine_rules_version(settings),
                 settings.computation_hash,
                 settings.index_guidance,
@@ -477,6 +495,7 @@ def _brief_exit_code(status: str, *, allow_stale: bool = False) -> int:
 def run_automatic(symbol: str, *, config: Path | None = None) -> None:
     instrument = route_symbol(symbol)
     settings = with_index_feed_defaults(load_settings(daily_config_path(config)), instrument)
+    settings = _effective_daily_rules(settings, instrument)
     console = Console()
     report = None
 
@@ -551,6 +570,7 @@ def run_brief(
     settings = load_settings(daily_config_path(config))
     instrument = daily_instrument(symbol, settings.default_index)
     settings = with_index_feed_defaults(settings, instrument)
+    settings = _effective_daily_rules(settings, instrument, frozen=bool(snapshot or as_of or end))
     formats = _brief_formats(format, settings)
     if open_browser and format is None and "html" not in formats:
         formats = (*formats, "html")
@@ -845,9 +865,6 @@ def run_settle(
                         guidance_receipts[brief.brief_digest] = max(source.as_of, visible)
                 guidance_runs.append((brief, source))
                 for track in brief.index_guidance.tracks:
-                    for event in track.transitions:
-                        if event.reason in {"STRUCTURE_REPLACED", "POLICY_CHANGED"}:
-                            cancellations[(event.plan_id, event.revision)] = event
                     group = (
                         brief.symbol,
                         brief.mode,
@@ -871,6 +888,14 @@ def run_settle(
             )
     result = {"schema_version": "1.0", "records": records}
     if guidance_runs:
+        archive = {brief.brief_digest: brief for brief, _ in guidance_runs}
+        for brief in archive.values():
+            for identity, event in published_plan_transitions(brief, archive):
+                if event.reason not in {"STRUCTURE_REPLACED", "POLICY_CHANGED"}:
+                    continue
+                earlier = cancellations.get(identity)
+                if earlier is None or event.observable_at < earlier.observable_at:
+                    cancellations[identity] = event
         for brief, source in guidance_runs:
             for row in store.settle_index_guidance(
                 brief,
@@ -878,7 +903,7 @@ def run_settle(
                 cancellations=cancellations,
                 receipt_cutoff=guidance_receipts.get(brief.brief_digest),
             ):
-                key = (row["plan_id"], row["revision"])
+                key = row["plan_digest"]
                 previous = plan_rows.get(key)
                 rank = (brief.as_of, source.as_of, brief.brief_digest)
                 if previous is None or rank >= previous[0]:
@@ -1033,6 +1058,16 @@ def run_history(
                     "previous_change": brief.previous.change if brief.previous else None,
                     "path": row["report_path"],
                     **(
+                        {"grouping_alternatives": brief.grouping_alternatives}
+                        if brief.grouping_alternatives
+                        else {}
+                    ),
+                    **(
+                        {"grouping_followups": brief.previous.grouping_followups}
+                        if brief.previous and brief.previous.grouping_followups
+                        else {}
+                    ),
+                    **(
                         {
                             "index_context": brief.index_context,
                             "intraday_alerts": store.intraday_alerts(
@@ -1111,6 +1146,11 @@ def run_history(
             )
         if records:
             console.print(table)
+            for record in records[:3]:
+                for item in record.get("grouping_followups", ()):
+                    if item.status in {"INVALIDATED", "AMBIGUOUS"}:
+                        stamp = record["last_bar_local"] or record["market_asof"]
+                        console.print(f"{stamp} · {grouping_followup_text(item)}", markup=False)
             _show_report_entry(console, Path(records[0]["path"]))
         reminders = (
             store.reminders(canonical, mode=mode_value, as_of=as_of_day, retrospective=lineage)
@@ -1163,7 +1203,12 @@ def run_demo(
     bundle = demo_bundle(
         symbol, bearish=bearish, timeframe=timeframe or settings.analysis.timeframe
     )
-    request = AnalysisRequest(symbol=symbol, as_of=bundle.as_of, timeframe=bundle.timeframe)
+    request = AnalysisRequest(
+        symbol=symbol,
+        as_of=bundle.as_of,
+        timeframe=bundle.timeframe,
+        mode="FROZEN_DATA_REPLAY" if settings.analysis.engine_profile == "classical_v1" else "LIVE",
+    )
     bundle = prepare_bundle(request, bundle)
     SnapshotStore(settings.cache.directory).save(bundle)
     result = AnalysisService(settings).analyze_bundle(request, bundle)

@@ -1,8 +1,22 @@
 """The implemented template registry; unsupported patterns are never auto-renamed."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 
-from elliottwaver.schemas.wave import Pattern
+from elliottwaver.compound_grammar import (
+    COMBINATIONS as COMBINATIONS,
+)
+from elliottwaver.compound_grammar import (
+    COMPOUND_LABELS,
+    triangle_parent_slot,
+)
+from elliottwaver.compound_grammar import (
+    compound_profiles as compound_profiles,
+)
+from elliottwaver.compound_grammar import (
+    compound_variants as compound_variants,
+)
+from elliottwaver.schemas.wave import DiagonalRole, Pattern
 
 
 @dataclass(frozen=True)
@@ -45,11 +59,84 @@ DIAGONAL = PatternTemplate(
 )
 WXY = PatternTemplate(
     "WXY",
-    ("0", "W", "X", "Y"),
+    ("0", *COMPOUND_LABELS["WXY"]),
     {2: "X_DEVELOPING", 3: "Y_DEVELOPING"},
     4,
 )
 TEMPLATES = (IMPULSE, ZIGZAG, TRIANGLE, FLAT, DIAGONAL, WXY)
+WXYXZ = PatternTemplate(
+    "WXYXZ",
+    ("0", *COMPOUND_LABELS["WXYXZ"]),
+    {2: "X1_DEVELOPING", 3: "Y_DEVELOPING", 4: "X2_DEVELOPING", 5: "Z_DEVELOPING"},
+    6,
+)
+CLASSICAL_TEMPLATES = (*TEMPLATES, WXYXZ)
+TRIANGLE_PLACEMENT_ID = "triangle-final-connector-grammar-v1"
+
+
+@dataclass(frozen=True)
+class ParentSlot:
+    """One entry of a root-to-leaf placement, using one-based wave numbers."""
+
+    pattern: Pattern
+    leg_number: int
+    variant: str | None = None
+    stage: str = "COMPLETE"
+
+
+ParentPath = tuple[ParentSlot, ...]
+
+
+def grammar_path(path: ParentPath) -> ParentPath:
+    """Keep all combination ancestors plus the operative direct placement.
+
+    Non-combination ancestors outside the immediate parent do not alter the
+    current child grammar. Their independently witnessed trees remain distinct.
+    """
+    return (*[slot for slot in path[:-1] if slot.pattern in COMBINATIONS], *path[-1:])
+
+
+def diagonal_role_at(path: ParentPath) -> DiagonalRole | None:
+    if not path:
+        return None
+    slot = path[-1]
+    placement = slot.pattern, slot.leg_number
+    if placement in {("IMPULSE", 1), ("ZIGZAG_ABC", 1)}:
+        return "LEADING"
+    if placement not in {("IMPULSE", 5), ("ZIGZAG_ABC", 3), ("FLAT", 3)}:
+        return None
+    return None if _blocks_ending_diagonal(path[:-1]) else "ENDING"
+
+
+def _blocks_ending_diagonal(path: ParentPath) -> bool:
+    return any(
+        slot.pattern in COMBINATIONS
+        and (slot.stage != "COMPLETE" or slot.leg_number != (3 if slot.pattern == "WXY" else 5))
+        for slot in path
+    )
+
+
+def diagonal_profiles(
+    role: DiagonalRole | None, legs: int
+) -> tuple[tuple[tuple[Pattern, ...], ...], ...]:
+    zigzag: tuple[Pattern, ...] = ("ZIGZAG_ABC",)
+    motive: tuple[Pattern, ...] = ("IMPULSE",)
+    threes = (zigzag,) * legs
+    mixed = tuple(motive if index % 2 == 0 else zigzag for index in range(legs))
+    return (threes,) if role == "ENDING" else (threes, mixed)
+
+
+def diagonal_min_intervals(role: DiagonalRole | None) -> int:
+    """A 5–3–5 leg needs 13 intervals; a simple impulse needs at least five."""
+    return 65 if role == "ENDING" else 41
+
+
+def triangle_placement(path: ParentPath, geometry: str | None) -> bool | None:
+    if not path:
+        return None
+    slot = path[-1]
+    return triangle_parent_slot(slot.pattern, slot.leg_number, slot.variant, slot.stage, geometry)
+
 
 _MOTIVE = ("IMPULSE", "DIAGONAL")
 _CORRECTION = ("ZIGZAG_ABC", "FLAT", "WXY")
@@ -101,6 +188,53 @@ def allowed_child_templates(parent: Pattern, leg_index: int) -> tuple[Pattern, .
     if positions is None or not 0 <= leg_index < len(positions):
         return ()
     return positions[leg_index]
+
+
+def allowed_child_templates_classical(slot: ParentSlot) -> tuple[Pattern, ...]:
+    index = slot.leg_number - 1
+    if slot.pattern in COMBINATIONS:
+        if index not in range(3 if slot.pattern == "WXY" else 5):
+            return ()
+        sequences = compound_profiles(slot.pattern, slot.variant, index + 1)
+        return tuple(dict.fromkeys(name for profile in sequences for name in profile[index]))
+    if slot.pattern == "TRIANGLE":
+        return ("ZIGZAG_ABC", "WXY", "WXYXZ") + (
+            ("TRIANGLE",) if slot.variant == "CONTRACTING_TRIANGLE" and index in {2, 3, 4} else ()
+        )
+    if slot.pattern == "DIAGONAL":
+        return ("ZIGZAG_ABC",)
+    allowed = allowed_child_templates_advanced(slot.pattern, index, slot.variant)
+    return (*allowed, "WXYXZ") if "WXY" in allowed else allowed
+
+
+def running_flat_placement(path: ParentPath) -> bool | None:
+    """Running flats follow the classical flat grammar, including compound role.
+
+    Frequency or adjoining strength is not a new hard placement rule.
+    A missing parent is not itself evidence for or against the intrinsic shape.
+    """
+    return "FLAT" in allowed_child_templates_classical(path[-1]) if path else None
+
+
+@lru_cache(maxsize=512)
+def interval_grammar(path: ParentPath) -> tuple:
+    """Observable grammar state, without the identity of a particular parent tree.
+
+    During descent the direct slot becomes an ancestor. Only a non-final or
+    unfinished combination can then affect the new direct slot's rules. Use the
+    original path when emitting proof nodes, even for equivalent rule states.
+    """
+    return (
+        bool(path),
+        diagonal_role_at(path),
+        tuple(
+            triangle_placement(path, variant)
+            for variant in (None, "CONTRACTING_TRIANGLE", "BARRIER_TRIANGLE", "EXPANDING_TRIANGLE")
+        ),
+        running_flat_placement(path),
+        bool(path and path[-1].pattern == "TRIANGLE"),
+        _blocks_ending_diagonal(path),
+    )
 
 
 _CORRECTION_POSITIONS = {

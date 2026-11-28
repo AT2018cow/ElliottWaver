@@ -35,14 +35,19 @@ from elliottwaver.evaluation.decisions import (
 )
 from elliottwaver.evaluation.events import EVENT_SPECS
 from elliottwaver.evaluation.features import (
+    CLASSICAL_FEATURE_VERSION,
     FEATURE_VERSION,
+    INTRADAY_FEATURE_VERSIONS,
+    OUTLOOK_FEATURE_VERSIONS,
     OUTLOOK_PRICE_FEATURES,
     OUTLOOK_V5_PRICE_FEATURES,
-    PATTERNS,
-    STAGES,
+    TARGET_FEATURE_VERSIONS,
     TARGET_FEATURES,
+    candidate_categories,
     event_feature_order,
     feature_vector,
+    feature_version_matches_engine,
+    needs_index_holdout,
 )
 from elliottwaver.evaluation.forward import holdout_plan, live_receipt_key, live_reports
 from elliottwaver.service import engine_rules_version
@@ -85,11 +90,11 @@ def _price_order(event_id: str, feature_version: str = FEATURE_VERSION) -> list[
     spec = EVENT_SPECS[event_id]
     if spec.scope == "CARD":
         order += ["confirm_distance", "invalidation_distance"]
-        if feature_version in {"3", "4", "5"} and spec.evaluator == "target_first":
+        if feature_version in TARGET_FEATURE_VERSIONS and spec.evaluator == "target_first":
             order += TARGET_FEATURES
-        if feature_version in {"4", "5"}:
+        if feature_version in OUTLOOK_FEATURE_VERSIONS:
             order += OUTLOOK_PRICE_FEATURES
-        if feature_version == "5" and spec.unit == "BARS":
+        if feature_version in INTRADAY_FEATURE_VERSIONS and spec.unit == "BARS":
             order += OUTLOOK_V5_PRICE_FEATURES
     return order
 
@@ -674,6 +679,7 @@ def _train_cohort(protocol, windows, manifest, cohort, rows, output_dir, *, symb
             cadence,
         )
         baseline_metrics = evidence.pop("baseline_metrics")
+        patterns, stages = candidate_categories(feature_version)
         models[event_id] = {
             **evidence,
             "event_id": event_id,
@@ -681,8 +687,8 @@ def _train_cohort(protocol, windows, manifest, cohort, rows, output_dir, *, symb
             "event_contract": spec.horizon_contract,
             "feature_order": feature_order,
             "encoding": {
-                "patterns": PATTERNS if event_id in CANDIDATE_EVENTS else [],
-                "stages": STAGES if event_id in CANDIDATE_EVENTS else [],
+                "patterns": patterns if event_id in CANDIDATE_EVENTS else [],
+                "stages": stages if event_id in CANDIDATE_EVENTS else [],
             },
             "classes": classes,
             **_serialize_parameters(parameters),
@@ -977,6 +983,9 @@ def _read_candidate(candidate_path: Path) -> tuple[str, dict]:
         candidate_id != digest(candidate)
         or candidate.get("stage") != "FROZEN_CANDIDATE"
         or candidate.get("schema_version") not in {"1.0", "1.1"}
+        or not feature_version_matches_engine(
+            str(candidate.get("feature_version", FEATURE_VERSION)), candidate.get("engine_version")
+        )
         or not all(
             candidate.get(key)
             for key in ("frozen_at", "splits", "decisions_sha256", "events_sha256")
@@ -993,6 +1002,7 @@ def seal(candidate_path: Path, protocol_path: Path, output: Path) -> dict:
     sealed_at = datetime.now(UTC)
     frozen_at = _as_utc(datetime.fromisoformat(candidate["frozen_at"]))
     start = date.fromisoformat(protocol["grid"]["start"])
+    settings = Settings(**protocol.get("settings", {}))
     if (
         candidate["schema_version"] != "1.1"
         or candidate.get("historical_split_at")
@@ -1004,6 +1014,13 @@ def seal(candidate_path: Path, protocol_path: Path, output: Path) -> dict:
         not in {"AWAITING_FORWARD_SNAPSHOT", "SEALED_FORWARD_HOLDOUT"}
         or not set(candidate["models"]) <= set(protocol["events"])
         or str(protocol.get("feature_version", FEATURE_VERSION)) != candidate["feature_version"]
+        or (
+            candidate["feature_version"] == CLASSICAL_FEATURE_VERSION
+            and (
+                candidate.get("engine_version") != engine_rules_version(settings)
+                or candidate.get("config_hash") != settings.computation_hash
+            )
+        )
     ):
         raise ValueError("Seal requires a newly frozen candidate and a future holdout")
     record = {
@@ -1316,7 +1333,7 @@ def score(
         )
         baseline_metrics = metrics.pop("baseline_metrics")
         if (
-            EVENT_SPECS[event_id].unit == "BARS"
+            needs_index_holdout(candidate["feature_version"], event_id)
             and candidate["scope"].get("asset_types") == ["INDEX"]
             and metrics["status"] == "APPROVED"
         ):
@@ -1345,13 +1362,23 @@ def score(
             },
         }
     scope = dict(candidate["scope"])
-    qualified_indices = {
-        symbol
+    index_events = [
+        value
         for value in models.values()
-        if value["status"] == "APPROVED"
-        for symbol, check in value.get("index_holdout", {}).items()
-        if check["eligible"]
-    }
+        if value["status"] == "APPROVED" and "index_holdout" in value
+    ]
+    eligible = [
+        {symbol for symbol, check in value["index_holdout"].items() if check["eligible"]}
+        for value in index_events
+    ]
+    if candidate["feature_version"] == CLASSICAL_FEATURE_VERSION and eligible:
+        qualified_indices = set.intersection(*eligible)
+        if not qualified_indices:
+            for value in index_events:
+                value["status"] = "INSUFFICIENT_EVIDENCE"
+                value["reasons"].append("no index cleared every approved event in the cohort")
+    else:
+        qualified_indices = set().union(*eligible)
     if qualified_indices:
         scope["symbols"] = sorted(qualified_indices)
     if not scope.get("symbols"):

@@ -4,10 +4,37 @@ from datetime import datetime
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from elliottwaver.schemas.brief import Brief, BriefAnchor, BriefCard, BriefForecast, BriefPeriod
+from elliottwaver.compound_grammar import COMBINATIONS, COMPOUND_PROOF
+from elliottwaver.engine.rules import (
+    RUNNING_FLAT_PROOF,
+    SHORT_C_PROOF,
+    SHORT_FIFTH_PROOF,
+    TRIANGLE_TYPICAL_EXPANSION,
+    triangle_expansion_ratio,
+)
+from elliottwaver.schemas.brief import (
+    Brief,
+    BriefAnchor,
+    BriefCard,
+    BriefForecast,
+    BriefPeriod,
+    GroupingFollowup,
+)
+from elliottwaver.schemas.classical_guidance import ClassicalGuidance, WaveMultiple
 from elliottwaver.schemas.index_context import IntradayTrack
 from elliottwaver.schemas.outlook import OutlookCase
-from elliottwaver.schemas.wave import LevelCondition, PriceZone, WaveScenario
+from elliottwaver.schemas.wave import (
+    AnalysisResult,
+    DegreeEstimate,
+    LevelCondition,
+    PriceZone,
+    RuleResult,
+    StructureLeg,
+    StructureNode,
+    WaveObservationScope,
+    WaveScenario,
+    compound_prefix_key,
+)
 
 STATUS = {
     "OK": "分析正常",
@@ -37,11 +64,15 @@ STATUS = {
     "AMBIGUOUS_SAME_BAR": "同一根 K 线内先后无法判断",
 }
 DEGREE = {
+    "SUBMINUETTE": "亚微浪级",
+    "MINUETTE": "微浪级",
+    "MINUTE": "细浪级",
     "MINOR": "小浪级",
     "INTERMEDIATE": "中浪级",
     "PRIMARY": "主浪级",
     "CYCLE": "循环浪级",
     "SUPERCYCLE": "超级循环浪级",
+    "GRAND_SUPERCYCLE": "大超级循环浪级",
     "UNKNOWN": "浪级待定",
 }
 PATTERN = {
@@ -53,6 +84,10 @@ PATTERN = {
     "WXY": "双锯齿 WXY",
     "DOUBLE_ZIGZAG": "双锯齿 WXY",
     "DOUBLE_THREE": "双重三浪 WXY",
+    "WXYXZ": "三重复合调整 WXYXZ",
+    "TRIPLE_ZIGZAG": "三重锯齿 WXYXZ",
+    "TRIPLE_THREE": "三重三浪 WXYXZ",
+    "SHORT_C_ZIGZAG": "短 C 锯齿",
     "TRUNCATED_FIFTH": "第 5 浪截短的推动浪",
     "REGULAR_FLAT": "普通平台形",
     "EXPANDED_FLAT": "扩展平台形",
@@ -77,10 +112,61 @@ STOP_REASONS = {
     "NO_VALID_TARGET": "当前暂无可用目标",
     "NO_STOP": "暂无可用的失效条件",
     "STOP_ALREADY_HIT": "发行时已触发停止条件，需重新数浪",
+    "THRUST_WINDOW_SHORTER_THAN_HORIZON": "短推剩余观察期不足以发行固定期限事件",
 }
 METRIC_NOTE = (
     "质量分衡量形态吻合程度，覆盖率表示可用评分证据的比例。候选权重只衡量本次候选之间的相对支持度。"
 )
+CLASSICAL_TERMS_RENDER_VERSION = "classical-terms-v33"
+_MOTIVE_PATTERNS = frozenset({"IMPULSE", "DIAGONAL"})
+
+
+def classical_terminology(engine_version: str) -> tuple[str, ...]:
+    if not engine_version.endswith("/classical_v1"):
+        return ()
+    return (
+        "术语只用于解释数法。推动结构的数字 1–5 称主干浪，调整结构的分段通常用字母，"
+        "例如 A–B–C 或 W–X–Y。数字 2、4 本身是调整，字母浪也可以有推动结构。",
+        "经典用途词区分进展浪（progressive）、下行的回归浪（regressive）和调整内的反弹"
+        "（proregressive）。数字或字母、局部涨跌和跨度均不能单独证明长期牛熊。",
+        "不规则二型（irregular type 2）与不规则顶部不是独立浪型。经典书中的例子可重划为"
+        "第三浪延长。遇到相似盘面须重新核对分浪证据，不能仅凭外形指定第三浪或判为顺势平台。",
+        "所谓双重回撤不是第五浪延长后的硬规则。按已证的前级回撤参照和后续实际结构核对。"
+        "半月是走势外观，A–B 底也不作独立形态。没有标准分浪证据时保留待定。",
+    )
+
+
+def classical_purpose_text(candidate: BriefCard | WaveScenario, *, as_of: datetime) -> str | None:
+    """Explain the candidate only in its visible, structurally witnessed parent context."""
+    if candidate.structure is None or candidate.structure.version != "classical_structure_v1":
+        return None
+    parents = tuple(
+        option
+        for option in candidate.parent_options
+        if option.status == "VERIFIED"
+        and option.parent_direction is not None
+        and option.parent_witness_at is not None
+        and option.parent_witness_at <= as_of
+    )
+    if not parents:
+        return None
+    if candidate.pattern_direction == "DOWN":
+        return "在已证父浪的范围内，本段下行可用「回归」描述。这个称呼不是长期熊市判定。"
+    corrective = [option for option in parents if option.parent_pattern not in _MOTIVE_PATTERNS]
+    if corrective:
+        if len(corrective) != len(parents):
+            return "已证父位有不同用途解释，当前不能统一判作进展浪或调整内的反弹。"
+        return "按已证的较大级别调整解释，本段上行是调整内的反弹。不据此判定长期反转。"
+    if candidate.pattern_type not in _MOTIVE_PATTERNS or not all(
+        option.parent_direction == "UP" and option.wave_label in {"1", "3", "5"}
+        for option in parents
+    ):
+        return None
+    labels = "、".join(sorted({option.wave_label for option in parents}))
+    return (
+        f"本段在已证父浪中对应数字浪 {labels}，跟随该级推动结构上行。"
+        "只有排除更高一级及以上的调整，才能称为进展浪。"
+    )
 
 
 def price_text(value: float) -> str:
@@ -122,10 +208,547 @@ def stage_text(stage: str) -> str:
     return "阶段待定"
 
 
+def degree_hint_text(hint: DegreeEstimate) -> str:
+    interval = f"{hint.session_count} 个交易会话"
+    if hint.trading_minutes is not None:
+        interval += f"、覆盖 {hint.trading_minutes:g} 个交易分钟"
+    if hint.anchor_status == "DEVELOPING":
+        interval += "，末端仍在形成"
+    return f"跨度提示 {DEGREE[hint.label]}（{interval}）"
+
+
+def degree_text(candidate: BriefCard | WaveScenario) -> str:
+    structure = candidate.structure
+    classical = structure is not None and structure.version == "classical_structure_v1"
+    text = (
+        "绝对浪级未证"
+        if candidate.degree == "UNKNOWN" and (classical or candidate.degree_estimate is not None)
+        else DEGREE[candidate.degree]
+    )
+    if hint := candidate.degree_estimate:
+        text += f" · {degree_hint_text(hint)}"
+    return text
+
+
+def observation_scope_text(scope: WaveObservationScope, symbol: str) -> str:
+    purpose = {
+        "FAST_MARKET_DETAIL": "快市细看，核对日内摆动，不替代日线判断",
+        "DAILY_SWINGS": "日线摆动，用独立证据核对较长趋势中的位置",
+        "LONG_WINDOW_COMPRESSION": "长窗压缩，只用完整周，未闭合周不作已完成父腿",
+    }[scope.purpose]
+    start = market_time_text(scope.start_at, symbol)
+    end = market_time_text(scope.end_at, symbol)
+    return (
+        f"{timeframe_text(scope.timeframe)}观察 · {purpose}。"
+        f"所用行情 {start} 至 {end}，{scope.bar_count} 根已完成栏。"
+    )
+
+
+def has_confirmed_parent_step(candidate: BriefCard | WaveScenario) -> bool:
+    return any(
+        opt.status == "VERIFIED" and opt.relative_levels == 1 for opt in candidate.parent_options
+    )
+
+
 def candidate_title(candidate: BriefCard | WaveScenario) -> str:
     name = PATTERN.get(candidate.variant or "", PATTERN[candidate.pattern_type])
+    stage = stage_text(candidate.stage)
+    structure = candidate.structure
+    if structure is not None and structure.version == "classical_structure_v1" and structure.nodes:
+        root = structure.nodes[0]
+        if root.node_id == structure.root_id and root.pattern_type == candidate.pattern_type:
+            if root.pattern_type == "TRIANGLE":
+                name = structure_pattern_text(root)
+            elif root.pattern_type in COMBINATIONS:
+                name = structure_pattern_text(root, classical=True)
+                if root.stage == "COMPLETE" and not _compound_proven(root):
+                    stage = "轮廓已闭合"
+            if root.stage == "COMPLETE" and any(
+                rule.status == "PENDING"
+                and (
+                    rule.rule_id in {SHORT_C_PROOF, RUNNING_FLAT_PROOF, SHORT_FIFTH_PROOF}
+                    or rule.rule_id.startswith("SEGMENT_EXTREMA_")
+                )
+                for rule in root.rules
+            ):
+                stage = "轮廓已闭合 · 必要结构待证"
     direction = "上涨" if candidate.pattern_direction == "UP" else "下跌"
-    return f"{direction}{name} · {stage_text(candidate.stage)}"
+    return f"{direction}{name} · {stage}"
+
+
+def _compound_proven(node: StructureNode) -> bool:
+    return any(r.rule_id == COMPOUND_PROOF and r.status == "PASS" for r in node.rules)
+
+
+COMPOUND_OUTLINES = {
+    "WXY": "双重复合调整 WXY（组件待证）",
+    "WXYXZ": "三重复合调整 WXYXZ（组件待证）",
+}
+
+
+def structure_pattern_text(node: StructureNode, *, classical: bool = False) -> str:
+    name = PATTERN.get(node.variant or "", PATTERN[node.pattern_type])
+    if (
+        node.pattern_type in COMBINATIONS
+        and (classical or any(r.rule_id == COMPOUND_PROOF for r in node.rules))
+        and not _compound_proven(node)
+    ):
+        return COMPOUND_OUTLINES[node.pattern_type]
+    if node.variant == "RUNNING_FLAT" and any(
+        rule.rule_id == RUNNING_FLAT_PROOF and rule.status != "PASS" for rule in node.rules
+    ):
+        return "顺势平台轮廓（3-3-5 待证）"
+    if node.variant == "SHORT_C_ZIGZAG" and not any(
+        rule.rule_id == SHORT_C_PROOF and rule.status == "PASS" for rule in node.rules
+    ):
+        return "短 C 锯齿轮廓（5-3-5 待证）"
+    if node.triangle_course is not None and node.triangle_course.form == "RUNNING":
+        return f"顺势{name}"
+    return name
+
+
+def triangle_course_line(node: StructureNode) -> str | None:
+    course = node.triangle_course
+    if course is None:
+        return None
+    relation = "越过" if course.b_beyond_origin else "未越过"
+    return (
+        f"B 端点 {price_text(course.b_price)} {relation}起点 {price_text(course.origin_price)}"
+        f" · 已可见 {course.known_at.isoformat()}"
+    )
+
+
+def triangle_geometry_line(node: StructureNode) -> str | None:
+    if (
+        node.triangle_course is None
+        or node.status != "VERIFIED"
+        or node.stage != "COMPLETE"
+        or node.variant not in {"CONTRACTING_TRIANGLE", "BARRIER_TRIANGLE", "EXPANDING_TRIANGLE"}
+    ):
+        return None
+    width = next(
+        (rule for rule in node.rules if rule.rule_id == "TRIANGLE_SHAPE" and rule.status == "PASS"),
+        None,
+    )
+    if width is None or width.observed is None or width.boundary is None:
+        return None
+    label = structure_pattern_text(node)
+    barrier = " · B–D 为近水平的突破侧边" if node.variant == "BARRIER_TRIANGLE" else ""
+    return (
+        f"{label}{barrier} · A–C 与 B–D 同栏轨宽"
+        f" {price_text(width.boundary)} → {price_text(width.observed)}"
+    )
+
+
+def triangle_expansion_line(node: StructureNode) -> str | None:
+    if (
+        node.pattern_type != "TRIANGLE"
+        or node.status == "REJECTED"
+        or any(rule.status == "FAIL" for rule in node.rules)
+    ):
+        return None
+    complete = node.stage == "COMPLETE"
+    records = {rule.rule_id: rule for rule in node.rules}
+    if complete:
+        if (
+            node.variant != "EXPANDING_TRIANGLE"
+            or node.status != "VERIFIED"
+            or len(node.points) != 6
+        ):
+            return None
+        label, positions = "扩散腿对前腿", "BCD"
+    else:
+        positions = {"D_DEVELOPING": "BC", "E_DEVELOPING": "BCD"}.get(node.stage)
+        c_progress = records.get("TRIANGLE_C_EXPANDS")
+        if (
+            not positions
+            or len(node.points) != len(positions) + 3
+            or c_progress is None
+            or c_progress.status != "PASS"
+            or c_progress.known_at is None
+            or not c_progress.evidence_bar_ids
+            or any(
+                p.pivot.state != "CONFIRMED" or p.pivot.confirmed_at is None
+                for p in node.points[:-1]
+            )
+        ):
+            return None
+        label = "扩散候选的已确认腿对前腿"
+    prices = tuple(p.pivot.price for p in node.points)
+    lower, upper = TRIANGLE_TYPICAL_EXPANSION
+    legs = []
+    for position, leg in enumerate(positions, 2):
+        ratio = triangle_expansion_ratio(prices, position)
+        rule = records.get(f"TRIANGLE_{leg}_EXPANSION_RATIO")
+        if rule is None or rule.status != "PASS" or rule.observed != float(ratio):
+            return None
+        description = "常见带内" if lower <= ratio <= upper else "常见带外"
+        legs.append(f"{leg} {float(ratio):.6g}（{description}）")
+    return f"{label} · {'、'.join(legs)} · 1.05–1.25 仅供参考，不作淘汰"
+
+
+def diagonal_geometry_line(node: StructureNode) -> str | None:
+    """Explain already-proved rail and leg tests without inferring a parent role."""
+    if not node.diagonal_geometry or node.stage != "COMPLETE" or len(node.points) != 6:
+        return None
+    rules = {
+        row.rule_id: (row.observed, row.boundary)
+        for row in node.rules
+        if row.status == "PASS" and row.observed is not None and row.boundary is not None
+    }
+    if not {"DIAGONAL_SHAPE", "DIAGONAL_LENGTH_4_2", "DIAGONAL_LENGTH_5_3"} <= rules.keys():
+        return None
+    expanded = node.diagonal_geometry == "EXPANDING"
+    end, start = rules["DIAGONAL_SHAPE"]
+    four, two = rules["DIAGONAL_LENGTH_4_2"]
+    five, three = rules["DIAGONAL_LENGTH_5_3"]
+    price = tuple(point.pivot.price for point in node.points)
+    one = abs(price[1] - price[0])
+
+    # Keep low-width valid rails distinct from an exact intersection.
+    def points(value: float) -> str:
+        label = f"{value:.8f}".rstrip("0").rstrip(".")
+        return f"{value:.8g}" if value and label in {"0", "-0"} else label
+
+    word, sign = ("扩散楔形", ">") if expanded else ("收缩楔形", "<")
+    typical = three > one if expanded else three < one
+    preference = "符合常见长短" if typical else "不符合常见长短"
+    return (
+        f"{word}几何 · 同坐标轨宽 {points(start)} → {points(end)} 点"
+        f" · 浪4 {points(four)} {sign} 浪2 {points(two)}"
+        f" · 浪5 {points(five)} {sign} 浪3 {points(three)}"
+        f" · 浪3/浪1 {points(three)}/{points(one)} · {preference}，不是硬规则"
+    )
+
+
+def diagonal_overlap_line(node: StructureNode) -> str | None:
+    """Distinguish the endpoint from the original observed range, not a veto."""
+    if node.pattern_type != "DIAGONAL" or node.stage != "COMPLETE" or len(node.points) != 6:
+        return None
+    observed = next(
+        (
+            rule
+            for rule in node.rules
+            if rule.rule_id == "W4_NO_FULL_RETRACE"
+            and rule.status == "PASS"
+            and rule.observed is not None
+            and rule.evidence_bar_ids
+            and rule.known_at is not None
+        ),
+        None,
+    )
+    if observed is None:
+        return None
+    one, four = (node.points[i].pivot.price for i in (1, 4))
+    sign = 1 if node.direction == "UP" else -1
+    actual = sign * observed.observed
+    if sign * (four - one) <= 0:
+        relation = "终点触及或进入浪1"
+    elif sign * (actual - one) <= 0:
+        relation = "仅区间极值触及或进入浪1，终点未进入"
+    else:
+        relation = "终点与区间极值均未重叠"
+    extreme = "最低" if sign > 0 else "最高"
+    return (
+        f"楔形重叠观察 · {relation} · 浪1界 {price_text(one)}"
+        f" · 浪4终点 {price_text(four)} / 区间{extreme} {price_text(actual)}"
+        f" · 原始栏 {observed.evidence_bar_ids[0]} · 不作硬性淘汰"
+    )
+
+
+def diagonal_unplaced_line(node: StructureNode) -> str | None:
+    if (
+        node.pattern_type == "DIAGONAL"
+        and node.diagonal_role is None
+        and node.diagonal_geometry is not None
+        and "DIAGONAL_PARENT_UNVERIFIED" in node.reasons
+        and any(rule.rule_id == "DIAGONAL_SHAPE" and rule.status == "PASS" for rule in node.rules)
+    ):
+        return "楔形父位未证 · 保留几何，不确认引导或终结角色"
+    return None
+
+
+def extension_evidence_lines(node: StructureNode) -> tuple[str, ...]:
+    """Show alternative local counts without turning typicality into a rule."""
+    if node.pattern_type != "IMPULSE" or not node.extension_brackets:
+        return ()
+    singles, pairs = [], []
+    witnesses = {}
+    for bracket in node.extension_brackets:
+        group = "+".join(str(witness.leg_number) for witness in bracket.witnesses)
+        (singles if len(bracket.witnesses) == 1 else pairs).append(group)
+        witnesses.update((witness.leg_number, witness) for witness in bracket.witnesses)
+    options = "延长分组备选"
+    if singles:
+        options += f" · 较常见的单腿 {'、'.join(singles)}"
+    if pairs:
+        options += f" · 可行的双腿 {'、'.join(pairs)}（较少见，不是违规）"
+    return (
+        options,
+        *(
+            f"浪 {witness.leg_number} 的内部五浪已证"
+            f" · 相对同级其他作用腿的价格/栏数中位比"
+            f" {witness.price_ratio:.3f} / {witness.bar_ratio:.3f}"
+            f" · 内层证据可见 {witness.known_at.isoformat()}"
+            for _, witness in sorted(witnesses.items())
+        ),
+    )
+
+
+def impulse_detail_summary(result: AnalysisResult | None) -> str | None:
+    if result is None or not result.impulse_details_eligible:
+        return None
+    return (
+        f"保留合格榜外推动证据 {len(result.impulse_details)}/{result.impulse_details_eligible} 份"
+        " · 仅供核对，不改变主备、权重或交易条件"
+    )
+
+
+def orthodox_excursion_lines(node: StructureNode) -> tuple[str, ...]:
+    rows = []
+    for leg, (left, right) in enumerate(zip(node.points, node.points[1:], strict=False), 1):
+        rule = next(
+            (r for r in node.rules if r.rule_id == f"SEGMENT_EXTREMA_{leg}" and r.evidence_bar_ids),
+            None,
+        )
+        if rule is None or rule.observed is None or rule.known_at is None:
+            continue
+        label = next(
+            (row.wave_label for row in node.child_links if row.leg_number == leg), str(leg)
+        )
+        proof = (
+            "已由本腿内部子浪解释"
+            if rule.status == "PASS" and rule.explanation_node_id
+            else "内部子浪待证，不视为通过"
+        )
+        rows.append(
+            f"浪 {label} 正统端点 {price_text(left.pivot.price)} → {price_text(right.pivot.price)}"
+            f" · 包络外实测 {price_text(rule.observed)} · {proof}"
+            f" · 原始栏 {'、'.join(rule.evidence_bar_ids)} · 可核 {rule.known_at.isoformat()}"
+        )
+    return tuple(rows)
+
+
+def impulse_detail_sections(
+    result: AnalysisResult | None,
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if result is None:
+        return ()
+    sections = []
+    for detail in result.impulse_details:
+        tree = detail.structure
+        nodes = {node.node_id: node for node in tree.nodes}
+        root = nodes[tree.root_id]
+        pivot_path = " → ".join(price_text(p.pivot.price) for p in root.points)
+        direction = "上涨" if root.direction == "UP" else "下跌"
+        title = f"补充数法 · 原合格序位 {detail.qualified_rank} · {direction}推动"
+        lines = [
+            f"正统点 {pivot_path} · 硬规则通过 · 可见 {detail.known_at.isoformat()}",
+            *extension_evidence_lines(root),
+            *orthodox_excursion_lines(root),
+        ]
+        for leg in root.child_links:
+            child = nodes.get(leg.child_node_id)
+            if child is not None and leg.relative_degree is not None and leg.status == "VERIFIED":
+                lines.extend(
+                    f"浪 {leg.wave_label} 内 · {row}" for row in extension_evidence_lines(child)
+                )
+        if detail.golden_sections:
+            evidence = ClassicalGuidance(
+                version="classical_guidance_v2", targets=detail.golden_sections
+            )
+            lines.extend(guideline_target_lines(evidence, golden_only=True))
+        lines.extend(wave_multiple_lines(detail.ratio_multiples))
+        sections.append((title, tuple(lines)))
+    return tuple(sections)
+
+
+def _short_fifth_witness(node: StructureNode) -> tuple[RuleResult, RuleResult, StructureLeg] | None:
+    passed = {rule.rule_id: rule for rule in node.rules if rule.status == "PASS"}
+    wick, proof = passed.get("TRUNCATION_RANGE"), passed.get(SHORT_FIFTH_PROOF)
+    if (
+        "W5_PROGRESS" not in passed
+        or wick is None
+        or wick.observed is None
+        or not wick.evidence_bar_ids
+        or wick.known_at is None
+        or proof is None
+        or proof.known_at is None
+        or not proof.explanation_node_id
+    ):
+        return None
+    fifth = next(
+        (leg for leg in node.child_links if leg.wave_label == "5" and leg.status == "VERIFIED"),
+        None,
+    )
+    if fifth is None or fifth.child_node_id != proof.explanation_node_id:
+        return None
+    return wick, proof, fifth
+
+
+def _short_fifth_line(node: StructureNode, title: str, detail: str) -> str | None:
+    if (witness := _short_fifth_witness(node)) is None:
+        return None
+    wick, proof, fifth_leg = witness
+    if node.pattern_type == "DIAGONAL" and fifth_leg.allowed_templates != ("ZIGZAG_ABC",):
+        return None
+    third, fifth = (price_text(node.points[i].pivot.price) for i in (3, 5))
+    extreme = "最高" if node.direction == "UP" else "最低"
+    return (
+        f"{title} · 浪5终点 {fifth} 未越过浪3终点 {third}"
+        f" · {detail} · 区间{extreme} {price_text(wick.observed)}"
+        f" · 原始栏 {wick.evidence_bar_ids[0]}"
+        f" · 末腿证据可见 {max(wick.known_at, proof.known_at).isoformat()}"
+    )
+
+
+def diagonal_fifth_ending_line(node: StructureNode) -> str | None:
+    """Explain an issued fifth-wave conclusion using its own proof and prices."""
+    if (
+        node.pattern_type != "DIAGONAL"
+        or node.stage != "COMPLETE"
+        or node.status != "VERIFIED"
+        or not node.diagonal_role
+        or len(node.points) != 6
+        or node.fifth_ending is None
+    ):
+        return None
+    passed = {rule.rule_id: rule for rule in node.rules if rule.status == "PASS"}
+    if "W5_PROGRESS" not in passed:
+        return None
+    third, fifth = (price_text(node.points[i].pivot.price) for i in (3, 5))
+    if node.fifth_ending == "PROGRESS":
+        if any(rule.rule_id == SHORT_FIFTH_PROOF for rule in node.rules):
+            return None
+        return f"楔形第五浪正常推进 · 浪5终点 {fifth} 越过浪3终点 {third}"
+    if not node.is_proved_ending_diagonal or node.diagonal_geometry != "CONTRACTING":
+        return None
+    return _short_fifth_line(node, "收缩终结楔形第五浪截短", "末腿锯齿已验证")
+
+
+def fifth_ending_line(node: StructureNode) -> str | None:
+    if node.pattern_type == "DIAGONAL":
+        return diagonal_fifth_ending_line(node)
+    # A completed motive with mandatory fifth-leg proof can still have other
+    # optional branches pending. Report the local proof, not the whole tree.
+    if (
+        node.pattern_type == "IMPULSE"
+        and node.variant == "TRUNCATED_FIFTH"
+        and node.stage == "COMPLETE"
+        and node.status != "REJECTED"
+        and node.fifth_ending == "TRUNCATED"
+        and len(node.points) == 6
+        and all(rule.status == "PASS" for rule in node.rules)
+    ):
+        return _short_fifth_line(node, "普通推动第五浪截短", "末腿驱动细分已验证")
+    return None
+
+
+def compound_endpoint_lines(node: StructureNode) -> tuple[str, ...]:
+    lines = []
+    relations = {
+        "INSIDE": "未触前一作用段起点",
+        "TOUCH": "恰触前一作用段起点",
+        "PAST": "越过前一作用段起点",
+    }
+    for row in node.compound_endpoints:
+        if row.origin_relation is not None:
+            text = f"{row.label} 回撤 {row.value:.2%} · {relations[row.origin_relation]}"
+        elif row.value > 0:
+            text = f"{row.label} 较前一作用段终点同向推进 {price_text(row.value)} 点"
+        elif row.value < 0:
+            text = f"{row.label} 未越前一作用段终点 · 相差 {price_text(-row.value)} 点"
+        else:
+            text = f"{row.label} 恰到前一作用段终点"
+        lines.append(f"{text} · 仅为端点对照，不作淘汰 · 已可见 {row.known_at.isoformat()}")
+    return tuple(lines)
+
+
+def compound_stage_lines(result: AnalysisResult | None) -> tuple[str, ...]:
+    if result is None or not result.compound_stages_eligible:
+        return ()
+    rows = result.compound_stage_details
+    closures = {
+        compound_prefix_key(row.root.points) for row in rows if row.root.pattern_type == "WXY"
+    }
+    lines = [
+        f"保留 {len(rows)}/{result.compound_stages_eligible} 套阶段证据"
+        " · 仅供核对，不改变主备、权重或交易条件"
+    ]
+    for row in rows:
+        root = row.root
+        stage = stage_text(root.stage)
+        if root.stage == "COMPLETE" and not _compound_proven(root):
+            stage = "轮廓已闭合"
+        points = root.points if root.stage == "COMPLETE" else root.points[:-1]
+        path = " → ".join(price_text(p.pivot.price) for p in points)
+        pairing = (
+            " · 同一正统前缀另有闭合 WXY"
+            if root.stage == "X2_DEVELOPING" and compound_prefix_key(points) in closures
+            else ""
+        )
+        lines.append(
+            f"{structure_pattern_text(root, classical=True)} · {stage}"
+            f" · 正统点 {path}{pairing} · {status_text(row.structure.status)}"
+        )
+        lines.extend(compound_endpoint_lines(root))
+    return tuple(lines)
+
+
+def flat_endpoint_line(node: StructureNode) -> str | None:
+    if (flat := node.flat_endpoints) is None:
+        return None
+    band = "在" if flat.c_distance_ratio <= 0.25 else "超出"
+    grammar = ""
+    if node.variant == "RUNNING_FLAT" and any(
+        r.rule_id == RUNNING_FLAT_PROOF and r.status == "PASS" for r in node.rules
+    ):
+        overshoot = (flat.b_retracement - 1) * 100
+        grammar = f" · B 超出 A 起点 {overshoot:.6g}% · 顺势 3-3-5 已验证"
+    return (
+        f"平台端点量度 · B 回撤 A {flat.b_retracement * 100:.6g}%"
+        f" · C 与 A 的终点偏离占 A 浪 {flat.c_distance_ratio * 100:.6g}%"
+        f"（{band} 25% 普通平台参考带，不作淘汰）{grammar}"
+        f" · 端点证据可见 {flat.known_at.isoformat()}"
+    )
+
+
+def zigzag_c_evidence_line(node: StructureNode) -> str | None:
+    """Report the outer C/A comparison, independent of an impulse inside C."""
+    if node.pattern_type != "ZIGZAG_ABC" or node.stage != "COMPLETE" or len(node.points) != 4:
+        return None
+    legs = {leg.wave_label: leg for leg in node.child_links if leg.status == "VERIFIED"}
+    a, c = node.points[1], node.points[3]
+    relation = f"C 终点 {price_text(c.pivot.price)}"
+    comparison = f"A 终点 {price_text(a.pivot.price)}"
+    if node.variant == "SHORT_C_ZIGZAG":
+        proof = next(
+            (
+                rule
+                for rule in node.rules
+                if rule.rule_id == SHORT_C_PROOF and rule.status == "PASS"
+            ),
+            None,
+        )
+        if (
+            not proof
+            or proof.known_at is None
+            or not proof.explanation_node_id
+            or node.status != "VERIFIED"
+            or set(legs) != {"A", "B", "C"}
+            or legs["C"].child_node_id != proof.explanation_node_id
+        ):
+            return None
+        return (
+            f"锯齿短 C · {relation} 未越过 {comparison} · 5-3-5 已验证"
+            f" · 原始栏 {a.bar_id} / {c.bar_id} · 证据可见 {proof.known_at.isoformat()}"
+        )
+    if "C" in legs and any(
+        rule.rule_id == "C_PROGRESS" and rule.status == "PASS" for rule in node.rules
+    ):
+        # Progress is not a claim that any optional subdivision is complete.
+        return f"锯齿 C 正常推进 · {relation} 越过 {comparison}"
+    return None
 
 
 def card_role(index: int) -> str:
@@ -186,6 +809,437 @@ def market_time_text(value: datetime, symbol: str) -> str:
     return value.astimezone(_market_zone(symbol)).strftime("%Y-%m-%d %H:%M %Z")
 
 
+def retracement_lines(evidence: ClassicalGuidance | None) -> tuple[str, ...]:
+    if evidence is None:
+        return ()
+    lines = []
+    for row in evidence.retracements:
+        if row.role == "EXTENDED_FIFTH_WAVE2":
+            lines.append(
+                f"延长第五浪内部浪 2 低位 {price_text(row.low.price)}"
+                " · 后续若仅结束 A，不能认定整段调整结束"
+            )
+            continue
+        owner = "浪 3 内的较小浪 4" if row.role == "WAVE4_OF_WAVE3" else "已完成推动内的较小浪 4"
+        lines.append(
+            f"{owner} · 参考区 {price_text(row.low.price)}–{price_text(row.high.price)}"
+            f" · 正统终点 {price_text(row.right.price)} · 越出不自动失效"
+        )
+    return tuple(lines)
+
+
+def alternation_lines(evidence: ClassicalGuidance | None) -> tuple[str, ...]:
+    if evidence is None:
+        return ()
+    lines = []
+    for row in evidence.observations:
+        if row.method in {"shape_alternation", "correction_ab_shape", "correction_c_role"}:
+            lines.append(row.detail)
+        elif row.method in {"reaction_depth_2", "reaction_depth_4"} and row.value is not None:
+            lines.append(f"{row.detail} {row.value:.2%}")
+        elif row.method == "reaction_duration" and row.numerator is not None and row.denominator:
+            lines.append(f"{row.detail} {row.numerator:g}/{row.denominator:g}")
+        elif (
+            row.method in {"reaction_new_extreme_2", "reaction_new_extreme_4"}
+            and row.value is not None
+        ):
+            lines.append(f"{row.detail}（有向差 {price_text(row.value)} 点）")
+    return tuple(lines)
+
+
+def correction_ratio_lines(evidence: ClassicalGuidance | None) -> tuple[str, ...]:
+    if evidence is None:
+        return ()
+    lines = []
+    for row in evidence.observations:
+        if (
+            row.clause != "G16"
+            or row.value is None
+            or row.method
+            not in {
+                "b_retraces_a",
+                "leading_wave2_zigzag",
+                "diagonal_retracement_2",
+                "diagonal_retracement_4",
+            }
+        ):
+            continue
+        line = f"{row.detail} · 实际回撤 {row.value:.2%}"
+        if row.expected_band is not None:
+            low, high = row.expected_band
+            if low == high:
+                line += f" · 参考 {low:.1%}"
+            else:
+                line += f" · 常见带 {low:.0%}–{high:.0%}"
+            line += " · 不作为硬规则"
+        lines.append(line)
+    return tuple(lines)
+
+
+def appearance_lines(evidence: ClassicalGuidance | None, bonus: float = 0) -> tuple[str, ...]:
+    if evidence is None:
+        return ()
+    rows = {r.method: r for r in evidence.observations if r.clause == "G14"}
+    lines = []
+    for method, row in rows.items():
+        if not method.endswith("_price") or row.numerator is None or row.denominator is None:
+            continue
+        timing = rows.get(method.removesuffix("_price") + "_time")
+        span = (
+            f"交易栏 {timing.denominator:g} / {timing.numerator:g}"
+            if timing and timing.denominator is not None and timing.numerator is not None
+            else "有缺栏或证据不足，耗时不可比"
+        )
+        lines.append(f"{row.detail} · 价幅 {row.denominator:g} / {row.numerator:g} 点 · {span}")
+    if (manual := rows.get("degree_appearance")) is not None:
+        lines.append(manual.detail)
+    if bonus:
+        lines.append(f"外观排序加分 +{bonus:.2f}，不改变质量分或硬规则")
+    return tuple(lines)
+
+
+def wave_multiple_lines(rows: tuple[WaveMultiple, ...]) -> tuple[str, ...]:
+    names = {
+        "wave3_vs_wave1": "推动浪 3 / 1",
+        "wave5_vs_wave1": "推动浪 5 / 1",
+        "wave5_vs_wave3": "推动浪 5 / 3",
+        "wave4_vs_wave2_net": "推动浪 4 / 2 净幅度",
+        "net_3_to_5_vs_extended_1": "浪 3–5 净程 / 延长浪 1",
+        "extended_5_vs_net_0_to_3": "延长浪 5 / 浪 0–3 净程",
+        "ordinary_5_vs_net_0_to_3": "非延长浪 5 假设 / 浪 0–3 净程",
+        "zigzag_c_vs_a": "锯齿 C / A",
+        "flat_b_vs_a": "平台 B / A",
+        "expanded_flat_c_vs_a": "扩散平台 C / A",
+        "regular_flat_c_vs_a": "普通平台 C / A",
+        "running_flat_c_vs_a": "顺势平台 C / A",
+        "unclassified_flat_c_vs_a": "平台未分亚型 C / A",
+        "triangle_c_vs_a": "三角形 C / A",
+        "triangle_d_vs_b": "三角形 D / B",
+        "triangle_e_vs_c": "三角形 E / C",
+        "zigzag_y_vs_w": "多重锯齿 Y / W",
+        "zigzag_z_vs_y": "多重锯齿 Z / Y",
+        "three_y_vs_w": "横向组合 Y / W",
+        "three_z_vs_y": "横向组合 Z / Y",
+    }
+    groups = {key: i for i, key in enumerate(dict.fromkeys(r.source_group for r in rows), 1)}
+    result = []
+    for row in rows:
+        refs = " / ".join(f"{r:g}" for r in row.references) if row.references else "不套用等长"
+        axis = "点数" if row.axis == "POINTS" else "各段起价百分比"
+        a, b, c, d = (price_text(p.price) for p in (*row.base, *row.compared))
+        result.append(
+            f"{names.get(row.method, row.method)} · {axis}实测 {row.ratio:.3f}"
+            f" · 基准 {a}→{b}，对照 {c}→{d} · 参考 {refs} · 丈量组 {groups[row.source_group]}"
+        )
+    return tuple(result)
+
+
+def guideline_target_lines(
+    evidence: ClassicalGuidance | None,
+    *,
+    limit: int | None = None,
+    golden_only: bool = False,
+) -> tuple[str, ...]:
+    if evidence is None:
+        return ()
+    targets = tuple(row for row in evidence.targets if row.clause != "G10")
+    groups = {key: i for i, key in enumerate(dict.fromkeys(r.group for r in targets), 1)}
+    lines = []
+    shown = targets
+    if golden_only:
+        shown = tuple(row for row in targets if row.golden_section is not None)
+    elif limit is not None:
+        shown = tuple(row for row in targets if row.golden_section is None)
+    for row in shown[:limit]:
+        axis = "点数" if row.axis == "POINTS" else "百分比"
+        if (golden := row.golden_section) is not None:
+            basis = {
+                "ORDINARY_FIFTH": "假设浪 1、5 未延长",
+                "EXTENDED_FIRST": "浪 1 延长备选",
+                "EXTENDED_FIFTH": "浪 5 延长备选",
+            }[golden.basis]
+            divider = {
+                "WAVE2_END": "浪 2 终点",
+                "WAVE4_START": "浪 4 起点",
+                "WAVE4_END": "浪 4 终点",
+                "WAVE4_EXTREME": "浪 4 逆向极值",
+            }[golden.divider_role]
+            phase = (
+                f"完成后对照，已确认端点 {price_text(golden.observed_end.price)}"
+                if golden.observed_end
+                else "形成中条件参考"
+            )
+            lines.append(
+                f"黄金分段 · {basis} · {divider} {price_text(row.anchor.price)} · 后段 {row.ratio:.1%}"
+                f" · 点数口径 {price_text(row.price)} · 来源组 {groups[row.group]} · {phase}"
+            )
+            continue
+        base = f"条件参考 · {row.clause} · {axis}口径 {price_text(row.price)}"
+        if row.reference_anchors:
+            refs = " → ".join(price_text(ref.price) for ref in row.reference_anchors)
+            base += (
+                f" · 起算 {price_text(row.anchor.price)} · 参考 {refs} · 比率 {row.ratio:g}"
+                f" · 来源组 {groups[row.group]}"
+            )
+        lines.append(f"{base}（{row.condition}）")
+    if limit is None and not golden_only:
+        if any(
+            row.clause == "G04" and row.method == "independent_target_groups"
+            for row in evidence.observations
+        ):
+            lines.append(f"本数法 {len(groups)} 组丈量来源，同组不重复计数，不代表概率")
+        measured = {r.method: r for r in evidence.observations if r.clause == "G03"}
+        for a, b in ((1, 3), (1, 5), (3, 5)):
+            key = f"wave{b}_vs_wave{a}"
+            length = measured.get(key)
+            if length is None or None in (length.value, length.numerator, length.denominator):
+                continue
+            text = (
+                f"浪{b} / 浪{a} · 价幅 {price_text(length.numerator)}/{price_text(length.denominator)}"
+                f"（{length.value:.3g}）"
+            )
+            if (duration := measured.get(f"{key}_duration")) and None not in (
+                duration.value,
+                duration.numerator,
+                duration.denominator,
+            ):
+                text += (
+                    f" · 耗时 {duration.numerator:g}/{duration.denominator:g} 交易栏"
+                    f"（{duration.value:.3g}）"
+                )
+            lines.append(text)
+    return tuple(lines)
+
+
+def wave_timing_lines(evidence: ClassicalGuidance | None, symbol: str) -> tuple[str, ...]:
+    if evidence is None:
+        return ()
+    zone = _market_zone(symbol)
+    lines = []
+    if evidence.time_windows:
+        offsets = "、".join(str(item.remaining_bars) for item in evidence.time_windows)
+        lines.append(f"时间观察 · 从最新已完成栏起还剩 {offsets} 栏")
+    if evidence.session_windows:
+        dates = "、".join(
+            f"{item.target_session}（+{item.elapsed_sessions}）"
+            for item in evidence.session_windows
+        )
+        lines.append(f"时间观察 · 交易会话 {dates}")
+    if evidence.calendar_windows:
+        dates = "、".join(
+            f"{item.target_day}（+{item.elapsed_days}）" for item in evidence.calendar_windows
+        )
+        lines.append(f"时间观察 · 日历天 {dates}，不等同交易会话")
+    controls = {"TRADING_BARS": "交易栏", "TRADING_SESSIONS": "会话", "CALENDAR_DAYS": "日历天"}
+    for row in evidence.duration_ratios:
+        left, right = row.reference, row.compared
+        known = row.known_at.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
+        lines.append(
+            f"耗时对照 · {'–'.join(right.labels)} / {'–'.join(left.labels)}"
+            f" · {right.count}/{left.count} {controls[row.axis]}（{row.ratio:.3g}）"
+            f" · 价幅 {price_text(right.price_span)} / {price_text(left.price_span)}"
+            f" · 可核 {known}"
+        )
+    for apex in evidence.triangle_apices:
+        axis = "线性" if apex.price_axis == "LINEAR" else "半对数"
+        known = apex.known_at.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
+        lines.append(
+            f"三角形轨交点 · {axis} · 约 {apex.bar_index - apex.observed_through_bar:.2f} 栏后"
+            f" · 几何参考价 {price_text(apex.price)} · 可核 {known}"
+            " · 仅在双轨延续且有价格证据时观察，不判反转"
+        )
+    return tuple(lines)
+
+
+_LEG_READING = {
+    "IMPULSE": {"1": "启动", "2": "回撤", "3": "主推进", "4": "调整", "5": "末推进"},
+    "DIAGONAL": {
+        "1": "楔形起段",
+        "2": "楔形回摆",
+        "3": "楔形推进",
+        "4": "楔形回摆",
+        "5": "楔形末段",
+    },
+    "ZIGZAG_ABC": {"A": "锯齿起段", "B": "逆向回抽", "C": "锯齿末段"},
+    "FLAT": {"A": "平台起段", "B": "回探起点区域", "C": "平台末段"},
+    "TRIANGLE": {"A": "初摆", "B": "反摆", "C": "同向摆动", "D": "反摆", "E": "末摆"},
+    "WXY": {"W": "首组件", "X": "连接", "Y": "末组件"},
+    "WXYXZ": {"W": "首组件", "X1": "第一连接", "Y": "中间组件", "X2": "第二连接", "Z": "末组件"},
+}
+_CHARACTER_UNAVAILABLE = {
+    "SHORT_WINDOW": "不足三根完整栏",
+    "GAP": "区间缺栏",
+    "NONCOMPARABLE": "来源、量单位或实际交易时长不可比",
+    "NO_VOLUME": "没有可核对的同源有效成交量",
+}
+
+
+def wave_character_lines(evidence: ClassicalGuidance | None, symbol: str) -> tuple[str, ...]:
+    if evidence is None:
+        return ()
+    lines = []
+    if evidence.leg_character:
+        pieces = [
+            f"{leg.label} 浪"
+            + (f"（{_LEG_READING[leg.pattern][leg.label]}）" if leg.pattern else "")
+            + f" {leg.return_pct:+.2f}%/{leg.bars} 栏"
+            + ("，DIF 暂不可比" if leg.dif_pct is None else f"，DIF/收盘 {leg.dif_pct:+.2f}%")
+            for leg in evidence.leg_character
+        ]
+        lines.append("浪位观察 · " + "；".join(pieces))
+        for leg in evidence.leg_character:
+            if (volume := leg.native_volume) is None:
+                continue
+            sample = volume.sample
+            if sample is None:
+                lines.append(
+                    f"{leg.label} 浪中段原生量不可用 · {_CHARACTER_UNAVAILABLE[volume.status]}"
+                )
+            else:
+                lines.append(
+                    f"{leg.label} 浪中段原生量 · 三栏中位数 {sample.value:,.3g}"
+                    f" · {volume.feed}/{volume.unit} · {sample.trading_minutes} 分钟"
+                    f" · 可核 {market_time_text(volume.known_at, symbol)}"
+                )
+    for row in evidence.character_comparisons:
+        if row.clause == "G15":
+            title = "浪 3 中段与浪 1 启动"
+        else:
+            title = "浪 3/1 中段量能" if row.method == "NATIVE_VOLUME_3_VS_1" else "浪 5/3 末段量能"
+        if row.status != "OBSERVED":
+            reason = _CHARACTER_UNAVAILABLE[row.status]
+            lines.append(f"{title}不可用 · {reason}")
+            continue
+        a, b = row.reference, row.compared
+        known = market_time_text(row.known_at, symbol)
+        if row.clause == "G15":
+            comparison = (
+                "浪 3 中段更快"
+                if row.difference > 0
+                else "浪 1 启动更快"
+                if row.difference < 0
+                else "两窗同速"
+            )
+            lines.append(
+                f"{title} · {comparison} · {b.value:+.2f}%/栏对 {a.value:+.2f}%/栏 · 可核 {known}"
+            )
+        else:
+            degree = {
+                "UNKNOWN": "绝对浪级未证",
+                "BELOW_PRIMARY": "低于 Primary",
+                "PRIMARY_OR_HIGHER": "Primary 或以上",
+            }[row.degree_band]
+            lines.append(
+                f"{title} · {row.ratio:.3g} 倍 · {row.feed}/{row.unit}"
+                f" · 每窗 {a.trading_minutes} 分钟 · {degree} · 可核 {known}"
+            )
+    if (divergence := evidence.momentum_divergence) is not None:
+        reading = (
+            "价格续创、同向动量减弱"
+            if divergence.price_progress and divergence.momentum_weakened
+            else "未见价格续创而动量减弱的组合"
+        )
+        lines.append(f"浪 5 对浪 3 动量 · {reading} · 不作反转确认")
+    if any(item.clause == "G12" and item.status == "MANUAL" for item in evidence.observations):
+        lines.append("广度与情绪 · 不从指数价格代填，需另有可核来源")
+    return tuple(lines)
+
+
+def classical_channel_lines(evidence: ClassicalGuidance | None, symbol: str) -> tuple[str, ...]:
+    if evidence is None or evidence.version != "classical_guidance_v2":
+        return ()
+    roles = {"REDRAW_UPPER": "推动浪平行轨", "ENDING_DIAGONAL": "终结楔形 1–3 轨"}
+    statuses = {
+        "APPROACH": "接近",
+        "INTRABAR_AMBIGUOUS": "影线越轨，栏内先后不明",
+        "CLOSE_OUTSIDE": "收盘越轨",
+        "REENTRY_CLOSE": "收盘收回，待确认",
+        "REENTRY_CONFIRMED": "后续收盘确认回归",
+    }
+    channels = {channel.channel_id: channel for channel in evidence.channels}
+    zone = _market_zone(symbol)
+    lines = []
+    for item in evidence.channel_events:
+        channel = channels[item.channel_id]
+        axis = "半对数" if channel.axis == "LOG" else "线性"
+        known = item.known_at.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
+        end = (
+            f" · K 线结束 {market_time_text(item.bar_end_at, symbol)}"
+            if item.bar_end_at is not None and item.bar_end_at != item.known_at
+            else ""
+        )
+        lines.append(
+            f"越轨观察 · {roles[channel.role]} · {axis} · {statuses[item.kind]}"
+            f" · 收盘 {price_text(item.bar_close)} / 轨 {price_text(item.rail_price)}"
+            f" · 可核 {known}{end}"
+        )
+    return tuple(lines)
+
+
+def triangle_thrust_lines(evidence: ClassicalGuidance | None, symbol: str) -> tuple[str, ...]:
+    thrust = evidence.triangle_thrust if evidence is not None else None
+    if thrust is None:
+        return ()
+    status = {
+        "WAITING_BREAKOUT": "等待收盘突破 B–D 轨",
+        "RAIL_UNAVAILABLE": "当前 B–D 轨不能提供有效推进门槛",
+        "ACTIVE": "已突破，短推参考尚未触及",
+        "REFERENCE_TOUCHED": "短推参考已触及，不据此判断反转",
+        "EXTENSION_POSSIBLE": "收盘越过短推参考，仍可能延长",
+        "STAGE_EXIT": "越过 E 端点，短推观察结束",
+        "AMBIGUOUS": "同一 K 线触及短推参考与阶段退出，先后不明",
+        "INCOMPLETE": "行情缺口或迟收，无法继续核对",
+        "EXPIRED": "短推观察期已结束",
+    }[thrust.state]
+    lines = [
+        f"浪4三角形短推 · {status} · 参考 {price_text(thrust.reference_price)}"
+        f" · E 端点 {price_text(thrust.anchor.price)}"
+    ]
+    if thrust.missing_from is not None:
+        lines.append(f"短推缺证起点 · {market_time_text(thrust.missing_from, symbol)}")
+    roles = {
+        "BREAKOUT": "收盘突破 B–D 轨",
+        "REFERENCE_TOUCH": "触及短推参考",
+        "EXTENSION_CLOSE": "收盘越过短推参考",
+        "E_EXIT": "越过 E 端点",
+    }
+    zone = _market_zone(symbol)
+    for event in thrust.events:
+        known = event.known_at.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S %Z")
+        traded = (
+            f" · K 线结束 {market_time_text(event.bar_end_at, symbol)}"
+            if event.bar_end_at != event.known_at
+            else ""
+        )
+        lines.append(
+            f"{roles[event.kind]} · {price_text(event.observed_price)}"
+            f" / {price_text(event.threshold)} · 可核 {known}{traded}"
+        )
+    return tuple(lines)
+
+
+def zigzag_ambiguity_lines(result: AnalysisResult | None) -> tuple[str, ...]:
+    if result is None or not (rows := result.diagnostics.zigzag_ambiguities):
+        return ()
+    lines = ["仅凭这些 K 线不能判定先后或起始方向，未据此确认转折。"]
+    for row in rows[-6:]:
+        session = market_time_text(row.bar_end_at, result.instrument.canonical_symbol)
+        lines.append(f"{session} · 原始栏 {row.bar_id} · 可见 {row.known_at.isoformat()}")
+        for conflict in row.conflicts:
+            description = (
+                "收盘同时满足两个起始方向"
+                if conflict.kind == "INITIAL_BOTH_DIRECTIONS"
+                else "延伸与反转均触线，开盘未确定先后"
+            )
+            lines.append(
+                f"尺度 {conflict.scale:g} · {description} · "
+                f"向上门槛 {price_text(conflict.up_gate)} · 向下门槛 {price_text(conflict.down_gate)}"
+            )
+    if len(rows) > 6:
+        lines.append(f"另有 {len(rows) - 6} 根，完整记录见分析 JSON。")
+    return tuple(lines)
+
+
 def anchor_text(anchor: BriefAnchor) -> str:
     background = (
         timeframe_text(anchor.background_timeframe) if anchor.background_timeframe else "背景行情"
@@ -244,7 +1298,7 @@ def _case_lines(case: OutlookCase) -> tuple[str, ...]:
             for event in case.events
             if event.event_id.startswith("OUTLOOK_TARGET_FIRST")
             and event.state == "UNDEFINED"
-            and event.reason in {"NO_ADVANCE_GATE", "NO_STOP"}
+            and event.reason in {"NO_ADVANCE_GATE", "NO_STOP", "THRUST_WINDOW_SHORTER_THAN_HORIZON"}
         ),
         None,
     )
@@ -272,6 +1326,18 @@ def _case_lines(case: OutlookCase) -> tuple[str, ...]:
     )
 
 
+def grouping_followup_text(item: GroupingFollowup) -> str:
+    status = {
+        "NO_HIT": "本观察窗未触及本支条件",
+        "OBSERVED": "已触及本支的非失效条件",
+        "INVALIDATED": "已触及本支失效条件",
+        "AMBIGUOUS": "本支同根触及多类条件，先后不明",
+        "INCOMPLETE": "本支观察有缺证",
+        "NOT_COMPARABLE": "本支不能核对",
+    }
+    return f"{PATTERN[item.pattern_type]} · {stage_text(item.stage)} · {status[item.status]}"
+
+
 def summary_cards(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
     outlook = brief.outlook
     cases = {
@@ -295,12 +1361,64 @@ def summary_cards(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
             )
         else:
             lines = ()
+        if evidence := card.classical_guidance:
+            lines += guideline_target_lines(evidence, limit=2)
+            lines += correction_ratio_lines(evidence)
+            lines += wave_timing_lines(evidence, brief.symbol)
+            lines += wave_character_lines(evidence, brief.symbol)
+            lines += classical_channel_lines(evidence, brief.symbol)
+            lines += triangle_thrust_lines(evidence, brief.symbol)
+            if card.pattern_type == "TRIANGLE" and card.stage == "COMPLETE":
+                if any(
+                    item.clause == "G10" and item.status == "PROVISIONAL"
+                    for item in evidence.observations
+                ):
+                    lines += ("三角形方向未证，暂不给单向短推目标",)
         cards.append((title, lines))
+    for pair in brief.grouping_alternatives:
+        cards.append(
+            (
+                f"同一极值的两种数法 · {price_text(pair.extension.shared_point.price)}",
+                tuple(
+                    f"{label} · {status_text(reading.proof_status)} · "
+                    + " → ".join(price_text(wave.pivot.price) for wave in reading.fixed_waves)
+                    + " · "
+                    + "；".join(condition_text(condition) for condition in reading.conditions)
+                    for label, reading in (
+                        (
+                            f"推动浪可能继续延长（{stage_text(pair.extension.stage)}）",
+                            pair.extension,
+                        ),
+                        ("平台形 B 已确认，C 仍形成", pair.flat),
+                    )
+                ),
+            )
+        )
+    if brief.previous and brief.previous.grouping_followups:
+        cards.append(
+            (
+                "上次并列数法分别核对",
+                tuple(
+                    grouping_followup_text(item)
+                    + "".join(
+                        f" · {hit.session.isoformat()} {condition_text(hit.condition)}"
+                        + ("（缺口后）" if hit.after_gap else "")
+                        for hit in item.hits
+                    )
+                    for item in brief.previous.grouping_followups
+                ),
+            )
+        )
     return tuple(cards)
 
 
 def comparison_text(brief: Brief) -> tuple[str, ...]:
     lines = []
+    if scope := brief.observation_scope:
+        lines.append(observation_scope_text(scope, brief.symbol))
+    for period in (brief.weekly, brief.background):
+        if period is not None and (scope := period.observation_scope) is not None:
+            lines.append("对照 · " + observation_scope_text(scope, brief.symbol))
     if cross := brief.cross_timeframe:
         labels = {
             "ALIGNED": "日线与周线的下一段方向一致",
@@ -450,6 +1568,8 @@ PLAN_STATE_TEXT = {
 PLAN_REASON_TEXT = {
     "WAIT_FOR_CLOSE": "等待下个有效收盘",
     "NO_QUALIFIED_CARD": "等待达到规则和证据要求的主选",
+    "ORTHODOX_PROOF_PENDING": "等待子浪证据解释正统端点包络外的行情",
+    "STRUCTURE_PROOF_PENDING": "等待形态所需的子浪证据",
     "DATA_PENDING": "等待完整且可比的日线行情",
     "CALENDAR_UNAVAILABLE": "等待可核验的完整交易日历",
     "DIRECTION_NOT_LONG": "等待向上推进情景",
@@ -477,6 +1597,7 @@ PLAN_REASON_TEXT = {
     "SAME_BAR_TARGET_AND_STAGE_EXIT": "同根触及目标和阶段退出",
     "SAME_BAR_TRIGGER_AND_EXIT": "同根出现触发和退出",
     "MISSING_SESSION_BAR": "交易会话行情尚未齐备",
+    "UNVERIFIED_OHLC_RANGE": "行情缺少可核验的区间高低价",
     "CALENDAR_NOT_COVERED": "输入行情未覆盖冻结交易会话",
     "DATA_REVISED": "行情已修订，历史观测保留",
     "NOT_COMPARABLE": "与原发行行情口径未能对齐",
@@ -617,6 +1738,7 @@ CONTEXT_STATUS_TEXT = {
     "BACKGROUND_60M_NOT_READY": "等待可用的 60 分钟背景",
     "PRICE_BASIS_UNVERIFIED": "待核对日线与盘中指数点位",
     "MISSING_15M_SLOT": "15 分钟行情有缺口",
+    "UNVERIFIED_OHLC_RANGE": "盘中行情缺少可核验的区间高低价",
     "STALE_15M": "15 分钟行情过期",
     "STALE_CROSSING": "触及时的证据晚到",
     "PARENT_INVALIDATED": "日线预案盘中已失效",
@@ -685,6 +1807,30 @@ def index_context_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], .
                 f"同源同槽相对量 {intraday.volume.value:.2f} 倍 · {intraday.volume.sample_days} 日"
             )
         sections.append(("日线预案盘中跟踪", tuple(lines)))
+    if context.wave_constituents:
+        labels = {
+            "MISSING_ROSTER": "缺窗口当时已知的完整成分",
+            "MEMBERSHIP_CHANGED": "成分或成分表来源在两窗之间改变",
+            "UNMATCHED_DURATION": "实际交易时长不可比",
+            "MIXED_SOURCE": "成分数据来源或量单位混用",
+            "INSUFFICIENT_COVERAGE": "可核成分或权重覆盖不足",
+        }
+        card_titles = {card.scenario_id: card_role(i) for i, card in enumerate(brief.cards)}
+        lines = []
+        for row in context.wave_constituents:
+            breadth = row.method == "LEG_BREADTH"
+            title = f"{row.label} 浪同向广度" if breadth else f"浪 {row.label} 成分代理量"
+            if row.status == "OBSERVED":
+                number = f"{row.value:.1%}" if breadth else f"{row.value:.3g} 倍（不是指数原生量）"
+                number += f" · {row.samples[0].source} · 可核 {market_time_text(row.known_at, brief.symbol)}"
+            else:
+                number = f"不可用 · {labels[row.status]}"
+            if row.coverage is not None:
+                number += f" · 成分 {row.coverage:.0%} / 权重 {row.weight_coverage:.0%}"
+            if row.partial_members:
+                number += f" · {row.partial_members} 个成分栏未收完，不计入"
+            lines.append(f"{card_titles[row.scenario_id]} · {title} · {number}")
+        sections.append(("按浪成分证据", tuple(lines)))
     if context.events:
         lines = []
         for window in context.events:

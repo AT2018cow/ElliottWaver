@@ -2,7 +2,7 @@ from collections import defaultdict
 from collections.abc import Sequence
 from datetime import date
 
-from elliottwaver.schemas.market import Bar
+from elliottwaver.schemas.market import Bar, aggregate_range_source
 
 
 def weekly_bars(bars: Sequence[Bar], sessions: Sequence[date], *, monthly=False) -> tuple[Bar, ...]:
@@ -19,7 +19,11 @@ def weekly_bars(bars: Sequence[Bar], sessions: Sequence[date], *, monthly=False)
     result = []
     for key, group in sorted(groups.items()):
         # Partial first/last weeks and unknown internal holes cannot anchor a wave.
-        if {b.session_date for b in group} != expected[key]:
+        if (
+            len(group) != len(expected[key])
+            or {b.session_date for b in group} != expected[key]
+            or not all(b.is_final for b in group)
+        ):
             continue
         result.append(
             Bar(
@@ -32,6 +36,7 @@ def weekly_bars(bars: Sequence[Bar], sessions: Sequence[date], *, monthly=False)
                 close=group[-1].close,
                 high=max(b.high for b in group),
                 low=min(b.low for b in group),
+                range_source=aggregate_range_source(group),
                 volume=sum(b.volume for b in group),
                 amount=sum(b.amount for b in group)
                 if all(b.amount is not None for b in group)

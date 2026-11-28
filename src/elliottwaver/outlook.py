@@ -21,12 +21,11 @@ from elliottwaver.schemas.wave import AnalysisResult, LevelCondition
 from elliottwaver.timeframes import minutes
 
 _SLOTS = ("PRIMARY", "ALTERNATE_1", "ALTERNATE_2")
-_DOUBLE_THREE_MARKERS = ("双锯齿", "W终点", "X不可触及", "X端点")
 
 
 def _intraday_periods(
     prepared: MarketDataBundle, market_asof: date, timeframe: str, issued_at: datetime
-) -> tuple[tuple[OutlookPeriod, ...], int, str]:
+) -> tuple[tuple[OutlookPeriod, ...], int, str, int]:
     duration = minutes(timeframe)
     if duration is None:
         raise ValueError(f"intraday timeframe required: {timeframe}")
@@ -43,6 +42,7 @@ def _intraday_periods(
             last_error = exc
             continue
         periods: list[OutlookPeriod] = []
+        slot = 0
         auction_sparse = uses_sparse_sina_auction(
             prepared.instrument, timeframe, prepared.provenance.feed
         )
@@ -50,6 +50,9 @@ def _intraday_periods(
             for opened, closed in intraday_windows(
                 session, duration, auction_sparse=auction_sparse
             ):
+                if opened < prepared.bars[-1].end_at:
+                    continue
+                slot += 1
                 if opened < issued_at:
                     continue
                 periods.append(
@@ -61,17 +64,18 @@ def _intraday_periods(
                     )
                 )
                 if len(periods) >= horizon:
-                    return tuple(periods), horizon, "BARS"
+                    return tuple(periods), horizon, "BARS", slot
         last_error = last_error or ValueError("insufficient future intraday windows")
     raise ValueError(f"CALENDAR_UNAVAILABLE: {last_error}")
 
 
-def _periods(
+def _schedule(
     prepared: MarketDataBundle,
     market_asof: date,
     timeframe: str,
     issued_at: datetime | None = None,
-) -> tuple[tuple[OutlookPeriod, ...], int, str]:
+) -> tuple[tuple[OutlookPeriod, ...], int, str, int]:
+    """Freeze the periods and count all trading slots through the last one."""
     issued_at = issued_at or prepared.as_of
     if minutes(timeframe) is not None:
         return _intraday_periods(prepared, market_asof, timeframe, issued_at)
@@ -88,13 +92,13 @@ def _periods(
         except Exception as exc:  # calendar coverage can end before the requested window
             last_error = exc
             continue
-        future = [
-            session
-            for session in calendar.sessions
-            if session.date > market_asof and session.open_at >= issued_at
-        ]
         if timeframe == "1d":
-            selected = future[:horizon]
+            future = (session for session in calendar.sessions if session.date > market_asof)
+            selected = [
+                (slot, session)
+                for slot, session in enumerate(future, 1)
+                if session.open_at >= issued_at
+            ][:horizon]
             periods = tuple(
                 OutlookPeriod(
                     start_at=session.open_at,
@@ -102,7 +106,7 @@ def _periods(
                     end_at=session.close_at,
                     sessions=(session.date,),
                 )
-                for session in selected
+                for _, session in selected
             )
         else:
             current_week = market_asof.isocalendar()[:2]
@@ -117,10 +121,11 @@ def _periods(
                     groups[-1][1].append(session)
                 else:
                     groups.append((week, [session]))
-            groups = [
-                (week, sessions) for week, sessions in groups if sessions[0].open_at >= issued_at
-            ]
-            selected = groups[:horizon]
+            selected = [
+                (slot, sessions)
+                for slot, (_, sessions) in enumerate(groups, 1)
+                if sessions[0].open_at >= issued_at
+            ][:horizon]
             periods = tuple(
                 OutlookPeriod(
                     start_at=sessions[0].open_at,
@@ -131,9 +136,19 @@ def _periods(
                 for _, sessions in selected
             )
         if len(periods) >= horizon:
-            return periods, horizon, unit
+            return periods, horizon, unit, selected[-1][0]
         last_error = last_error or ValueError("insufficient future sessions")
     raise ValueError(f"CALENDAR_UNAVAILABLE: {last_error}")
+
+
+def _periods(
+    prepared: MarketDataBundle,
+    market_asof: date,
+    timeframe: str,
+    issued_at: datetime | None = None,
+) -> tuple[tuple[OutlookPeriod, ...], int, str]:
+    periods, horizon, unit, _ = _schedule(prepared, market_asof, timeframe, issued_at)
+    return periods, horizon, unit
 
 
 def _fallback_role(condition: LevelCondition) -> str:
@@ -146,23 +161,17 @@ def _fallback_role(condition: LevelCondition) -> str:
 
 def _conditions(card: BriefCard, projection: Projection | None) -> tuple[OutlookCondition, ...]:
     if projection is not None:
-        gated = projection.conditions
-    else:
-        gated = tuple(
-            OutlookCondition(
-                role=_fallback_role(condition),
-                condition=condition,
-                source_index=index,
-            )
-            for index, condition in enumerate(card.conditions)
+        return projection.conditions
+    if card.pattern_type == "WXY" and card.variant == "DOUBLE_THREE" and card.stage != "COMPLETE":
+        return ()
+    return tuple(
+        OutlookCondition(
+            role=_fallback_role(condition),
+            condition=condition,
+            source_index=index,
         )
-    if card.variant == "DOUBLE_THREE":
-        gated = tuple(
-            item
-            for item in gated
-            if not any(marker in item.condition.reason for marker in _DOUBLE_THREE_MARKERS)
-        )
-    return gated
+        for index, condition in enumerate(card.conditions)
+    )
 
 
 def _target(
@@ -194,6 +203,9 @@ def _case(
     current: float,
     horizon_unit: str,
     timeframe: str = "1d",
+    *,
+    typed_audit: bool = False,
+    event_horizon: int | None = None,
 ) -> OutlookCase:
     conditions = _conditions(card, projection)
     stop = any(item.role in {"INVALIDATION", "STAGE_EXIT"} for item in conditions)
@@ -203,6 +215,12 @@ def _case(
     advance_direction = projection.advance_direction if projection else "UNKNOWN"
     stop_hit = bool(projection is not None and projection.stop_hit)
     advance_pending = bool(projection is not None and projection.advance_pending)
+    short_window = (
+        projection is not None
+        and projection.max_event_bars is not None
+        and event_horizon is not None
+        and projection.max_event_bars < event_horizon
+    )
     if target is None or stop_hit:
         target_mode = "NONE"
     elif advance_pending or (
@@ -220,15 +238,27 @@ def _case(
         advance_id, target_id = f"ADVANCE_FIRST_{suffix}_V1", f"OUTLOOK_TARGET_FIRST_{suffix}_V1"
     advance_event = _event(
         advance_id,
-        advance and stop and not stop_hit,
-        "STOP_ALREADY_HIT" if stop_hit else "NO_ADVANCE_GATE" if not advance else "NO_STOP",
+        advance and stop and not stop_hit and not short_window,
+        "STOP_ALREADY_HIT"
+        if stop_hit
+        else "THRUST_WINDOW_SHORTER_THAN_HORIZON"
+        if short_window
+        else "NO_ADVANCE_GATE"
+        if not advance
+        else "NO_STOP",
     )
     target_ready = (
-        target is not None and stop and not stop_hit and (target_mode != "AFTER_ADVANCE" or advance)
+        target is not None
+        and stop
+        and not stop_hit
+        and not short_window
+        and (target_mode != "AFTER_ADVANCE" or advance)
     )
     target_reason = (
         "STOP_ALREADY_HIT"
         if stop_hit
+        else "THRUST_WINDOW_SHORTER_THAN_HORIZON"
+        if short_window
         else "NO_VALID_TARGET"
         if target is None
         else "NO_STOP"
@@ -242,6 +272,7 @@ def _case(
         active_wave=projection.active_wave if projection else None,
         current_leg_direction=current_direction,
         advance_direction=advance_direction,
+        condition_audit_version="typed-v1" if typed_audit else None,
         conditions=conditions,
         target_mode=target_mode,
         target_direction=target_direction,
@@ -274,7 +305,9 @@ def build_outlook(
     coordinate_id = result.price_coordinate_id
     version = "1.1" if minutes(result.timeframe) is not None else "1.0"
     try:
-        periods, horizon, unit = _periods(prepared, result.market_asof, result.timeframe, issued_at)
+        periods, horizon, unit, last_slot = _schedule(
+            prepared, result.market_asof, result.timeframe, issued_at
+        )
     except Exception as exc:  # calendar coverage is optional evidence, not a hard failure
         horizon, unit, version = _fallback_shape(result.timeframe)
         return BriefOutlook(
@@ -328,6 +361,8 @@ def build_outlook(
             result.latest_price,
             unit,
             result.timeframe,
+            typed_audit=result.engine_version.endswith("/classical_v1"),
+            event_horizon=last_slot,
         )
         for index, card in enumerate(cards[:3])
     )

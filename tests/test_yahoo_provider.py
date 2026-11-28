@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from elliottwaver.config import DataConfig, Settings
+from elliottwaver.data import yahoo_provider as yahoo
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.workflow import fetch_bundle
 from elliottwaver.data.yahoo_provider import YahooIndexProvider
@@ -94,6 +95,48 @@ def test_yahoo_index_5m_uses_free_source_identity():
     assert any(
         "YAHOO_INDEX_VOLUME_UNAVAILABLE" in warning for warning in bundle.provenance.warnings
     )
+
+
+def test_yahoo_index_daily_honors_a_multi_year_window_without_rebasing_old_coverage(monkeypatch):
+    first = date(2019, 11, 4)
+    returned_start = date(2019, 11, 5)
+    final = date(2024, 6, 3)
+    subsequent = final + timedelta(days=1)
+    as_of = datetime.combine(subsequent, time(0, 20), ET)
+    calls = []
+
+    def respond(method, url, *, params, **kwargs):
+        calls.append((method, url, params))
+        result = FakeYahoo(DataConfig())._chart("^GSPC", "1d")
+        # Include a row beyond the declared provider window to verify the
+        # application boundary independently of the query parameters.
+        result["timestamp"] = [
+            _stamp(returned_start, 9, 30),
+            _stamp(final, 9, 30),
+            _stamp(subsequent, 9, 30),
+        ]
+        quote = result["indicators"]["quote"][0]
+        for field in quote:
+            quote[field].append(quote[field][-1])
+        return {"chart": {"result": [result], "error": None}}
+
+    monkeypatch.setattr(yahoo, "request_json", respond)
+    bundle = YahooIndexProvider(DataConfig()).fetch(
+        route_symbol("SPX"), first, final, as_of, timeframe="1d"
+    )
+    ((method, url, params),) = calls
+    assert method == "GET" and url.endswith("/^GSPC")
+    assert params == {
+        "interval": "1d",
+        "period1": int(datetime(2019, 11, 4, 5, tzinfo=UTC).timestamp()),
+        "period2": int(datetime(2024, 6, 4, 4, tzinfo=UTC).timestamp()),
+        "includePrePost": "false",
+    }
+    assert [bar.session_date for bar in bundle.bars] == [returned_start, final]
+    assert bundle.provenance.requested_start == first
+    assert bundle.provenance.coverage_start == returned_start
+    assert bundle.provenance.parser_version == yahoo.DATED_INDEX_PARSER_VERSION
+    assert bundle.provenance.coverage_reason == "YAHOO_DATED_DAILY_RANGE"
 
 
 def test_workflow_routes_us_index_to_yahoo_when_configured(tmp_path):

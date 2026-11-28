@@ -12,6 +12,29 @@ from elliottwaver.schemas.market import MarketDataBundle
 from elliottwaver.schemas.wave import AnalysisResult
 from elliottwaver.util import atomic_write, canonical_json, digest
 from elliottwaver.visualization.brief_formatter import structure_evidence
+from elliottwaver.visualization.brief_text import (
+    CLASSICAL_TERMS_RENDER_VERSION,
+    alternation_lines,
+    appearance_lines,
+    classical_channel_lines,
+    classical_purpose_text,
+    classical_terminology,
+    compound_stage_lines,
+    correction_ratio_lines,
+    degree_hint_text,
+    degree_text,
+    guideline_target_lines,
+    has_confirmed_parent_step,
+    impulse_detail_sections,
+    impulse_detail_summary,
+    observation_scope_text,
+    retracement_lines,
+    triangle_thrust_lines,
+    wave_character_lines,
+    wave_multiple_lines,
+    wave_timing_lines,
+    zigzag_ambiguity_lines,
+)
 from elliottwaver.visualization.chart_builder import (
     PLOTLY_RENDER_VERSION,
     build_plotly,
@@ -22,6 +45,8 @@ from elliottwaver.visualization.report_index import catalog_metadata
 
 
 def _parent_summary(scenario) -> str:
+    if has_confirmed_parent_step(scenario):
+        return "相对已证父腿低一级"
     if scenario.parent_context == "UNKNOWN":
         return "UNKNOWN"
     return f"{scenario.parent_context}/{scenario.parent_degree}/{scenario.parent_wave_label}"
@@ -33,6 +58,16 @@ def markdown_report(result: AnalysisResult) -> str:
         "",
         f"行情截止：{result.market_asof}；周期：{result.timeframe}；来源：{result.feed}；调整口径：{result.adjustment}。",
         f"数据模式：`{result.mode}`；决策截止：`{result.as_of.isoformat()}`。",
+        *(
+            [observation_scope_text(result.observation_scope, result.instrument.canonical_symbol)]
+            if result.observation_scope
+            else []
+        ),
+        *(
+            [f"实时证据截止：`{result.evidence_as_of.isoformat()}`。"]
+            if result.evidence_as_of is not None
+            else []
+        ),
         *(
             ["品种：指数；指数无复权，价格为原始点位。"]
             if result.instrument.asset_type == "INDEX"
@@ -46,8 +81,13 @@ def markdown_report(result: AnalysisResult) -> str:
         "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for i, scenario in enumerate(result.scenarios, 1):
+        classical = (
+            scenario.structure is not None
+            and scenario.structure.version == "classical_structure_v1"
+        )
+        label = degree_text(scenario) if classical else scenario.degree
         lines.append(
-            f"| S{i} | {scenario.degree} | {_parent_summary(scenario)} | {scenario.name} | {scenario.subwave_status} | {scenario.score.quality_score:.1f}/100 | {scenario.score.coverage:.1%} | {scenario.relative_weight:.1%} |"
+            f"| S{i} | {label} | {_parent_summary(scenario)} | {scenario.name} | {scenario.subwave_status} | {scenario.score.quality_score:.1f}/100 | {scenario.score.coverage:.1%} | {scenario.relative_weight:.1%} |"
         )
     if not result.scenarios:
         lines += ["", "当前没有达到质量与证据门槛的候选，不强行给出数浪结论。"]
@@ -64,7 +104,7 @@ def markdown_report(result: AnalysisResult) -> str:
             if with_targets:
                 label = "、".join(f"S{i}" for i in with_targets)
                 lines.append(f"S1 当前无合法目标；{label} 提供条件性目标，可在图表中切换。")
-    lines += ["", f"未展示的已枚举候选权重：{result.omitted_weight:.1%}。"]
+    lines += ["", f"未列入候选榜的权重：{result.omitted_weight:.1%}。"]
     for i, scenario in enumerate(result.scenarios, 1):
         lines += [
             "",
@@ -77,7 +117,21 @@ def markdown_report(result: AnalysisResult) -> str:
                 f"父级模板：{scenario.parent_pattern or '—'}；父级浪级：{scenario.parent_degree or '—'}；"
                 f"父级浪段：{scenario.parent_wave_label or '—'}；父候选：`{scenario.parent_scenario_id or '—'}`。"
             ),
+            *(
+                f"父浪跨度参考 · {degree_hint_text(opt.parent_degree_estimate)}"
+                for opt in scenario.parent_options[:3]
+                if opt.parent_degree_estimate is not None
+            ),
             f"子浪认证：{scenario.subwave_status}。",
+            *(
+                [purpose]
+                if (
+                    purpose := classical_purpose_text(
+                        scenario, as_of=result.evidence_as_of or result.as_of
+                    )
+                )
+                else []
+            ),
             "",
             "### 关键条件",
             "",
@@ -125,7 +179,49 @@ def markdown_report(result: AnalysisResult) -> str:
                 "",
                 *(f"- {line}" for line in structure_evidence(scenario.structure)),
             ]
+        if channel := classical_channel_lines(
+            scenario.classical_guidance, result.instrument.canonical_symbol
+        ):
+            lines += ["", "### 越轨观察", "", *(f"- {line}" for line in channel)]
+        if references := guideline_target_lines(
+            scenario.classical_guidance
+        ) + correction_ratio_lines(scenario.classical_guidance):
+            lines += ["", "### 条件比例参考", "", *(f"- {line}" for line in references)]
+        if scenario.classical_guidance and (
+            multiples := wave_multiple_lines(scenario.classical_guidance.multiples)
+        ):
+            lines += ["", "### 已完结浪段比例对照", "", *(f"- {line}" for line in multiples)]
+        if alternation := alternation_lines(scenario.classical_guidance):
+            lines += ["", "### 交替观察", "", *(f"- {line}" for line in alternation)]
+        if appearance := appearance_lines(
+            scenario.classical_guidance, scenario.score.appearance_rank_bonus
+        ):
+            lines += ["", "### 浪级协调性", "", *(f"- {line}" for line in appearance)]
+        if retracements := retracement_lines(scenario.classical_guidance):
+            lines += ["", "### 回撤区域参考", "", *(f"- {line}" for line in retracements)]
+        if thrust := triangle_thrust_lines(
+            scenario.classical_guidance, result.instrument.canonical_symbol
+        ):
+            lines += ["", "### 三角形短推观察", "", *(f"- {line}" for line in thrust)]
+        if timing := wave_timing_lines(
+            scenario.classical_guidance, result.instrument.canonical_symbol
+        ):
+            lines += ["", "### 时间观察", "", *(f"- {line}" for line in timing)]
+        if character := wave_character_lines(
+            scenario.classical_guidance, result.instrument.canonical_symbol
+        ):
+            lines += ["", "### 浪位观察", "", *(f"- {line}" for line in character)]
         lines += ["", *[f"- {warning}" for warning in scenario.warnings]]
+    if summary := impulse_detail_summary(result):
+        lines += ["", "## 榜外推动证据", "", summary]
+        for title, items in impulse_detail_sections(result):
+            lines += ["", f"### {title}", "", *(f"- {line}" for line in items)]
+    if terms := classical_terminology(result.engine_version):
+        lines += ["", "## 经典术语与旧称", "", *(f"- {line}" for line in terms)]
+    if ambiguous := zigzag_ambiguity_lines(result):
+        lines += ["", "## 同根双向歧义", "", *(f"- {line}" for line in ambiguous)]
+    if stages := compound_stage_lines(result):
+        lines += ["", "## 复合调整阶段", "", *(f"- {line}" for line in stages)]
     lines += [
         "",
         "## 数据与搜索状态",
@@ -156,6 +252,8 @@ def publish_report(
     if renderer not in {"plotly", "svg"}:
         raise ExportError("Unsupported renderer; choose plotly or svg")
     render_identity = [result.result_digest, formats, renderer, result.mode]
+    if "md" in formats and classical_terminology(result.engine_version):
+        render_identity.append(CLASSICAL_TERMS_RENDER_VERSION)
     if renderer == "plotly" and ("html" in formats or "png" in formats):
         render_identity.append(PLOTLY_RENDER_VERSION)
     destination = parent / f"{result.market_asof}_{digest(render_identity)}"

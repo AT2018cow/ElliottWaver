@@ -1,0 +1,21 @@
+{
+  "purpose": "Non-holdout prefix and decision-slot reconciliation for X03, not a final release verdict",
+  "cases": {
+    "cn-daily": {"slot": "cn_daily/1d/2025-10-09/session_close", "reason": "CN daily decision during an open week"},
+    "cn-weekly": {"slot": "cn_daily/1w/2025-10-10/week_close", "reason": "First declared CN completed weekly cutoff"},
+    "cn-intraday": {"slot": "cn_intraday/15m/2026-09-01/close_minus_1", "consecutive": 3, "reason": "First CN development close-minus-one slot, then earlier adjacent intervals from the same session"},
+    "us-daily": {"slot": "us_daily/1d/2026-01-22/session_close", "reason": "First registered Thursday with 60 preceding complete US weeks"},
+    "us-weekly": {"slot": "us_daily/1w/2026-01-23/week_close", "reason": "First completed weekly cutoff after the US daily comparison"},
+    "us-intraday": {"slot": "us_intraday/15m/2026-09-04/close_minus_1", "reason": "Previously registered normal US intraday volume-check slot"}
+  },
+  "natural_gap": {
+    "symbol": "NDX",
+    "timeframe": "15m",
+    "feed": "yahoo-index",
+    "root": ".cache/yahoo-test",
+    "snapshot_id": "9804a7a430d732efb2acfd482b2d94179c1056a4e4833a679a0e56402cc81717",
+    "missing_open": "2026-11-05T18:15:00+00:00",
+    "signal_open": "2026-11-05T19:00:00+00:00",
+    "reason": "Independent index outside the closed holdout cohort. Chosen from timestamp-only calendar reconciliation with at least 130 earlier bars and two observations after a scheduled missing bar. No synthetic removal."
+  }
+}

@@ -7,7 +7,7 @@ Index volume is not used as comparable evidence.
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from elliottwaver.config import DataConfig
@@ -23,6 +23,8 @@ from elliottwaver.util import digest
 _API = "https://query1.finance.yahoo.com/v8/finance/chart"
 _INTERVAL = {"1m": "1m", "5m": "5m", "15m": "15m", "30m": "30m", "60m": "60m", "1d": "1d"}
 _RANGE = {"1m": "7d", "5m": "60d", "15m": "60d", "30m": "60d", "60m": "60d", "1d": "2y"}
+PARSER_VERSION = "yahoo-chart-v1"
+DATED_INDEX_PARSER_VERSION = "yahoo-index-dated-daily-v1"
 
 
 class YahooIndexProvider:
@@ -38,11 +40,16 @@ class YahooIndexProvider:
             return instrument.provider_symbol
         return instrument.provider_symbol.replace(".", "-")
 
-    def _chart(self, ticker: str, interval: str) -> dict:
+    def _chart(self, ticker: str, interval: str, *, periods: tuple[int, int] | None = None) -> dict:
+        time_query = (
+            {"period1": periods[0], "period2": periods[1]}
+            if periods is not None
+            else {"range": _RANGE[interval]}
+        )
         payload = request_json(
             "GET",
             f"{_API}/{ticker}",
-            params={"interval": interval, "range": _RANGE[interval], "includePrePost": "false"},
+            params={"interval": interval, **time_query, "includePrePost": "false"},
             headers={"User-Agent": "Mozilla/5.0"},
             timeout=(10, self.config.request_timeout_seconds),
         )
@@ -54,9 +61,15 @@ class YahooIndexProvider:
             raise SourceError("YAHOO_CHART: empty result")
         return result
 
-    def _instrument_chart(self, instrument: Instrument, interval: str) -> dict:
+    def _instrument_chart(
+        self, instrument: Instrument, interval: str, *, periods: tuple[int, int] | None = None
+    ) -> dict:
         ticker = self._ticker(instrument)
-        result = self._chart(ticker, interval)
+        result = (
+            self._chart(ticker, interval, periods=periods)
+            if periods is not None
+            else self._chart(ticker, interval)
+        )
         symbol = (result.get("meta") or {}).get("symbol")
         if not isinstance(symbol, str) or symbol.upper() != ticker.upper():
             raise SourceError("ASSET_IDENTITY_MISMATCH: Yahoo chart lacks the requested symbol")
@@ -67,8 +80,10 @@ class YahooIndexProvider:
         instrument: Instrument,
         calendar,
         as_of: datetime,
+        *,
+        periods: tuple[int, int] | None = None,
     ) -> tuple[Bar, ...]:
-        result = self._instrument_chart(instrument, "1d")
+        result = self._instrument_chart(instrument, "1d", periods=periods)
         meta = result.get("meta") or {}
         zone = ZoneInfo(meta.get("exchangeTimezoneName", instrument.timezone))
         sessions = {session.date: session for session in calendar.sessions}
@@ -137,7 +152,16 @@ class YahooIndexProvider:
             end,
             self.config.delayed_access_buffer_minutes,
         )
-        daily = self._daily(instrument, calendar, as_of)
+        periods = None
+        if timeframe == "1d" and instrument.asset_type == "INDEX":
+            # Period 2 is exclusive. Use exchange-local midnights to honor
+            # the requested history across DST and avoid querying later days.
+            zone = ZoneInfo(instrument.timezone)
+            periods = (
+                int(datetime.combine(start, time.min, zone).timestamp()),
+                int(datetime.combine(target + timedelta(days=1), time.min, zone).timestamp()),
+            )
+        daily = self._daily(instrument, calendar, as_of, periods=periods)
         if timeframe == "1d":
             bars = tuple(
                 bar
@@ -157,6 +181,7 @@ class YahooIndexProvider:
                 timeframe="1d",
                 source_timeframe="1d",
                 expected=(),
+                requested_start=start if periods is not None else None,
             )
         result = self._instrument_chart(instrument, source_interval)
         meta = result.get("meta") or {}
@@ -260,6 +285,7 @@ class YahooIndexProvider:
         timeframe: str,
         source_timeframe: str,
         expected: tuple[datetime, ...],
+        requested_start: date | None = None,
     ) -> MarketDataBundle:
         return MarketDataBundle(
             instrument=instrument.model_copy(update={"identity_verified": True}),
@@ -279,18 +305,24 @@ class YahooIndexProvider:
                 price_coordinate_id=digest(
                     ["yahoo", self.feed, target, [bar.bar_id for bar in bars]]
                 ),
-                parser_version="yahoo-chart-v1",
+                parser_version=(
+                    DATED_INDEX_PARSER_VERSION if requested_start is not None else PARSER_VERSION
+                ),
                 source_timeframe=source_timeframe,
                 aggregation="none",
                 coverage_start=bars[0].session_date,
                 coverage_end=bars[-1].session_date,
-                coverage_reason="YAHOO_FREE_RANGE",
+                coverage_reason=(
+                    "YAHOO_DATED_DAILY_RANGE" if requested_start is not None else "YAHOO_FREE_RANGE"
+                ),
                 session_profile="us_index_rth"
                 if instrument.asset_type == "INDEX"
                 else "us_rth_open_aligned",
                 calendar_version=calendar.version,
                 fetched_at=datetime.now(UTC),
-                requested_start=bars[0].session_date,
+                requested_start=requested_start
+                if requested_start is not None
+                else bars[0].session_date,
                 requested_end=target,
                 amount_currency="USD",
                 volume_unit="index_volume" if instrument.asset_type == "INDEX" else "shares",

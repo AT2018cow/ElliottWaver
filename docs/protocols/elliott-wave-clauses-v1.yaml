@@ -1,0 +1,613 @@
+protocol_version: "1"
+market_scope: CASH_STOCK_INDEX
+initial_acceptance_state: NOT_RUN
+baseline_probes: B1–B15
+sources:
+  basis:
+    section: "第 1 章 Basic Tenets / Additional Terminology"
+    url: https://studylib.net/doc/28544323/elliott-wave-principle--key-to-market-behavior
+    disposition: "基本模式、作用方向、浪级和传统标识。按 2022 年第 12 版。"
+  ends:
+    section: "第 1 章 Orthodox Tops and Bottoms"
+    url: https://studylib.net/doc/28544323/elliott-wave-principle--key-to-market-behavior
+    disposition: "正统终点是数浪和比例锚，真实极值用于可观察的价格边界。"
+  motive:
+    section: "第 1 章 Motive Waves / Impulse，第 2 章规则汇总"
+    url: https://www.elliottwave.com/waveopedia/motive-waves/
+    disposition: "驱动浪共有边界及普通推动腿的语法，采用非杠杆现货指数口径。"
+  extension:
+    section: "第 1 章 Extension，第 2 章汇总"
+    url: https://www.elliottwave.com/waveopedia/extension/
+    disposition: "延长身份、分层和难分组的解释。同级三延长限制按第 12 版汇总。"
+  truncation:
+    section: "第 1 章 Truncation，第 2 章汇总"
+    url: https://www.elliottwave.com/waveopedia/truncation/
+    disposition: "先证明完整末腿，再报告截短。"
+  diagonal:
+    section: "第 1 章 Ending Diagonal / Leading Diagonal，第 2 章汇总"
+    url: https://www.elliottwave.com/waveopedia/elliott-wave-pattern-diagonals/
+    disposition: "角色、轨道、长短、细分及罕见例外。早期汇总的重叠硬规则按第 12 版降为指引。"
+  zigzag:
+    section: "第 1 章 Zigzag，第 2 章汇总"
+    url: https://www.elliottwave.com/waveopedia/zigzags/
+    disposition: "单、多重锯齿，B 的边界、A/C 的细分；C 推进为常见特征。"
+  flat:
+    section: "第 1 章 Flat，第 2 章汇总"
+    url: https://www.elliottwave.com/waveopedia/flats/
+    disposition: "3-3-5、B 的 90% 硬下限及第 12 版的亚型命名。"
+  triangle:
+    section: "第 1 章 Triangle，第 2 章汇总"
+    url: https://www.elliottwave.com/waveopedia/triangles/
+    disposition: "三类轨道、同向边界、复杂腿、最后作用浪位置以及后续短推。"
+  combination:
+    section: "第 1 章 Combination，第 2 章汇总"
+    url: https://www.elliottwave.com/waveopedia/combinations/
+    disposition: "W/Y/Z 和反向 X 的层级语法，横向与幅度不足的解释，三平台的罕见三重三浪。"
+  terminology:
+    section: "第 1 章 Additional Terminology / Erroneous Concepts and Patterns，术语表"
+    url: https://studylib.net/doc/28544323/elliott-wave-principle--key-to-market-behavior
+    disposition: "用途词和弃用概念的手册/细节简报映射。弃用概念不扩展语法。"
+  alternation:
+    section: "第 2 章 Alternation"
+    url: https://www.elliottwave.com/waveopedia/alternation/
+    disposition: "波形、耗时、深浅及复杂程度的比较。"
+  context_targets:
+    section: "第 2 章 Depth of Corrective Waves / Behavior Following Fifth Wave Extensions"
+    url: https://studylib.net/doc/28544323/elliott-wave-principle--key-to-market-behavior
+    disposition: "按同棵树提取较低浪级的回撤参照。"
+  equality:
+    section: "第 2 章 Wave Equality"
+    url: https://www.elliottwave.com/waveopedia/equality/
+    disposition: "同级非延长作用浪的幅度和时间比较。"
+  chart:
+    section: "第 2 章 Charting the Waves / Scale / The Right Look"
+    url: https://studylib.net/doc/28544323/elliott-wave-principle--key-to-market-behavior
+    disposition: "实际成交抽样、价格轴和可解释外观。"
+  channel:
+    section: "第 2 章 Channeling / Throw-over"
+    url: https://www.elliottwave.com/waveopedia/channeling/
+    disposition: "通道及越轨观察，适用情况和反例均须可复算。"
+  personality:
+    section: "第 2 章 Volume / Wave Personality"
+    url: https://www.elliottwave.com/waveopedia/wave-personality/
+    disposition: "量、广度、动量及可人工判断的浪位背景。"
+  practice:
+    section: "第 2 章 Learning the Basics / Practical Application，第 8 章与附录"
+    url: https://studylib.net/doc/28544323/elliott-wave-principle--key-to-market-behavior
+    disposition: "选择阶段、主备与区分条件；历史预测及后见的案例保留为实例。"
+  mathematics:
+    section: "第 3 章 Historical and Mathematical Background"
+    url: https://studylib.net/doc/28544323/elliott-wave-principle--key-to-market-behavior
+    disposition: "简单循环的分层计数和比例常数纳入。数学生长史、黄金矩形和类似形状为背景。"
+  ratios:
+    section: "第 4 章 Ratio Analysis / Retracements / Multiples / Multiple Wave Relationships"
+    url: https://www.elliottwave.com/waveopedia/fibonacci-relationships/
+    disposition: "各种波形的比率按浪位、起点和单位应用。"
+  timing:
+    section: "第 4 章 Fibonacci Time Sequences / Benner’s Theory"
+    url: https://studylib.net/doc/28544323/elliott-wave-principle--key-to-market-behavior
+    disposition: "从可证波形量时间。Benner 周期属另一个模型。"
+  markets:
+    section: "第 5 章 Long Term Waves，第 6 章 Stocks and Commodities，第 7 章 Other Approaches"
+    url: https://studylib.net/doc/28544323/elliott-wave-principle--key-to-market-behavior
+    disposition: "长期观察和股票指数读图可复用，历史级别标签、杠杆/商品特例和其他流派不作为现货指数的硬规则。"
+  project:
+    section: "引擎和验收约定"
+    path: docs/protocols/elliott-wave-engine-contract.md
+    disposition: "报价边界、身份、时序与选择按方案实施；具有工程口径的阈值单列。"
+  preface:
+    section: "出版序、致谢、作者说明和后记"
+    url: https://store.elliottwave.com/?itemid=180146
+    disposition: "历史与版本说明，作为范围出处，无新增计算规则。"
+  elliott_1938:
+    section: "R. N. Elliott, The Wave Principle (1938), Triangles"
+    url: https://rebelrd.com/wp-content/uploads/2023/04/Graphics-from-The-Elliott-Wave-Principle.pdf
+    disposition: "核对原书影印的末端楔形位置。引导型归后继作者补充。"
+  elliott_1946:
+    section: "R. N. Elliott, Nature’s Law (1946), 目录及书目页"
+    url: https://www.cosmoeconomics.com/EZ/ice/ice/SamplePages/sb_6_elliot_collected-work.pdf
+    disposition: "卷首可校验年代和章节位置。旧分类的取舍依第 12 版对 Elliott 的讨论。"
+historical_differences:
+  - topic: "阻挡三角形平边"
+    earlier: "Elliott 的原口径容许出现在两侧。"
+    selected: "按第 12 版选择接下来会突破的一侧。近似报价容差是工程设置。"
+    target: C06
+  - topic: "引导楔形"
+    earlier: "Elliott 的早期分类未列入这一类型。"
+    selected: "采用第 12 版的角色与整体细分。"
+    target: M07
+  - topic: "浪 4 重叠与楔形腿长"
+    earlier: "EWI 2005 汇总将终点重叠和浪 3 对浪 1 的常见大小列成硬条件。"
+    selected: "第 12 版列为指引。浪 3 不可独为最短仍是驱动浪硬约束。"
+    target: M09
+  - topic: "不规则二型与双重回撤"
+    earlier: "早年描述曾用于特定划分。"
+    selected: "按《Erroneous Concepts and Patterns》回归到有证据的通用语法。"
+    target: F08
+groups:
+  F01:
+    batch: T1
+    refs: [basis, motive]
+    routes: [engine/templates.py, schemas/wave.py]
+    scope: 所有父腿
+    assertions:
+      roles: [form, any, "由相对父方向判断作用或反作用", "上涨平台 A 作用但为三浪", "看见同向不得直接设为驱动"]
+      mode: [form, proven, "驱动与调整由内部分浪分别证明", "锯齿 C 作用且是驱动", "三角形 C 作用且是调整"]
+  F02:
+    batch: T1
+    refs: [basis, mathematics, combination]
+    routes: [engine/hierarchical.py, schemas/wave.py]
+    scope: 相邻浪级
+    assertions:
+      cycle: [form, proven, "简单循环可展开为 5 加 3", "子层展开有 21 加 13 条细分且端点相接", "只有正确段数却无细分证明不确证"]
+      composition: [form, proven, "子节点左右与其父腿共用相应端点", "父 C 结束即下一段起点", "用不同极值拼接的节点不得证明同一腿"]
+  F03:
+    batch: T1
+    refs: [basis, markets]
+    routes: [engine/degree.py, engine/parents.py]
+    scope: 跨周期及同周期父级
+    assertions:
+      names: [form, any, "经典 9 级有序及各自标识", "绝对级别未知仍可展示相对层次", "短窗不得因跨度断言为世纪级"]
+      relative: [form, proven, "结构和相对级别先于跨度估计", "同属 Minor 的 20 栏子段和 45 栏父段可精确关联", "时间包含且端点错位只能给暂定背景"]
+  F04:
+    batch: T1
+    refs: [ends, flat, truncation]
+    routes: [engine/matcher.py, engine/rules.py, engine/hierarchical.py]
+    scope: 可有内部极值的父腿
+    assertions:
+      discovery: [form, provisional, "可用已确认的细尺度端点", "B14 在 152 之外保留已见的 150", "150 尚无确认栏时不得当作已证"]
+      extrema: [form, proven, "证实内部原因才接受越包络", "B8 的 152 是内部 B，C=137 为终点", "119 影线触发浪 4 硬失效"]
+  F05:
+    batch: T1
+    refs: [basis, project]
+    routes: [engine/zigzag.py, engine/hierarchical.py]
+    scope: 端点与必要证据
+    assertions:
+      stages: [engineering, any, "阶段、确认、缺证及预算独立", "标出未到阶段或数据未到", "端点齐备而必要子证不足不能返回已证"]
+      time: [engineering, issued, "每个确认栏的当时可用时间不晚于发行", "迟到后才更新", "冻结的旧发行不随未来输入回写"]
+      ambiguity: [engineering, any, "未知同根先后不得视为已证", "同根双触线显示歧义", "只有 OHLC 时不得伪造先到次序"]
+  F06:
+    batch: T5
+    refs: [practice, project]
+    routes: [brief.py, history.py]
+    scope: 主备与跟踪
+    assertions:
+      alternatives: [form, issued, "合法不同分组可以并列", "同一 150/140/152 可保留延长和平台 B 两解释", "不能用一支的条件使另一支失效"]
+      change: [engineering, issued, "相同身份补证与数法切换分开", "未确认末端继续时更新状态", "已证父角色或分组被推翻须明确换浪"]
+  F07:
+    batch: T1
+    refs: [chart, markets]
+    routes: [schemas/market.py, service.py, engine/timeframe_link.py]
+    scope: 行情观测质量
+    assertions:
+      real_wick: [form, any, "只有真实可核验 OHLC 支持影线断言", "官方原始核证区间可输出影线证据", "仅收盘或非同时的成分极值不能证明真实影线"]
+      scale: [guide, any, "改变周期明确同步范围及用途", "快市细看和长窗压缩给不同说明", "未闭合周线不能作完成父腿"]
+  F08:
+    batch: T5
+    refs: [terminology, practice, elliott_1946]
+    routes: [visualization/brief_text.py, engine/templates.py]
+    scope: 命名与人工解释
+    assertions:
+      optional_terms: [qualitative, issued, "有明确大级别上下文才说明传统用途词", "可证长期进展时给数字标签用途", "无大级证据不推称内部下跌是长期熊市"]
+      discarded: [form, any, "已弃术语不新增浪型", "细节提示 irregular type 2 的标准替代", "相似图形不能凭旧术语通过硬规则"]
+  M01:
+    batch: T2
+    refs: [motive, diagonal, project]
+    routes: [engine/rules.py, engine/projector.py]
+    scope: 驱动浪，共同及现货推动特有边界
+    assertions:
+      wave2: [hard, any, "min(q[w2]) > q0", "q0=100，回撤低点 100.01 通过", "100.00 或以下失效，镜像同验"]
+      wave3: [hard, complete, "q3 > q1", "q1=120，q3=120.01", "相等仍未推进；发展中保持待定"]
+      wave4: [hard, any, "min(q[w4]) > q2", "q2=110，低点 110.01", "110.00 为完全回撤"]
+      cash_overlap: [hard, any, "普通推动 min(q[w4]) > q1", "q1=120，低点 120.01", "120.00 和 119.99 都失效；不能套到楔形"]
+  M02:
+    batch: T2
+    refs: [motive, project]
+    routes: [engine/rules.py, engine/projector.py, evaluation/decisions.py]
+    scope: 驱动 1/3/5 长度
+    assertions:
+      pct: [hard, complete, "r3 >= min(r1,r5)，r 各按本腿起价除", "100→120=20%；110→132=20%；125→151=20.8%，通过", "100→122、116→138、130→160，点数相同的前两腿中第 3 腿的百分比更短"]
+      cap: [hard, provisional, "P4 × P3 / P2 为精确可达等长价", "P2=125、P3=150、P4=140，帽价 168 触及合法", "168.01 越界，失效与报告及核销比较符一致"]
+  M03:
+    batch: T2
+    refs: [motive, diagonal]
+    routes: [engine/templates.py, engine/hierarchical.py]
+    scope: 普通推动的子腿
+    assertions:
+      sequence: [hard, proven, "驱动/调整交错为 5-3-5-3-5", "第 1 或 5 腿可见允许的楔形", "第 3 腿不允许楔形"]
+  M04:
+    batch: T2
+    refs: [extension]
+    routes: [engine/hierarchical.py, engine/scorer.py]
+    scope: 推动 1/3/5
+    assertions:
+      identity: [form, proven, "每一可能延长腿都有其局部分浪证据", "分别植入 1、3、5 的内层五浪", "幅度比 1.618 且没有内层证据只能提供倾向"]
+  M05:
+    batch: T2
+    refs: [extension]
+    routes: [engine/hierarchical.py]
+    scope: 多层驱动
+    assertions:
+      nesting: [form, proven, "延长可以再次延长", "9、13、17 段保留可证的内外括号", "同一组九段具有多解时不得冒认唯一延长位置"]
+      frequency: [guide, any, "通常一腿延长", "一腿的解释通常有支持", "两腿延长本身并不非法"]
+  M06:
+    batch: T2
+    refs: [truncation, motive]
+    routes: [engine/rules.py, engine/hierarchical.py]
+    scope: 普通推动第五腿
+    assertions:
+      truncated: [form, proven, "第五腿没越过第三终点并满足其驱动细分", "B5 按完整内五提供截短分支", "末腿尚未形成或观测影线已越第三终点不能证为截短"]
+      same_path: [engineering, any, "根与递归共用截短判定", "同一点列根和局部证据相同时有同样许可", "不能仅在顶层放行"]
+  M07:
+    batch: T2
+    refs: [diagonal, practice, elliott_1938]
+    routes: [engine/templates.py, engine/parents.py]
+    scope: 楔形在父结构里的位置
+    assertions:
+      leading: [hard, proven, "引导只作推动 1 或锯齿 A", "B13 以 A 为父位可见引导", "推动 3 与平台 A 不行"]
+      ending: [hard, proven, "终结只作推动 5 或锯齿/平台 C", "组合最后作用段里的 C 可", "组合较早组件的 C 不可取终结解释"]
+      unknown: [form, provisional, "父证缺少先给几何", "位置未定可显示收缩形态", "父角色不可以单由轨宽定名"]
+  M08:
+    batch: T2
+    refs: [diagonal]
+    routes: [engine/rules.py]
+    scope: 楔形轨道和腿长
+    assertions:
+      contracting: [hard, complete, "同坐标轨宽缩小，L4<L2 且 L5<L3", "B9 第二例 L4=24 < 34、L5=29 < 47", "轨道交叉或 L4>=L2 不确证收缩"]
+      expanding: [hard, complete, "同坐标轨宽增大，L4>L2 且 L5>L3", "B1 满足 35>18 及 52>42", "任一长短未符合不能确证扩张"]
+      wave3: [guide, any, "L3 对 L1 的常见方向为支持强度", "收缩的 L3 常较短", "B9 的 47>44 不直接淘汰"]
+  M09:
+    batch: T2
+    refs: [diagonal, motive]
+    routes: [engine/rules.py, engine/scorer.py]
+    scope: 楔形重叠
+    assertions:
+      overlap: [guide, complete, "分别记录第 4 浪终点与影线相对于第 1 浪", "在区间内或只有影线触线分别标示", "B9 无重叠仍可满足收缩规则"]
+  M10:
+    batch: T2
+    refs: [diagonal]
+    routes: [engine/templates.py, engine/hierarchical.py]
+    scope: 楔形细分
+    assertions:
+      ending: [hard, proven, "终结五腿都为锯齿", "五个已证锯齿允许", "任一腿以平台代替即不证明"]
+      leading: [form, proven, "2/4 为锯齿，作用腿整组 3 或整组 5", "33333 与 53535 均有夹具", "混合不视为已证某个经典整组"]
+  M11:
+    batch: T2
+    refs: [diagonal, truncation]
+    routes: [engine/rules.py, engine/hierarchical.py]
+    scope: 楔形第五腿
+    assertions:
+      rare_ending: [form, proven, "收缩终结短结束用已证的锯齿", "B2 的 165.99 有足够内部证据时保留", "无子证不确证"]
+      progress: [hard, complete, "引导或扩散的 q5 > q3", "166.01 越过 166", "恰到或差一档都不通过"]
+  M12:
+    batch: T2
+    refs: [extension, motive]
+    routes: [engine/hierarchical.py]
+    scope: 同级单个推动
+    assertions:
+      limit: [hard, proven, "延长标签在 1/3/5 同级合计 <=2", "3/5 两个延长以及其中一个内层再延长可并存", "不允许三个同级作用腿都标延长"]
+  C01:
+    batch: T3
+    refs: [zigzag, basis]
+    routes: [engine/templates.py, engine/hierarchical.py]
+    scope: 单锯齿 ABC
+    assertions:
+      sequence: [hard, proven, "A、C 均为驱动，B 为调整", "允许 A 引导、C 终结，B 用已证调整", "逆大势只出现五浪 A 仍不能结束完整调整"]
+  C02:
+    batch: T3
+    refs: [zigzag, project]
+    routes: [engine/rules.py, engine/projector.py]
+    scope: 锯齿的 B 与 C
+    assertions:
+      b_floor: [hard, any, "min(q[B]) >= q0", "B10 以 100 触到 100 可保留", "B 内原始影线达到 99.99 即失效"]
+      c_progress: [guide, complete, "qC > qA 是常见推进", "B10 的 119 或等于 120 若有 5-3-5 可留短 C", "仅凭端点不能确证罕见短 C"]
+      distinction: [form, proven, "短 C 不等于 C 内第五腿截短", "C 止于 119 但其内第五仍创新高", "不能自动生成内部截短标签"]
+  C03:
+    batch: T3
+    refs: [flat, project]
+    routes: [engine/rules.py, engine/templates.py]
+    scope: 平台 ABC
+    assertions:
+      sequence: [hard, proven, "3-3-5 且 A 不为三角形", "A、B 为允许的调整，C 终结楔形具证", "第 A 腿为孤立三角形不行"]
+      b_floor: [hard, complete, "rB >= 0.90", "A=40，B=36 恰 90% 合法", "A=40，B=35.99 不合格，未结束的 B 保持待定"]
+      near: [guide, any, "abs(qC-qA)/A 记录接近程度", "32.5% 偏离单列", "25% 提示带不可作硬过滤"]
+  C04:
+    batch: T3
+    refs: [flat]
+    routes: [engine/rules.py]
+    scope: 平台扩散与普通形态
+    assertions:
+      expanded: [form, complete, "rB>1.05 且 qC>qA 标扩散轮廓", "100,140,97.99,141 的 rB=1.05025", "100,140,98,141 恰 1.05 不标扩散"]
+      regular: [form, proven, "优先判两种特殊形态，C 接近仅支持普通", "B 回撤九成且 C 到 A，可有普通平台", "远离 A 的有效结构保留普通证据薄弱或亚型未定"]
+  C05:
+    batch: T3
+    refs: [flat]
+    routes: [engine/rules.py, engine/hierarchical.py]
+    scope: 顺势平台
+    assertions:
+      running: [form, proven, "rB>1 且 qC<=qA，具备相应细分", "100,140,99.99,140 可进入顺势分支", "B 恰 100% 不能标顺势"]
+      omission: [guide, complete, "幅度不足旧 10% 仍可满足结构", "100,140,98,127 在完整细分后可保留", "反向证据差只劝谨慎，不增加典型性淘汰"]
+  C06:
+    batch: T3
+    refs: [triangle, project]
+    routes: [engine/rules.py]
+    scope: 三角形的收敛、扩散和阻挡
+    assertions:
+      rails: [form, complete, "同坐标比较 A–C 和 B–D 的有效轨宽", "非交叉缩窄为收敛，变宽为扩散", "平行或已交叉不证实几何"]
+      barrier: [form, complete, "水平 B–D 位于下一浪的突破侧", "差一个有效 tick 的 B–D 仍可记近水平", "A–C 水平不能替正确的阻挡边"]
+  C07:
+    batch: T3
+    refs: [triangle]
+    routes: [engine/rules.py, schemas/wave.py]
+    scope: 顺势三角形
+    assertions:
+      running: [form, complete, "qB<q0 与收敛/阻挡几何分开", "保留顺势收敛与普通收敛", "B 创新高不等于扩散形状"]
+  C08:
+    batch: T3
+    refs: [triangle]
+    routes: [engine/rules.py]
+    scope: 收敛/阻挡 C、D、E 及所有形状 E 净回撤
+    assertions:
+      leg_c: [hard, any, "收敛 max(q[C])<=qA", "C 恰到 A 仅触及", "越一档拒绝该收敛解释"]
+      leg_d: [hard, any, "收敛 min(q[D])>=qB，阻挡按其 tick 容差", "D 恰到 B 允许比较阻挡", "越过允许域则拒收敛"]
+      leg_e: [hard, any, "收敛 max(q[E])<=qC", "B12 中轨值 122，E=124 或 126 均未超过 C", "E=126.01 超 C"]
+      net: [hard, complete, "qE>q0", "正常和 B 越过起点均须结束后净回撤", "E 等于起点无净回撤"]
+  C09:
+    batch: T3
+    refs: [triangle]
+    routes: [engine/templates.py, engine/hierarchical.py]
+    scope: 三角形的五个子浪
+    assertions:
+      count: [hard, proven, "至少四个锯齿族且最多一个复杂子浪", "一条多重锯齿和其余四单锯齿", "五腿中两条复杂或一条平台不通过"]
+      nested: [form, proven, "收敛外层可有一个有证据的内层三角形", "对 C/D/E 分别展开并读九段", "阻挡/扩散外层未见嵌套不标已证"]
+  C10:
+    batch: T3
+    refs: [triangle, combination]
+    routes: [engine/templates.py, engine/parents.py]
+    scope: 三角形的父位
+    assertions:
+      ordinary: [hard, proven, "只在推动 4、ABC B、最后 X 或横向末组件", "复杂的推动 2 可把三角形放在组合末段", "推动 2 整体不能确证独立三角形"]
+  C11:
+    batch: T3
+    refs: [zigzag, combination]
+    routes: [engine/templates.py, engine/matcher.py, engine/hierarchical.py]
+    scope: 定向二/三重锯齿
+    assertions:
+      components: [hard, proven, "W/Y/Z 为 2 或 3 个单锯齿，X 反向且为调整", "三重锯齿可见独立 X1/X2", "平台不能替任一作用组件"]
+      stages: [form, any, "后加 X2 和 Z 各有发展状态", "前缀同时支持已结束二重与继续三重", "无 Z 完成证据不得称完成三重"]
+  C12:
+    batch: T3
+    refs: [zigzag, combination, project]
+    routes: [engine/rules.py, engine/projector.py]
+    scope: 多重锯齿的组级端点
+    assertions:
+      x_depth: [guide, complete, "X 深浅不作 50% 强制过滤", "B3 的 20% 分支有合规子证可过", "缺失子证仍不得确证"]
+      origin: [guide, any, "比较 X 对 W 起点但不设组级硬界", "X 恰到起点不会只因此拒绝", "X 若同时承担父锯齿 B，仍受父 B 边界"]
+      progress: [guide, any, "后续作用段未越前段不作组级失效", "完成 Y 但未越 W 可标弱推进", "投射不能暗中重加该组级失效"]
+  C13:
+    batch: T3
+    refs: [combination]
+    routes: [engine/templates.py, engine/hierarchical.py]
+    scope: 横向双重/三重三浪
+    assertions:
+      double: [hard, proven, "合法 W/Y 对为 ZF、FZ、FF、ZT、FT", "每种配都有合规 X 的独立样本", "ZZ 属定向组；首组件不能为 T"]
+      triple: [hard, proven, "可确证的三重三浪为三个平台", "F-X-F-X-F", "平台、锯齿、三角形序列不确证为三重三浪"]
+      rarity: [form, proven, "扩散三角形作为作用组件未有经典证据", "普通收敛可作已证末段", "扩散仅保留未证实线索"]
+  C14:
+    batch: T3
+    refs: [combination, diagonal, triangle]
+    routes: [engine/templates.py, engine/timeframe_link.py, schemas/wave.py]
+    scope: 组件的位置及祖先语法
+    assertions:
+      final_x: [hard, proven, "X1/X2 的身份独立，三角形只作最后一个 X", "双重的 X1 可为 T", "三重的 X1 不可为 T，X2 可"]
+      final_c: [hard, proven, "终结楔形只可在末组件 C", "Z.C 的终结允许", "W.C 或 Y.C 中间组件不允许"]
+  C15:
+    batch: T3
+    refs: [triangle]
+    routes: [engine/rules.py]
+    scope: 扩散三角形
+    assertions:
+      b_ratio: [hard, any, "1.00 <= L_B/L_A <= 1.50", "100,120,90,128,84,132 算出 30/20", "B 改 89.99 则越界"]
+      c_ratio: [hard, any, "1.00 <= L_C/L_B <= 1.50", "100,120,96,132,91,138 算出 36/24", "C 改 132.01 则越界"]
+      d_ratio: [hard, any, "1.00 <= L_D/L_C <= 1.50", "100,120,96,126,81,133 算出 45/30", "D 改 80.99 则越界"]
+      c_progress: [hard, complete, "qC>qA", "按同向 C 越 A", "C 与 A 等价虽可满足比例但不扩散"]
+      d_progress: [hard, complete, "qD<qB", "按同向 D 越 B", "D 与 B 等价不扩散"]
+      e_progress: [hard, complete, "qE>qC", "E 越 C 同时仍有净回撤", "E 持平 C 不确认为扩散"]
+      typical: [guide, any, "B/C/D 的 1.05–1.25 为常见比例", "1.20 得到形态支持", "1.40 无该支持仍可合法"]
+  G01:
+    batch: T4
+    refs: [alternation, ends]
+    routes: [engine/scorer.py]
+    scope: 普通推动的浪 2/4
+    assertions:
+      alternation: [guide, any, "比较尖锐/横向、深度、持续、复杂度与新极值", "锯齿浪 2 与横向浪 4 分别计量", "同型仍合法；楔形 2/4 同为锯齿不罚"]
+  G02:
+    batch: T4
+    refs: [alternation, flat]
+    routes: [engine/scorer.py]
+    scope: 调整 A/B/C
+    assertions:
+      internals: [guide, any, "比较 A/B 形状或复杂度及 C 的条件解释", "相同端点但子型不同会改变证据", "只有端点时缺相应证据"]
+  G03:
+    batch: T4
+    refs: [equality, extension]
+    routes: [engine/scorer.py, engine/projector.py]
+    scope: 同级非延长驱动浪
+    assertions:
+      length: [guide, any, "比较 1 或 .618 的关系以及可比用时", "100→120 参照，从 150 投射点数和百分比分别 170、180", "不允许按结果挑轴冒充独立依据"]
+  G04:
+    batch: T4
+    refs: [ratios, ends]
+    routes: [engine/projector.py, engine/scorer.py]
+    scope: 条件目标
+    assertions:
+      anchors: [guide, any, "用同级正统锚，明确起点、比率、量纲", "向下对 20 点的 .618 投射时减少 12.36", "内部极值不同不能偷偷替正统点"]
+      independence: [engineering, issued, "同一假设的派生量合并", "同一组两公式在同一价只算一个来源", "互斥数浪的价位重合不算同树汇合"]
+  G05:
+    batch: T4
+    refs: [context_targets, ends]
+    routes: [engine/projector.py]
+    scope: 回撤参考
+    assertions:
+      fourth: [guide, proven, "同父级较低一级第 4 浪范围或终点", "浪 4 也可观察浪 3 内的浪 4", "标错级或无证不能出这一目标"]
+  G06:
+    batch: T4
+    refs: [context_targets, extension, diagonal]
+    routes: [engine/projector.py]
+    scope: 延长第五、终结和引导
+    assertions:
+      previous2: [guide, proven, "上涨延长第 5 浪后观察其内部 2 的低位", "区分只结束 A 与整段结束", "无该延长分浪不给价"]
+      diagonals: [guide, proven, "引导后的深回撤与终结后的起点区域分开", "后者引用楔形起点，前者可给 .786", "未确定角色不能选单一目标"]
+  G07:
+    batch: T4
+    refs: [channel]
+    routes: [engine/projector.py]
+    scope: 推动通道
+    assertions:
+      early: [guide, proven, "1–3 经 2 的平行线", "栏 1/3 价 110/130，经栏 2 价 105，栏 4 价 125", "浪 3 未确认时无该通道"]
+      redraw: [guide, proven, "2–4 经 3 或经 1 的平行线", "第四终点确认后生成新锚", "旧简报保留旧轨"]
+  G08:
+    batch: T4
+    refs: [channel, chart, zigzag]
+    routes: [engine/projector.py, visualization/chart_builder.py]
+    scope: 调整及不同轴
+    assertions:
+      zigzag: [guide, proven, "0–B 的平行线经 A", "明确相同横坐标的轴及其单位", "只一根边不输出轨宽"]
+      semilog: [guide, any, "斜率在选定轴上计算，最终价格回原轴", "两锚间中点的对数轴为几何均值", "线性算出的近似不得标对数结果"]
+  G09:
+    batch: T4
+    refs: [channel, diagonal, personality]
+    routes: [engine/projector.py, outlook.py]
+    scope: 越轨
+    assertions:
+      sequence: [guide, any, "接近、跨越、收回、确认各有时间", "越线收回后才形成可解释的回归证据", "OHLC 同根的极值不能给斜轨准确交叉瞬间"]
+  G10:
+    batch: T4
+    refs: [triangle, project]
+    routes: [engine/projector.py, outlook.py]
+    scope: 父推动 4 的已证三角形
+    assertions:
+      thrust: [guide, proven, "E 加父方向乘 A–E 最宽价格跨度", "E=110、跨度=20，上行参考 130", "未知父位不输出单向短推"]
+      beyond: [guide, any, "B–D 突破为条件且可继续延长", "超正常短推可保留延长解释", "不能只因到目标就判反转"]
+  G11:
+    batch: T4
+    refs: [timing, triangle]
+    routes: [engine/projector.py, data/calendar.py]
+    scope: 时间观察
+    assertions:
+      counting: [guide, proven, "从正统端点数 5/8/13/21 交易栏或会话并明确量纲", "周一休市时周五后两会话为周三", "两个日历日是周日；不能混轴"]
+      timing: [guide, issued, "耗时比和轨交点为条件提示", "与价格证据合并且记录启用时间", "已结束的时间窗不再当预报"]
+  G12:
+    batch: T4
+    refs: [personality, chart]
+    routes: [engine/scorer.py, visualization/brief_text.py]
+    scope: 浪位特征
+    assertions:
+      evidence: [qualitative, issued, "按 1–5 与 ABC/三角形展示可测量的价、量、广度和动量", "浪 3 加速与浪 5 背离提供不同说明", "无情绪源就保留人工说明，不能暗设观测值"]
+  G13:
+    batch: T4
+    refs: [personality, channel]
+    routes: [engine/indicators.py, engine/scorer.py]
+    scope: 指数量的可比性
+    assertions:
+      observed: [guide, any, "仅比较同单位同截止等长交易区间", "较小级别的浪 5 对 3 与 Primary 以上分开", "无原生量/可靠代理标不可用，不将缺项记成 0"]
+      proxy: [engineering, any, "用成分代理须有当时的成分身份和可得性", "有可靠版本的广度可以参与证据", "事后成分不能回填历史"]
+  G14:
+    batch: T4
+    refs: [chart, alternation]
+    routes: [engine/scorer.py]
+    scope: 形状与替代解释
+    assertions:
+      proportionality: [qualitative, issued, "保存同级幅度、时长及外观可解释性", "同一输入改变指导权重可比较主备", "弱外观不能否定硬规则通过的分支"]
+  G15:
+    batch: T4
+    refs: [personality, motive]
+    routes: [engine/scorer.py]
+    scope: 驱动的速度变化
+    assertions:
+      slopes: [guide, any, "等长栏区间对比浪 3 中部和浪 1 初段", "加速和早期启动强分别给证据", "样本短或未来不可用保持未知"]
+  G16:
+    batch: T4
+    refs: [diagonal, zigzag, ratios]
+    routes: [engine/scorer.py, engine/projector.py]
+    scope: 按形态的回撤分支
+    assertions:
+      diagonal: [guide, any, "楔形 2/4 倾向 .66–.81，引导后的锯齿可看 .786", "相同回撤数据在已证位置更合适", "不匹配比率也可通过硬规则"]
+      zigzag_b: [guide, any, "B 是普通三角形、顺势三角形或锯齿时采用不同范围", "0.35 可支持顺势三角形 B", "仍待定子型只给通用区间"]
+  G17:
+    batch: T4
+    refs: [ratios, equality, ends]
+    routes: [engine/projector.py]
+    scope: 角色特化水平和汇合
+    assertions:
+      multiples: [guide, proven, "平台 B/C、三角形同向腿、组合与推动数法各有自己的比率", "1.618A 的长度与从 A 末端加 .618A 的偏移各有独立锚", "目标重合不能重复计数同一源"]
+      golden: [guide, proven, "后段比例 f 时 T=(H-fO)/(1-f)", "O=100、H=130、f=.382 得 148.543689", "完成端截断到硬边界外须省略"]
+      compatible: [guide, proven, "多级汇合要求同一可并存父链", "有独立锚两证且可互相包含才计两项", "互斥父链不可合并"]
+  X01:
+    batch: T1
+    refs: [project]
+    routes: [engine/matcher.py, engine/hierarchical.py, engine/timeframe_link.py, engine/intraday_link.py]
+    scope: 共用判断与上下文
+    assertions:
+      parity: [engineering, any, "匹配输入及角色等价时规则和证据等价", "同一截短形态在根与子区间一致", "不同截断或坐标必须给具体原因"]
+      parents: [engineering, any, "保留多父候选，按每个实际角色验证", "B13 的 A 和 C 均可查证", "同跨度或单一父角色不能提前排除他者"]
+  X02:
+    batch: T1
+    refs: [project]
+    routes: [engine/matcher.py, engine/hierarchical.py, evaluation/theory_grid.py]
+    scope: 有限域搜索
+    assertions:
+      enumeration: [engineering, any, "相同有限域与独立枚举无漏无重", "大预算逐排列结果一致", "预算耗尽时报告未遍历域"]
+      cache: [engineering, any, "预算截断与完整证明缓存不得混合", "调大预算可以证明此前受限的候选", "改变父位与输入不命中旧证明"]
+  X03:
+    batch: T1
+    refs: [project]
+    routes: [service.py, data/periods.py, evaluation/decisions.py]
+    scope: 发行时点
+    assertions:
+      prefix: [engineering, any, "同源截断与物理前缀的当时判断一致", "逐根回放逐一复现", "迟到历史数据不能提前用于旧结果"]
+      interval: [engineering, any, "不可用更新栏替换旧决策格", "同一可见时刻保留各格原信号身份", "跨源价格未知或缺口单独报告"]
+  X04:
+    batch: T5
+    refs: [project]
+    routes: [brief.py, history.py]
+    scope: 历史差异与主备
+    assertions:
+      identity: [engineering, issued, "端点、结构、发行三种身份独立", "仅分数改变或末端暂定更新可比较", "结构替换或版本改变不称普通补证"]
+  X05:
+    batch: T5
+    refs: [project]
+    routes: [cli/main.py, visualization/brief_formatter.py]
+    scope: 日用与解释
+    assertions:
+      daily: [engineering, issued, "正常时钟下仅指数代码可用", "正常盘中有日线及盘中报告，盘外日线周线", "盘中源失败仍保有已完成日线"]
+      outputs: [engineering, issued, "终端、归档和图有同一解释与证据", "关键价位、状态和缺少层级一致", "不可由渲染器自行推断不同亚型"]
+  X06:
+    batch: T5
+    refs: [project]
+    routes: [evaluation/features.py, forecast.py, visualization/brief_formatter.py]
+    scope: 版本及特征
+    assertions:
+      hashes: [engineering, issued, "规则、计算、报告及特征有身份", "旧报告按原版本验证后可读", "不适用模型保留结构输出但不输出批准概率"]
+  X07:
+    batch: T6
+    refs: [project, practice]
+    routes: [evaluation/theory_grid.py]
+    scope: 来源与实现的双向审计
+    assertions:
+      coverage: [engineering, issued, "全部适用原子断言与正式路径、独立证据互相引用", "阶段完成具有逐条状态", "无来源的淘汰与未验收项不能计为完成"]
+  X08:
+    batch: T5
+    refs: [project]
+    routes: [index_guidance.py, index_intraday.py, history.py]
+    scope: 在途预案
+    assertions:
+      continuity: [engineering, issued, "先以旧条件观察到当时证据，再按旧计划状态处理", "已触发沿旧窗口和条件，仍等待至多一次政策取消", "不可用新版条件回写旧触发/旧回执"]
+  X09:
+    batch: T5
+    refs: [project]
+    routes: [engine/projector.py, outlook.py, evaluation/decisions.py]
+    scope: 条件角色与完整评估
+    assertions:
+      typed_conditions: [engineering, issued, "观察位、确认、失效、阶段退出分别可核销", "同根冲突保持次序未知并给冻结条件", "不能靠文字子串决定语义"]
+      denominators: [engineering, issued, "公布真实完整分母、特别目标与性能慢路径", "每分组 30 可比格且跑 3 轮", "缺格、超时、证据降级不能挤出性能对照分母"]

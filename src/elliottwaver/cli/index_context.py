@@ -14,12 +14,14 @@ from elliottwaver.data.workflow import fetch_bundle
 from elliottwaver.errors import ElliottWaverError
 from elliottwaver.history import HistoryStore
 from elliottwaver.index_context import build_market_context
+from elliottwaver.index_guidance import transition_plan_digest
 from elliottwaver.index_intraday import ParentIssuance, build_intraday_tracking
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_context import IndexContextDataset
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
 from elliottwaver.util import atomic_write, digest
 from elliottwaver.visualization.brief_formatter import read_issuance
+from elliottwaver.wave_constituents import describe_wave_constituents
 
 
 @dataclass(frozen=True)
@@ -98,13 +100,24 @@ def _parents(
                     or issued.retrospective != brief.retrospective
                     or receipt > brief.as_of
                     or issued.index_guidance is None
-                    or not any(item.plan == plan for item in issued.index_guidance.tracks)
+                    or not any(
+                        item.plan == plan
+                        and any(
+                            event.reason == "PLAN_ISSUED"
+                            and transition_plan_digest(item, event) == digest(plan)
+                            for event in item.transitions
+                        )
+                        for item in issued.index_guidance.tracks
+                    )
                 ):
                     continue
                 daily = store.load(plan.input_snapshot_id)
             except (ElliottWaverError, OSError, ValueError):
                 continue
-            origins.append((plan.plan_id, ParentIssuance(issued.brief_digest, receipt, daily)))
+            identity = digest(plan)
+            origins.append(
+                (identity, ParentIssuance(issued.brief_digest, receipt, daily, identity))
+            )
         return parent, tuple(origins)
     return None, ()
 
@@ -244,6 +257,16 @@ def attach_index_context(
         dataset_sha256=resolved.dataset_sha256,
         dataset_status=resolved.dataset_status,
     )
+    if policy.market_context and resolved.dataset is not None:
+        wave_constituents = describe_wave_constituents(
+            brief,
+            run.result,
+            run.prepared,
+            resolved.dataset,
+            resolved.dataset_sha256,
+            policy.breadth_min_coverage,
+        )
+        context = context.model_copy(update={"wave_constituents": wave_constituents})
     if brief.timeframe == "15m" and policy.intraday_tracking:
         intraday = build_intraday_tracking(
             brief,

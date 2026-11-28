@@ -1,9 +1,11 @@
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from typer.testing import CliRunner
 
+from elliottwaver import settlement as settlement_module
 from elliottwaver.brief import build_brief
 from elliottwaver.cli.main import app
 from elliottwaver.config import Settings
@@ -227,19 +229,26 @@ def test_support_matrix_marks_model_status_and_reasons():
     assert unknown["reason"] == "未注册批准模型"
 
 
-def test_support_matrix_uses_test_receipts_and_never_approves_a_summary(tmp_path):
+def test_support_matrix_uses_test_receipts_and_never_approves_a_summary(tmp_path, monkeypatch):
     now = datetime.now(UTC)
     name = "tests/test_forecasts.py"
+    test_inputs = support_test_inputs_digest(Path(__file__).resolve().parents[1])
+    assert test_inputs is not None
     receipt = SupportTestReceipt(
         command=("python", "-m", "pytest", name, "-q"),
         source_sha256=package_source_digest(),
-        test_inputs_sha256=support_test_inputs_digest(),
+        test_inputs_sha256=test_inputs,
         started_at=now - timedelta(minutes=1),
         completed_at=now,
         exit_code=0,
     )
     file = tmp_path / "test_forecasts.json"
     file.write_text(receipt.model_dump_json())
+    monkeypatch.setattr(settlement_module, "support_test_inputs_digest", lambda: None)
+    assert support_matrix(test_receipts=tmp_path)["rows"][0]["tests"][name] == "UNVERIFIED"
+    # Run the same positive receipt test in a checkout and against an installed
+    # wheel, which cannot discover the separately supplied test tree by itself.
+    monkeypatch.setattr(settlement_module, "support_test_inputs_digest", lambda: test_inputs)
     matrix = support_matrix(
         {"models": {"TARGET_FIRST_20D_V1": {"status": "APPROVED"}}},
         test_receipts=tmp_path,

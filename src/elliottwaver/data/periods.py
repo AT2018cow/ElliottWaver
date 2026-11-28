@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 from elliottwaver.data.calendar import Session, TradingCalendar, bar_window, load_calendar
 from elliottwaver.data.resample import weekly_bars
 from elliottwaver.errors import DataError
-from elliottwaver.schemas.market import Bar, Instrument, MarketDataBundle
+from elliottwaver.schemas.market import Bar, Instrument, MarketDataBundle, aggregate_range_source
 from elliottwaver.timeframes import minutes
 from elliottwaver.util import digest
 
@@ -19,8 +19,22 @@ def bar_available(bar: Bar, raw: Bar, live: bool) -> datetime:
     return max(nominal, raw.observed_at, bar.observed_at) if live else nominal
 
 
+def has_unverified_ranges(bundle: MarketDataBundle, as_of: datetime, *, live: bool) -> bool:
+    return any(
+        (bar.range_source != "OHLC" or raw.range_source != "OHLC")
+        and bar_available(bar, raw, live) <= as_of
+        for bar, raw in zip(bundle.bars, bundle.raw_bars, strict=True)
+    )
+
+
 def available_pairs(
-    bars: Sequence[Bar], raw_bars: Sequence[Bar], cutoff: datetime, *, through=None, end=None
+    bars: Sequence[Bar],
+    raw_bars: Sequence[Bar],
+    cutoff: datetime,
+    *,
+    through=None,
+    end=None,
+    observed_by: datetime | None = None,
 ) -> tuple[tuple[Bar, Bar], ...]:
     """Filter the already timestamp-aligned series together at the decision cutoff."""
     return tuple(
@@ -29,6 +43,7 @@ def available_pairs(
         if bar.is_final
         and raw.is_final
         and max(bar.usable_at, raw.usable_at) <= cutoff
+        and (observed_by is None or bar_available(bar, raw, True) <= observed_by)
         and (through is None or bar.session_date <= through)
         and (end is None or bar.end_at <= end)
     )
@@ -174,6 +189,7 @@ def aggregate_intraday(
                     close=group[-1].close,
                     high=max(b.high for b in group),
                     low=min(b.low for b in group),
+                    range_source=aggregate_range_source(group),
                     volume=sum(b.volume for b in group)
                     if all(b.volume is not None for b in group)
                     else None,
@@ -308,6 +324,7 @@ def resample_bundle(
                     close=group[-1].close,
                     high=max(bar.high for bar in group),
                     low=min(bar.low for bar in group),
+                    range_source=aggregate_range_source(group),
                     volume=sum(bar.volume for bar in group)
                     if all(bar.volume is not None for bar in group)
                     else None,
@@ -324,6 +341,7 @@ def resample_bundle(
                         "open": raw_group[0].open,
                         "high": max(bar.high for bar in raw_group),
                         "low": min(bar.low for bar in raw_group),
+                        "range_source": aggregate_range_source(raw_group),
                         "close": raw_group[-1].close,
                         "volume": sum(bar.volume for bar in raw_group)
                         if all(bar.volume is not None for bar in raw_group)

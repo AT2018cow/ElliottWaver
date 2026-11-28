@@ -4,7 +4,9 @@
 
 **中文终端摘要直接显示主备浪型、当前浪、短期目标区和需要重新数浪的价位。** 日线观察接下来的 5 个完整交易日，周线观察 2 个完整交易周，盘中周期观察发行后尚未开始的 5 根主周期 K 线。需要查看单周期候选细节或长历史时，用 `elliottwaver analyze`。CLI 也支持历史查询、自选批量和到期结算。 [版本说明](CHANGELOG.md)
 
-当前版本为 **0.9.0**，单指数日用入口默认采用经典规则。用 `elliottwaver --version` 查看已安装的包版本，用报告中的 `engine_version` 核对实际规则。 [发布包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.0) · [升级步骤](docs/USER_GUIDE.md#从已有安装升级)
+当前版本为 **0.9.1**。这是手册补丁，分析规则与 0.9.0 相同。用 `elliottwaver --version` 查看已安装的包版本，用报告中的 `engine_version` 核对实际规则。 [发布包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.1) · [升级速览](docs/USER_GUIDE.md#upgrade-from-08)
+
+从 0.9.0 起，单指数日用入口默认采用经典规则。命令没变，报告会进一步区分某个价格端点已经确认、浪型内部结构已经证实，以及父子浪关系仍待核对。跨版比较出现 `CONFIG_CHANGED` 时，先看规则或配置是否变了，不把主选不同直接当成行情换浪。 [结果读法与历史对比](docs/USER_GUIDE.md#upgrade-from-08)
 
 发布验收覆盖日线、完整周线和盘中 `1m/5m/15m/30m/60m`，`1h` 是 `60m` 的别名。沪深指数使用新浪无复权日线，盘中可配置免费 Tencent 或授权 Tushare。美股可用 Alpaca SIP/IEX 或免费 Yahoo，指数单独配置 Yahoo 或 Massive。候选权重表示相对评分，盘中事件概率保持未校准。 [来源与验收范围](docs/IMPLEMENTATION_STATUS.md)
 
@@ -87,7 +89,7 @@ python3 -m venv .venv
 
 需要图表或逐条查看实测值时，可用 `elliottwaver brief 600519 --open` 打开默认网页摘要，展开候选的「规则复核」。
 
-需要逐腿结构和日周关联时，显式选择增强配置。样例配置的认证深度为 1，可用 `--subwave-depth 2` 再检查一层。 [增强模式用法](docs/USER_GUIDE.md#431-高级多浪级引擎实验)
+单指数日用已默认查证经典子浪和跨周期关系，无需额外启用。若要为个股启用旧增强引擎，可用下方配置。它的默认认证深度为 1，可用 `--subwave-depth 2` 再检查一层。 [经典规则与旧增强引擎的使用范围](docs/USER_GUIDE.md#431-经典数浪与旧增强引擎)
 
 ```bash
 .venv/bin/elliottwaver brief 600519.SH --config config.advanced.example.yaml --open

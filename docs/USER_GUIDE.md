@@ -1,6 +1,6 @@
 # ElliottWaver 中文使用手册
 
-本手册覆盖 ElliottWaver 0.9.2 本地交付和 0.9 系列日常分析。自 0.9.0 起，单指数日用入口默认采用经典规则。覆盖沪深与美股的日线、周线、小时线和分钟线。指数的盘中周期需要配置对应行情源。0.9.2 改善阅读和行情诊断，使用既有主源，不必等待备用源验收。 [升级速览](#upgrade-from-08) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
+本手册覆盖 ElliottWaver 0.9.2 及 0.9 系列日常分析。自 0.9.0 起，单指数日用入口默认采用经典规则。0.9.2 保留原有命令和报告入口，改善单指数首屏、行情完整性核对和日线故障提示。既有主源继续使用，备用源自动回退默认关闭。 [0.9.2 安装包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.2) · [升级速览](#upgrade-from-08) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
 ElliottWaver 从股票和指数的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
 
@@ -105,25 +105,25 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e '.[cn,us]'
 ```
 
-从 0.8.0 或 0.9.0 升级时，不需要迁移旧报告或改缓存路径。`brief`、`intraday`、`analyze`、`history` 和 `watchlist` 单项入口仍可使用。换了缓存目录或移动了旧报告，就不能指望历史索引仍能打开原路径。 [升级速览](#upgrade-from-08) · [版本说明](../CHANGELOG.md#091--2026-11-29) · [报告目录说明](../reports/README.md)
+从 0.8.0、0.9.0 或 0.9.1 升级到 0.9.2，不需要迁移旧报告或改缓存路径。`brief`、`intraday`、`analyze`、`history` 和 `watchlist` 单项入口仍可使用。保留旧缓存和旧报告原路径，历史索引才能继续找到它们。能读旧档不等于新旧数法可以直接归因于行情变化，先看历史比较中的规则和配置状态。 [升级速览](#upgrade-from-08) · [版本说明](../CHANGELOG.md#092--2026-11-29) · [报告目录说明](../reports/README.md)
 
 只有仍在使用 0.6.0 更名前的默认缓存 `.cache/eliotbot` 时，才需要留意缓存路径变化。可在配置里用 `cache.directory` 指向旧缓存，不必移动目录。
 
 ### 从发布 Wheel 安装
 
-当前仓库的 0.9.2 本地安装包位于 `dist/v0.9.2/`。使用本地包时，先在该目录核对同名 `.sha256`，再在自己的环境安装该 wheel。若已有指向本仓库的可编辑安装，日常命令可直接运行当前源码，无需重装。
-
-从 GitHub Release 下载 `elliottwaver-0.9.1-py3-none-any.whl` 和同名 `.sha256` 文件，放到当前目录。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。
+从 [GitHub Release v0.9.2](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.2) 下载 `elliottwaver-0.9.2-py3-none-any.whl` 和同名 `.sha256` 文件，放在同一目录。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。
 
 ```bash
 python3 -m venv .venv
-sha256sum -c elliottwaver-0.9.1-py3-none-any.whl.sha256
-.venv/bin/python -m pip install './elliottwaver-0.9.1-py3-none-any.whl[cn,us]'
+sha256sum -c elliottwaver-0.9.2-py3-none-any.whl.sha256
+.venv/bin/python -m pip install './elliottwaver-0.9.2-py3-none-any.whl[cn,us]'
 .venv/bin/elliottwaver --version
 .venv/bin/elliottwaver demo --symbol 600519.SH
 ```
 
 单市场安装可选择 `[cn]` 或 `[us]`。用源码包可运行 `scripts/` 中的研究、回放和验收脚本。开发和测试用 `-e '.[dev,cn,us]'`。
+
+如果之前装过同样标为 0.9.2 的本地预览 wheel，且所需依赖已安装，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-0.9.2-py3-none-any.whl` 替换预览包。已使用源码可编辑安装且已更新到发布版本的环境不必换装 wheel。
 
 ### 完全免费、无需 API Key
 

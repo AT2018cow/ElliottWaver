@@ -4,7 +4,7 @@
 
 **中文终端摘要直接显示主备浪型、当前浪、短期目标区和需要重新数浪的价位。** 日线观察接下来的 5 个完整交易日，周线观察 2 个完整交易周，盘中周期观察发行后尚未开始的 5 根主周期 K 线。需要查看单周期候选细节或长历史时，用 `elliottwaver analyze`。CLI 也支持历史查询、自选批量和到期结算。 [版本说明](CHANGELOG.md)
 
-当前源码的本地交付版本为 **0.9.2**，改进单指数简报及行情等待、缺栏诊断，既有主源继续使用，备用源自动回退默认关闭。用 `elliottwaver --version` 查看运行的版本，用报告中的 `engine_version` 核对实际规则。 [本地版本说明](CHANGELOG.md) · [0.9.1 GitHub 发布包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.1)
+当前发布版本为 **0.9.2**。单指数简报把行情、判断和观察分开，交易时段照常使用原命令。新版能区分日线待更新、缺栏和取数失败，并核查观察价所依赖的历史 K 线。既有主源继续使用，备用源自动回退默认关闭。用 `elliottwaver --version` 查看运行版本，用报告中的 `engine_version` 核对实际规则。 [版本说明](CHANGELOG.md) · [0.9.2 GitHub 发布包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.2)
 
 从 0.9.0 起，单指数日用入口默认采用经典规则。命令没变，报告会进一步区分某个价格端点已经确认、浪型内部结构已经证实，以及父子浪关系仍待核对。跨版比较出现 `CONFIG_CHANGED` 时，先看规则或配置是否变了，不把主选不同直接当成行情换浪。 [结果读法与历史对比](docs/USER_GUIDE.md#upgrade-from-08)
 

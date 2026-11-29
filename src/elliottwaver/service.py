@@ -323,6 +323,7 @@ class AnalysisContext:
     anchors: tuple[BriefAnchor, ...]
     zigzags: tuple[ZigZagResult, ...] = ()
     projections: dict[str, Projection] = field(default_factory=dict)
+    ranked_before_display: tuple[WaveScenario, ...] = ()
 
 
 class AnalysisService:
@@ -936,6 +937,7 @@ class AnalysisService:
         qualified, _ = weight_scenarios(
             scenarios, config.scoring.temperature, max(1, len(scenarios))
         )
+        ranked_before_display = qualified
         displayed = qualified[: request.top_k or config.analysis.top_k]
         leading_wave2_expansions = 0
         if (
@@ -1180,4 +1182,5 @@ class AnalysisService:
             anchor_details,
             tuple(zigzags),
             projections,
+            ranked_before_display=ranked_before_display,
         )

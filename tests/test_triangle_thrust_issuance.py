@@ -24,6 +24,8 @@ from elliottwaver.util import digest
 from elliottwaver.visualization.brief_formatter import publish_brief, read_brief_report
 from elliottwaver.visualization.chart_builder import build_plotly, render_html
 from elliottwaver.visualization.report_formatter import markdown_report
+from scripts._search_usability_worker import _candidate_diagnostics
+from scripts.compare_search_usability import _decision_delta
 
 
 def _tape():
@@ -191,6 +193,7 @@ def test_thrust_on_a_certified_triangle_survives_normal_outlook_and_report_archi
         prepared.instrument.tick_size,
         prepared.timeframe,
     )
+    ranked_before_display = (scenario,)
     scenario = scenario.model_copy(
         update={
             "classical_guidance": evidence,
@@ -199,6 +202,20 @@ def test_thrust_on_a_certified_triangle_survives_normal_outlook_and_report_archi
             "target_zones": projection.zones,
         }
     )
+    kwargs = {"status": "OK", "display_limit": 3}
+    below = {**kwargs, **_candidate_diagnostics(ranked_before_display, (), prepared)}
+    visible = {**kwargs, **_candidate_diagnostics(ranked_before_display, (scenario,), prepared)}
+    assert projection.advance_direction == "UP"
+    assert (
+        below["qualified_by_direction"]
+        == visible["qualified_by_direction"]
+        == {"UP": [], "DOWN": [], "UNKNOWN": [scenario.scenario_id]}
+    )
+    assert below["qualified_verified_by_next_leg"] == visible["qualified_verified_by_next_leg"]
+    pool_delta = _decision_delta(below, visible)
+    assert not pool_delta["qualified_pool_changed"]
+    assert pool_delta["qualified_pool"]["UP"]["gained_count"] == 0
+    assert pool_delta["displayed_triangle_projection_changes"][0]["after"]["next_leg_bias"] == "UP"
     analyze = AnalysisService.analyze_with_context
 
     def publish_certified_partition(service, req, inputs, **kwargs):

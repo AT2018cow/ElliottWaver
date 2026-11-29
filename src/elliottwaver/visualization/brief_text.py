@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from decimal import Decimal
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 from elliottwaver.compound_grammar import COMBINATIONS, COMPOUND_PROOF
@@ -38,6 +39,7 @@ from elliottwaver.schemas.wave import (
     WaveStructure,
     compound_prefix_key,
 )
+from elliottwaver.util import digest
 
 STATUS = {
     "OK": "分析正常",
@@ -1465,6 +1467,27 @@ _SEARCH_LIMITS = {
 }
 _ROOT_PHASES = {"BACKBONE": "根路径", "ORTHODOX": "正统点", "RETAIN": "候选保留"}
 _STATIC_LEVELS = {"INVALIDATION": "失效位", "STAGE_EXIT": "重数位", "CONFIRMATION": "观察位"}
+_PROOF_GAPS = {
+    "BUDGET_EXHAUSTED": "子浪核验预算触限",
+    "INCOMPLETE_DATA": "所需子栏不完整",
+    "UNAVAILABLE_BAR_IN_INTERVAL": "区间内有尚不可用的栏",
+    "UNVERIFIED_OHLC_RANGE": "区间影线未核实",
+    "UNCONFIRMED_BOUNDARY": "边界拐点尚未确认",
+    "INSUFFICIENT_FINER_PIVOTS": "更细一级拐点不足",
+    "ORTHODOX_ENDPOINT_UNEXPLAINED": "正统端点的内部解释未证",
+    "DIAGONAL_PARENT_ROLE": "楔形父位未证",
+    "DIAGONAL_PARENT_UNVERIFIED": "楔形父位未证",
+    "TRIANGLE_PARENT_POSITION": "三角形父位未证",
+    "TRIANGLE_PARENT_UNVERIFIED": "三角形父位未证",
+    "DEVELOPING_LEG": "尚在形成",
+    "MANDATORY_SUBDIVISION_EVIDENCE_NOT_READY": "所需细分未证实",
+}
+_RULE_PROOF_GAPS = {
+    SHORT_C_PROOF: "短 C 锯齿的 5–3–5 细分待证",
+    RUNNING_FLAT_PROOF: "顺势平台的 3–3–5 细分待证",
+    SHORT_FIFTH_PROOF: "截短第 5 浪的内部推动结构待证",
+    COMPOUND_PROOF: "复合调整的组件或连接浪未证",
+}
 
 
 def _proof_reading(card: BriefCard) -> str:
@@ -1480,7 +1503,11 @@ def _proof_reading(card: BriefCard) -> str:
         if _only_deeper_proof_pending(structure, root):
             return _PARTIAL_DEPTH_TEXT
         pending = tuple(
-            dict.fromkeys(item.wave_label for item in root.child_links if item.status != "VERIFIED")
+            dict.fromkeys(
+                item.wave_label
+                for item in root.child_links
+                if item.status != "VERIFIED" and item.reason_code != "OPTIONAL_DEPTH_DISABLED"
+            )
         )
         if pending:
             return f"必要结构待证（{'、'.join(pending)} 浪）"
@@ -1490,6 +1517,38 @@ def _proof_reading(card: BriefCard) -> str:
         ):
             return "必要结构待证（正统端点）"
     return "必要结构待证"
+
+
+def _proof_gap_reading(card: BriefCard) -> str:
+    structure = card.structure
+    if structure is None or structure.status == "VERIFIED":
+        return ""
+    root = next((node for node in structure.nodes if node.node_id == structure.root_id), None)
+    if root is None or any(rule.status == "FAIL" for rule in root.rules):
+        return ""
+    reasons = list(
+        dict.fromkeys(
+            _RULE_PROOF_GAPS[rule.rule_id]
+            for rule in root.rules
+            if rule.status == "PENDING" and rule.rule_id in _RULE_PROOF_GAPS
+        )
+    )
+    if "TRIANGLE_PARENT_UNVERIFIED" in (*root.reasons, *structure.reasons):
+        reasons.insert(0, _PROOF_GAPS["TRIANGLE_PARENT_UNVERIFIED"])
+    waves_by_reason: dict[str, list[str]] = {}
+    for link in root.child_links:
+        if link.status != "VERIFIED" and (label := _PROOF_GAPS.get(link.reason_code or "")):
+            waves = waves_by_reason.setdefault(label, [])
+            if link.wave_label not in waves:
+                waves.append(link.wave_label)
+    reasons.extend(f"{'、'.join(waves)} 浪{label}" for label, waves in waves_by_reason.items())
+    if not reasons:
+        reasons = list(
+            dict.fromkeys(_PROOF_GAPS[code] for code in structure.reasons if code in _PROOF_GAPS)
+        )
+    if reasons:
+        return "、".join(reasons[:2]) + ("等，详见依据" if len(reasons) > 2 else "")
+    return ""
 
 
 def _market_line(view: Brief | BriefPeriod, symbol: str) -> str:
@@ -1536,31 +1595,97 @@ def _search_line(view: Brief | BriefPeriod) -> str:
     return "本次未报截断"
 
 
-def _static_groups(brief: Brief) -> tuple[tuple[tuple[str, ...], tuple[LevelCondition, ...]], ...]:
-    if brief.reading is None:
-        return ()
-    groups: dict[tuple, tuple[list[str], tuple[LevelCondition, ...]]] = {}
+class _ReadingGroup(NamedTuple):
+    indices: tuple[int, ...]
+    levels: tuple[LevelCondition, ...]
+
+
+def _display_proof_key(tree: WaveStructure) -> tuple:
+    # Preserve proof results, causes, and verified child witnesses, but not local
+    # node IDs or unproved internal geometry. Original counts remain separate.
+    return (
+        tree.version,
+        tree.status,
+        tree.requested_depth,
+        tree.verified_depth,
+        tree.reasons,
+        tree.leading_wave2_evidence,
+        tuple(
+            (
+                node.node_id == tree.root_id,
+                node.model_dump(mode="json", exclude={"node_id", "points", "child_links"}),
+                node.points
+                if node.status == "VERIFIED"
+                else tuple(
+                    point.model_dump(mode="json", exclude={"point_id"})
+                    if point.pivot.state in {"CONFIRMED", "SEED"}
+                    else point.pivot.state
+                    for point in node.points
+                ),
+                tuple(
+                    leg.model_dump(
+                        mode="json",
+                        exclude={"left_id", "right_id", "child_node_id"}
+                        if leg.status != "VERIFIED"
+                        else None,
+                    )
+                    for leg in node.child_links
+                ),
+            )
+            for node in tree.nodes
+        ),
+    )
+
+
+def _reading_groups(brief: Brief) -> tuple[_ReadingGroup, ...]:
+    """Fold equivalent headline readings without merging the underlying counts."""
+    refs = brief.reading.observation_references if brief.reading is not None else ()
+    outlook = {case.scenario_id: case for case in (brief.outlook.cases if brief.outlook else ())}
+    groups: dict[str | int, tuple[list[int], tuple[LevelCondition, ...]]] = {}
     for index, card in enumerate(brief.cards):
-        levels = tuple(
-            ref.condition
-            for ref in brief.reading.observation_references
-            if ref.scenario_id == card.scenario_id
-        )
-        if not levels:
-            continue
-        key = (
-            brief.timeframe,
-            brief.price_coordinate_id,
-            card.next_leg_bias,
-            card.stage,
-            _proof_reading(card),
-            card.parent_options,
-            card.conditions,
-            levels,
-        )
+        references = tuple(ref for ref in refs if ref.scenario_id == card.scenario_id)
+        levels = tuple(ref.condition for ref in references)
+        key: str | int = index
+        if brief.reading is not None and card.structure is not None and card.structure.nodes:
+            case = outlook.get(card.scenario_id)
+            # Ranking, card labels and outlook identifiers are not evidence. Exact
+            # conditions, witnesses, proof trees, parent roles and targets still are.
+            key = digest(
+                (
+                    brief.timeframe,
+                    brief.price_coordinate_id,
+                    card.model_dump(
+                        mode="json",
+                        exclude={
+                            "scenario_id",
+                            "original_rank",
+                            "role",
+                            "difference",
+                            "quality_score",
+                            "appearance_rank_bonus",
+                            "relative_weight",
+                            "structure_key",
+                            "count_key",
+                            "structure",
+                        },
+                    ),
+                    _display_proof_key(card.structure),
+                    tuple(
+                        ref.model_dump(mode="json", exclude={"scenario_id"}) for ref in references
+                    ),
+                    case.model_dump(
+                        mode="json", exclude={"scenario_id", "slot", "events", "structure_key"}
+                    )
+                    if case is not None
+                    else None,
+                    tuple((event.state, event.reason) for event in case.events)
+                    if case is not None
+                    else (),
+                )
+            )
         members, _ = groups.setdefault(key, ([], levels))
-        members.append(card_role(index))
-    return tuple((tuple(names), levels) for names, levels in groups.values())
+        members.append(index)
+    return tuple(_ReadingGroup(tuple(members), levels) for members, levels in groups.values())
 
 
 def opening_reading(brief: Brief) -> tuple[str, ...]:
@@ -1576,27 +1701,48 @@ def opening_reading(brief: Brief) -> tuple[str, ...]:
     if other is not None:
         market += " · " + _market_line(other, brief.symbol)
 
-    def describe(label: str, item: BriefCard) -> str:
+    groups = _reading_groups(brief)
+
+    def describe(label: str, group: _ReadingGroup) -> str:
+        item = brief.cards[group.indices[0]]
         title = candidate_title(item)
         proof = _proof_reading(item)
+        if proof.startswith("必要结构待证"):
+            title = title.removesuffix(" · 必要结构待证")
         next_leg = f"下一段{direction_text(item.next_leg_bias)}"
         evidence = f"，{proof}" if not title.endswith(proof) else ""
-        return f"{label} {title}，{next_leg}{evidence}"
+        if (gap := _proof_gap_reading(item)) and gap not in title:
+            evidence += f"；{gap}"
+        folded = (
+            f"（与{'、'.join(card_role(i) for i in group.indices[1:])}同条件同核验状态）"
+            if len(group.indices) > 1
+            else ""
+        )
+        return f"{label} {title}，{next_leg}{evidence}{folded}"
 
     card = brief.cards[0] if brief.cards else None
-    main = describe("主选", card) if card is not None else "没有合格候选"
+    main = describe("主选", groups[0]) if groups else "没有合格候选"
     judgment = f"判断 · {main} · {_search_line(brief)}"
+    alternate = None
     if card is not None:
-        alternatives = brief.cards[1:]
+        alternatives = groups[1:]
+        opposite = {"UP": "DOWN", "DOWN": "UP"}.get(card.next_leg_bias)
         alternate = next(
-            (row for row in alternatives if row.next_leg_bias != card.next_leg_bias), None
+            (row for row in alternatives if brief.cards[row.indices[0]].next_leg_bias == opposite),
+            None,
         )
         if alternate is None:
             alternate = next(
-                (row for row in alternatives if row.conditions != card.conditions), None
+                (
+                    row
+                    for row in alternatives
+                    if brief.cards[row.indices[0]].conditions != card.conditions
+                    or brief.cards[row.indices[0]].target_zones != card.target_zones
+                ),
+                alternatives[0] if alternatives else None,
             )
         if alternate is not None:
-            judgment += f" · {describe('备选', alternate)}"
+            judgment += f" · {describe(card_role(alternate.indices[0]), alternate)}"
     if other is not None and other.cards:
         context = other.cards[0]
         judgment += (
@@ -1640,15 +1786,21 @@ def opening_reading(brief: Brief) -> tuple[str, ...]:
             )
             + "）"
         )
-    elif groups := _static_groups(brief):
+    elif observed := tuple(group for group in groups if group.levels):
         parts = []
-        for names, levels in groups[:2]:
+        if alternate in observed and alternate != observed[0]:
+            observed = (
+                observed[0],
+                alternate,
+                *(group for group in observed[1:] if group != alternate),
+            )
+        for group in observed[:2]:
             parts.append(
-                "/".join(names)
+                "/".join(card_role(i) for i in group.indices)
                 + " "
                 + "、".join(
                     f"{_STATIC_LEVELS[level.kind]} {condition_price_text(level)}"
-                    for level in levels
+                    for level in group.levels
                 )
             )
         usage += "仅观察，非正式预案 · " + " · ".join(parts)

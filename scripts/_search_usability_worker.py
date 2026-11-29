@@ -53,6 +53,7 @@ def _prefix(bundle: MarketDataBundle) -> dict:
 
 def _scenario(scenario: WaveScenario, prepared: MarketDataBundle) -> dict:
     structure = scenario.structure
+    tip = scenario.developing_tip
     return {
         "scenario_id": scenario.scenario_id,
         "pattern": scenario.pattern_type,
@@ -60,6 +61,13 @@ def _scenario(scenario: WaveScenario, prepared: MarketDataBundle) -> dict:
         "stage": scenario.stage,
         "pattern_direction": scenario.pattern_direction,
         "next_leg_bias": scenario.next_leg_bias,
+        "parent_options": [option.model_dump(mode="json") for option in scenario.parent_options],
+        "parent_position": [
+            scenario.parent_context,
+            scenario.parent_pattern,
+            scenario.parent_degree,
+            scenario.parent_wave_label,
+        ],
         "endpoints": [
             {
                 "label": wave.label,
@@ -70,10 +78,56 @@ def _scenario(scenario: WaveScenario, prepared: MarketDataBundle) -> dict:
             }
             for wave in scenario.completed_waves
         ],
+        "tip": {
+            "raw_id": prepared.raw_bars[tip.index].bar_id,
+            "price": tip.price,
+            "state": tip.state,
+        },
         "structure_status": structure.status if structure is not None else None,
         "proof_digest": digest(structure),
         "conditions": [row.model_dump(mode="json") for row in scenario.conditions],
         "target_zones": [row.model_dump(mode="json") for row in scenario.target_zones],
+    }
+
+
+def _candidate_diagnostics(
+    ranked_before_display: tuple[WaveScenario, ...],
+    displayed: tuple[WaveScenario, ...],
+    prepared: MarketDataBundle,
+) -> dict:
+    pool = ranked_before_display
+    return {
+        "scenarios": [_scenario(row, prepared) for row in displayed],
+        "displayed_triangle_projections": {
+            row.scenario_id: {
+                "scenario_id": row.scenario_id,
+                "next_leg_bias": row.next_leg_bias,
+                "conditions": [condition.model_dump(mode="json") for condition in row.conditions],
+                "target_zones": [zone.model_dump(mode="json") for zone in row.target_zones],
+            }
+            for row in displayed
+            if row.pattern_type == "TRIANGLE" and row.stage == "COMPLETE"
+        },
+        # Pool statistics must not reflect top_k-only proof or projection enrichment.
+        "qualified_ids": sorted(row.scenario_id for row in pool),
+        "qualified_by_next_leg": dict(Counter(row.next_leg_bias for row in pool)),
+        "qualified_verified_by_next_leg": dict(
+            Counter(
+                row.next_leg_bias
+                for row in pool
+                if row.structure is not None and row.structure.status == "VERIFIED"
+            )
+        ),
+        "qualified_by_direction": {
+            direction: sorted(row.scenario_id for row in pool if row.next_leg_bias == direction)
+            for direction in ("UP", "DOWN", "UNKNOWN")
+        },
+        "first_qualified_by_direction": {
+            direction: _scenario(first, prepared)
+            for direction in ("UP", "DOWN")
+            if (first := next((row for row in pool if row.next_leg_bias == direction), None))
+            is not None
+        },
     }
 
 
@@ -143,7 +197,7 @@ def run_search_cell(task: dict) -> dict:
         prepared_at = perf_counter()
         checkpoint("PREPARED")
         context = AnalysisService(config).analyze_with_context(request, prepared)
-        result, qualified = context.result, context.qualified
+        result, qualified = context.result, context.ranked_before_display
         analyzed_at = perf_counter()
         checkpoint("ANALYZED")
         stages = {"prepare_s": prepared_at - loaded, "analyze_s": analyzed_at - prepared_at}
@@ -157,7 +211,7 @@ def run_search_cell(task: dict) -> dict:
             outlook_issued_at=request.knowledge_cutoff if request.mode == "LIVE" else None,
         )
         prepared, result = run.prepared, run.result
-        qualified = run.qualified
+        qualified = run.ranked_before_display
         built_at = perf_counter()
         checkpoint("BRIEF_BUILT")
         stages = {"brief_build_s": built_at - loaded}
@@ -216,16 +270,8 @@ def run_search_cell(task: dict) -> dict:
         if result.observation_scope
         else None,
         "diagnostics": result.diagnostics.model_dump(mode="json"),
-        "scenarios": [_scenario(row, prepared) for row in result.scenarios],
-        "qualified_ids": sorted(row.scenario_id for row in qualified),
-        "qualified_by_next_leg": dict(Counter(row.next_leg_bias for row in qualified)),
-        "qualified_verified_by_next_leg": dict(
-            Counter(
-                row.next_leg_bias
-                for row in qualified
-                if row.structure is not None and row.structure.status == "VERIFIED"
-            )
-        ),
+        "display_limit": request.top_k or config.analysis.top_k,
+        **_candidate_diagnostics(qualified, result.scenarios, prepared),
         "periods": periods,
     }
     return {
@@ -239,6 +285,7 @@ def run_search_cell(task: dict) -> dict:
         "prepared": _prefix(prepared),
         "engine_version": engine_rules_version(config),
         "computation_hash": config.computation_hash,
+        "non_search_config_digest": digest(config.model_dump(mode="json", exclude={"search"})),
         "source_hash": source_hash,
         "search": config.search.model_dump(mode="json"),
         "rounds": [

@@ -134,10 +134,118 @@ def _repeat_status(rows: list[dict]) -> str:
     return "MATCH" if len(identities) == 1 else "MISMATCH"
 
 
+_SCENARIO_FIELDS = (
+    "scenario_id",
+    "pattern",
+    "variant",
+    "stage",
+    "pattern_direction",
+    "next_leg_bias",
+    "endpoints",
+    "tip",
+    "parent_position",
+    "parent_options",
+    "structure_status",
+    "proof_digest",
+    "conditions",
+    "target_zones",
+)
+
+
+def _scenario_delta(before: dict | None, after: dict | None) -> dict:
+    if before is None or after is None:
+        fields = ["available"] if before != after else []
+    else:
+        fields = [key for key in _SCENARIO_FIELDS if before.get(key) != after.get(key)]
+    return {"before": before, "after": after, "changed_fields": fields}
+
+
+def _decision_delta(old: dict, new: dict) -> dict:
+    shown = min(3, old["display_limit"], new["display_limit"])
+    unexamined = list(range(shown + 1, 4))
+    before, after = old["scenarios"][:shown], new["scenarios"][:shown]
+    ranks = [
+        {
+            "rank": index + 1,
+            **_scenario_delta(
+                before[index] if index < len(before) else None,
+                after[index] if index < len(after) else None,
+            ),
+        }
+        for index in range(max(len(before), len(after)))
+    ]
+    old_qualified, new_qualified = (
+        set(old.get("qualified_ids", ())),
+        set(new.get("qualified_ids", ())),
+    )
+    witnesses = {}
+    pools = {}
+    for direction in ("UP", "DOWN", "UNKNOWN"):
+        previous, current = (
+            set(row.get("qualified_by_direction", {}).get(direction, ())) for row in (old, new)
+        )
+        pools[direction] = {
+            "before_count": len(previous),
+            "after_count": len(current),
+            "gained_count": len(current - previous),
+            "lost_count": len(previous - current),
+            "before_verified": old.get("qualified_verified_by_next_leg", {}).get(direction, 0),
+            "after_verified": new.get("qualified_verified_by_next_leg", {}).get(direction, 0),
+        }
+        if direction != "UNKNOWN":
+            witnesses[direction] = _scenario_delta(
+                old.get("first_qualified_by_direction", {}).get(direction),
+                new.get("first_qualified_by_direction", {}).get(direction),
+            )
+    old_triangles, new_triangles = (
+        row.get("displayed_triangle_projections", {}) for row in (old, new)
+    )
+    triangle_changes = []
+    for scenario_id in sorted(old_triangles.keys() | new_triangles.keys()):
+        delta = _scenario_delta(old_triangles.get(scenario_id), new_triangles.get(scenario_id))
+        if delta["changed_fields"]:
+            triangle_changes.append({"scenario_id": scenario_id, **delta})
+    if (
+        old["status"] != new["status"]
+        or any(row["changed_fields"] for row in ranks)
+        or any(row["changed_fields"] for row in witnesses.values())
+        or triangle_changes
+    ):
+        finding = "CHANGED"
+    elif unexamined:
+        finding = "PARTIAL_RANK_COVERAGE"
+    elif not before and not after:
+        finding = "NO_RANKED_CANDIDATES"
+    else:
+        finding = "UNCHANGED_IN_PAIR"
+    return {
+        "finding": finding,
+        "search_status": {"before": old["status"], "after": new["status"]},
+        "top_three": ranks,
+        "unexamined_ranks": unexamined,
+        "displayed_triangle_projection_changes": triangle_changes,
+        "best_qualified_by_direction": witnesses,
+        "baseline_top_three_missing_from_qualified_pool": [
+            row["scenario_id"]
+            for row in before
+            if row["scenario_id"] in old_qualified - new_qualified
+        ],
+        "qualified_pool": pools,
+        "qualified_pool_changed": old_qualified != new_qualified,
+    }
+
+
 def _comparison(baseline: dict, variant: dict, axis: str) -> dict:
     if any(row.get("outcome") != "RECORDED" for row in (baseline, variant)):
         return {"comparison": "INCOMPLETE"}
-    inputs = ("source", "request", "prepared", "evidence_mode", "source_hash")
+    inputs = (
+        "source",
+        "request",
+        "prepared",
+        "evidence_mode",
+        "source_hash",
+        "non_search_config_digest",
+    )
     differences = [key for key in inputs if baseline[key] != variant[key]]
     changed_engine = None
     if baseline["engine_version"] != variant["engine_version"]:
@@ -151,9 +259,14 @@ def _comparison(baseline: dict, variant: dict, axis: str) -> dict:
             changed_engine = CLASSICAL_STRATIFIED_ID
         else:
             differences.append("engine_version")
-    search_axes = [
-        key for key in baseline["search"] if baseline["search"][key] != variant["search"][key]
-    ]
+    previous, current = baseline["search"], variant["search"]
+    search_axes = sorted(
+        key
+        for key in previous.keys() | current.keys()
+        if key not in previous or key not in current or previous[key] != current[key]
+    )
+    if axis not in previous or axis not in current:
+        differences.append("unregistered_search_axis")
     if differences or search_axes != [axis]:
         return {
             "comparison": "INPUT_MISMATCH",
@@ -164,13 +277,123 @@ def _comparison(baseline: dict, variant: dict, axis: str) -> dict:
     return {
         "comparison": "SAME_INPUT",
         "changed_search_settings": search_axes,
+        "setting": {"axis": axis, "before": previous[axis], "after": current[axis]},
         **({"registered_engine_change": changed_engine} if changed_engine else {}),
         "changed_main_fields": [
             field
             for field in ("status", "scope", "scenarios", "diagnostics")
             if old[field] != new[field]
         ],
+        "decision_delta": _decision_delta(old, new),
     }
+
+
+_BIAS = {"UP": "偏上", "DOWN": "偏下", "UNKNOWN": "未定"}
+_PAIR = {
+    "CHANGED": "本次对照有变化",
+    "UNCHANGED_IN_PAIR": "本次对照未变",
+    "NO_RANKED_CANDIDATES": "两侧均无可比较候选",
+    "PARTIAL_RANK_COVERAGE": "只比较了部分排名，不能判定前三未变",
+}
+_REPEATS = {
+    "MATCH": "复跑一致",
+    "MISMATCH": "复跑结果不一致",
+    "INCOMPLETE": "复跑记录不完整",
+    "NOT_CHECKED": "只运行一次，未做复跑",
+}
+_CHANGE = {
+    "available": "有无候选",
+    "scenario_id": "数法身份",
+    "pattern": "浪型",
+    "variant": "亚型",
+    "stage": "阶段",
+    "pattern_direction": "浪型方向",
+    "next_leg_bias": "下一段",
+    "endpoints": "端点",
+    "tip": "发展端点",
+    "parent_position": "父位",
+    "parent_options": "父位备选",
+    "structure_status": "证明状态",
+    "proof_digest": "证明内容",
+    "conditions": "关键条件",
+    "target_zones": "候选价区",
+}
+
+
+def _comparison_markdown(cases: dict) -> str:
+    lines = [
+        "# 冻结行情的单设置对照",
+        "",
+        "每对固定输入、两道时钟和非搜索配置。正常对照每次只变一个设置。"
+        "「本次对照未变」只描述已比较的主备和方向代表，不表示搜索完毕或结果更可信。",
+        "",
+    ]
+    for case_id, case in cases.items():
+        lines.extend((f"## {case_id}", ""))
+        baseline = case["variants"]["baseline"]
+        lines.append(
+            f"- 基线复跑：{_REPEATS[baseline['repeat']]}（{', '.join(baseline['outcomes'])}）。"
+        )
+        for label, record in case["variants"].items():
+            if (pair := record["pair"]) is None:
+                continue
+            repeat = record["repeat"]
+            lines.append(
+                f"- `{label}` 对照组复跑：{_REPEATS[repeat]}（{', '.join(record['outcomes'])}）。"
+            )
+            if {baseline["repeat"], repeat} & {"INCOMPLETE", "MISMATCH"}:
+                lines.append("  - 至少一侧未通过复跑检查，不采用首轮结果作结论。")
+                continue
+            if pair["comparison"] != "SAME_INPUT":
+                lines.append(f"  - 未做有效对照（{pair['comparison']}）。")
+                continue
+            setting, delta = pair["setting"], pair["decision_delta"]
+            status = delta["search_status"]
+            lines.append(
+                f"  - `{setting['axis']}` {setting['before']} → {setting['after']}。"
+                f"{_PAIR[delta['finding']]}。状态 {status['before']} → {status['after']}。"
+            )
+            if unexamined := delta["unexamined_ranks"]:
+                ranks = "、".join(str(rank) for rank in unexamined)
+                lines.append(f"  - 受展示上限限制，未检查第 {ranks} 名。")
+            if missing := delta["baseline_top_three_missing_from_qualified_pool"]:
+                lines.append(
+                    f"  - 原前三有 {len(missing)} 项未见于新合格池，不等于已被硬规则否决。"
+                )
+            for row in delta["top_three"]:
+                if not row["changed_fields"]:
+                    continue
+                before, after = (row[side] for side in ("before", "after"))
+                left, right = (
+                    _BIAS.get(item.get("next_leg_bias"), "未定") if item else "无候选"
+                    for item in (before, after)
+                )
+                fields = "、".join(_CHANGE[key] for key in row["changed_fields"])
+                lines.append(f"  - 排名 {row['rank']}：{left} → {right}。变化项：{fields}。")
+            for bias, row in delta["best_qualified_by_direction"].items():
+                if row["changed_fields"]:
+                    fields = "、".join(_CHANGE[key] for key in row["changed_fields"])
+                    lines.append(f"  - {_BIAS[bias]}的首个合格候选变化：{fields}。")
+            for row in delta["displayed_triangle_projection_changes"]:
+                fields = "、".join(
+                    "进出展示范围" if field == "available" else _CHANGE[field]
+                    for field in row["changed_fields"]
+                )
+                lines.append(
+                    f"  - 展示层三角形 `{row['scenario_id']}` 变化：{fields}。不计入合格池方向变化。"
+                )
+            pools = delta["qualified_pool"]
+            lines.append(
+                "  - 展示增强前的合格池方向计数："
+                + "，".join(
+                    f"{_BIAS[bias]} {pools[bias]['before_count']} → {pools[bias]['after_count']}"
+                    for bias in ("UP", "DOWN", "UNKNOWN")
+                )
+                + "。"
+            )
+        lines.append("")
+    lines.append("精确条件、候选价区、证明身份和各方向代表见同目录 `summary.json`。")
+    return "\n".join(lines) + "\n"
 
 
 def execute(args: argparse.Namespace) -> tuple[Path, bool]:
@@ -279,6 +502,7 @@ def execute(args: argparse.Namespace) -> tuple[Path, bool]:
                     }
                 ),
             )
+            atomic_write(output / "comparison.md", _comparison_markdown(summary))
     return output, valid
 
 

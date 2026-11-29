@@ -80,6 +80,7 @@ class BriefRun:
     alternate_result: AnalysisResult | None = None
     alternate_prepared: MarketDataBundle | None = None
     qualified: tuple[WaveScenario, ...] = ()
+    ranked_before_display: tuple[WaveScenario, ...] = ()
 
 
 def _count_key(
@@ -1114,6 +1115,7 @@ def build_brief(
         alternate_result=alternate_result,
         alternate_prepared=alternate_prepared,
         qualified=context.qualified,
+        ranked_before_display=context.ranked_before_display,
     )
 
 
@@ -2018,4 +2020,5 @@ def attach_previous(
         alternate_result=run.alternate_result,
         alternate_prepared=run.alternate_prepared,
         qualified=run.qualified,
+        ranked_before_display=run.ranked_before_display,
     )

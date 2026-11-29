@@ -87,7 +87,7 @@ from elliottwaver.visualization.report_index import (
     catalog_metadata,
 )
 
-BRIEF_TEXT_RENDER_VERSION = "brief-render-v12"
+BRIEF_TEXT_RENDER_VERSION = "brief-render-v14"
 BRIEF_FORMATS = frozenset({"html", "md"})
 _PATTERN_CODE = re.compile(r"\b(?:" + "|".join(map(re.escape, PATTERN)) + r")\b", re.ASCII)
 

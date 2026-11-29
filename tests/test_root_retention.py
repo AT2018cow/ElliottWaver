@@ -91,6 +91,19 @@ def test_slack_retention_has_exact_legacy_domain_and_matches_independent_ordinar
 
 
 @pytest.mark.parametrize("prices", [STARVATION, tuple(300 - p for p in STARVATION)])
+def test_only_retention_budget_changes_whether_oracle_impulse_is_reached(prices):
+    narrow, before, zig = _search(prices, "first_seen", 4)
+    wider, after, repeated_zig = _search(prices, "first_seen", 50)
+    assert zig == repeated_zig
+    expected = {tuple(prices[1:7])}
+    assert _plain_impulses_oracle(zig) == expected
+    assert _complete_impulses(narrow).isdisjoint(expected)
+    assert _complete_impulses(wider) == expected
+    assert before.cutoffs == {"CANDIDATE_RETENTION_LIMIT"}
+    assert not after.truncated
+
+
+@pytest.mark.parametrize("prices", [STARVATION, tuple(300 - p for p in STARVATION)])
 def test_one_seat_has_no_fixed_up_or_down_reservation(prices):
     selected, budget, _ = _search(prices, "stratified_v1", 1)
     assert _complete_impulses(selected) == {tuple(prices[1:7])}

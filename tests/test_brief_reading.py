@@ -18,11 +18,12 @@ from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
 from elliottwaver.service import AnalysisService
 from elliottwaver.util import digest
 from elliottwaver.visualization.brief_formatter import (
+    brief_html,
     brief_markdown,
     publish_brief,
     read_brief_report,
 )
-from elliottwaver.visualization.brief_text import history_reading, opening_reading
+from elliottwaver.visualization.brief_text import _reading_groups, history_reading, opening_reading
 
 
 @pytest.fixture(scope="module")
@@ -133,6 +134,182 @@ def test_freeze_summary_is_not_a_plan_and_all_formats_share_its_reading(known_br
         assert "必要结构待证" in text or "必要结构已证" in text
     assert "追价上限" not in opening_reading(brief)[-1]
     assert "首目标" not in opening_reading(brief)[-1]
+
+
+@pytest.fixture
+def equivalent_readings(known_brief):
+    brief = known_brief.brief
+    ref = brief.reading.observation_references[0]
+    first = next(card for card in brief.cards if card.scenario_id == ref.scenario_id).model_copy(
+        update={"role": "PRIMARY"}
+    )
+    second = first.model_copy(
+        update={
+            "scenario_id": "same-evidence-alternate",
+            "structure_key": "other-structural-count",
+            "role": "ALTERNATE",
+            "original_rank": 2,
+            "relative_weight": 0.02,
+        }
+    )
+    return brief.model_copy(
+        update={
+            "cards": (first, second),
+            "outlook": None,
+            "reading": brief.reading.model_copy(
+                update={
+                    "observation_references": (
+                        ref,
+                        ref.model_copy(update={"scenario_id": second.scenario_id}),
+                    )
+                }
+            ),
+        }
+    )
+
+
+def test_equivalent_readings_fold_only_the_headline(equivalent_readings):
+    brief = equivalent_readings
+    original = brief.model_dump()
+    assert [group.indices for group in _reading_groups(brief)] == [(0, 1)]
+    assert "同条件同核验状态" in opening_reading(brief)[1]
+    assert "主选/备选 1" in opening_reading(brief)[2]
+    screen = StringIO()
+    render_brief_summary(brief, is_index=True, console=Console(file=screen, width=400))
+    for artifact in (screen.getvalue(), brief_markdown(brief), brief_html(brief)):
+        assert "同条件同核验状态" in artifact
+    assert "### 备选 1" in brief_markdown(brief)
+    assert brief.model_dump() == original
+
+
+@pytest.mark.parametrize("difference", ["direction", "stage", "condition", "proof", "witness"])
+def test_same_headline_cannot_fold_different_evidence_or_terms(equivalent_readings, difference):
+    brief = equivalent_readings
+    first, other = brief.cards
+    reading = brief.reading
+    if difference == "direction":
+        other = other.model_copy(
+            update={"next_leg_bias": "DOWN" if first.next_leg_bias == "UP" else "UP"}
+        )
+    elif difference == "stage":
+        other = other.model_copy(update={"stage": "DIFFERENT_STAGE"})
+    elif difference == "condition":
+        condition = other.conditions[0]
+        other = other.model_copy(
+            update={
+                "conditions": (
+                    condition.model_copy(update={"price": condition.price + 1}),
+                    *other.conditions[1:],
+                )
+            }
+        )
+    elif difference == "proof":
+        other = other.model_copy(
+            update={
+                "structure": other.structure.model_copy(
+                    update={"reasons": (*other.structure.reasons, "UNCONFIRMED_BOUNDARY")}
+                )
+            }
+        )
+    else:
+        ref, alternate = reading.observation_references
+        reading = reading.model_copy(
+            update={
+                "observation_references": (
+                    ref,
+                    alternate.model_copy(update={"confirmation_raw_bar_id": "different-witness"}),
+                )
+            }
+        )
+    variant = brief.model_copy(update={"cards": (first, other), "reading": reading})
+    assert [group.indices for group in _reading_groups(variant)] == [(0,), (1,)]
+    assert "同条件同核验状态" not in opening_reading(variant)[1]
+
+
+def test_headline_names_a_recorded_subdivision_gap(equivalent_readings):
+    brief = equivalent_readings
+    card = brief.cards[0]
+    tree = card.structure
+    root = next(node for node in tree.nodes if node.node_id == tree.root_id)
+    link = root.child_links[0].model_copy(
+        update={"status": "PENDING", "reason_code": "UNCONFIRMED_BOUNDARY"}
+    )
+    optional = root.child_links[1].model_copy(
+        update={"status": "PENDING", "reason_code": "OPTIONAL_DEPTH_DISABLED"}
+    )
+    updated = root.model_copy(update={"child_links": (link, optional, *root.child_links[2:])})
+    tree = tree.model_copy(
+        update={
+            "status": "PENDING",
+            "nodes": tuple(
+                updated if item.node_id == tree.root_id else item for item in tree.nodes
+            ),
+        }
+    )
+    brief = brief.model_copy(update={"cards": (card.model_copy(update={"structure": tree}),)})
+    headline = opening_reading(brief)[1]
+    assert f"{link.wave_label} 浪边界拐点尚未确认" in headline
+    assert f"（{link.wave_label}、{optional.wave_label}" not in headline
+
+
+@pytest.mark.parametrize("witness_field", ["bar_id", "raw_confirmation_bar_id"])
+def test_pending_proof_keeps_each_confirmed_pivot_witness(equivalent_readings, witness_field):
+    brief = equivalent_readings
+    cards = tuple(card.model_copy(update={"classical_guidance": None}) for card in brief.cards)
+    reading = brief.reading.model_copy(update={"observation_references": ()})
+    tree = cards[1].structure
+    root = next(node for node in tree.nodes if node.node_id == tree.root_id)
+    assert root.status == "PENDING"
+    point = next(point for point in root.points if point.pivot.state == "CONFIRMED")
+    changed = point.model_copy(update={witness_field: f"different-{witness_field}"})
+    new_root = root.model_copy(
+        update={
+            "points": tuple(
+                changed if item.point_id == point.point_id else item for item in root.points
+            )
+        }
+    )
+    new_tree = tree.model_copy(
+        update={
+            "nodes": tuple(
+                new_root if item.node_id == tree.root_id else item for item in tree.nodes
+            )
+        }
+    )
+    original = Brief.model_validate(brief.model_copy(update={"cards": cards, "reading": reading}))
+    altered = Brief.model_validate(
+        original.model_copy(
+            update={"cards": (cards[0], cards[1].model_copy(update={"structure": new_tree}))}
+        )
+    )
+    assert [group.indices for group in _reading_groups(original)] == [(0, 1)]
+    assert [group.indices for group in _reading_groups(altered)] == [(0,), (1,)]
+    assert "同条件同核验状态" not in opening_reading(altered)[1]
+
+
+def test_headline_prioritizes_recorded_unverified_triangle_parent(equivalent_readings):
+    brief = equivalent_readings
+    card = brief.cards[0].model_copy(
+        update={"pattern_type": "TRIANGLE", "classical_guidance": None}
+    )
+    tree = card.structure
+    root = next(node for node in tree.nodes if node.node_id == tree.root_id)
+    updated = root.model_copy(
+        update={
+            "pattern_type": "TRIANGLE",
+            "reasons": ("TRIANGLE_SUBDIVISION_UNVERIFIED", "TRIANGLE_PARENT_UNVERIFIED"),
+        }
+    )
+    tree = tree.model_copy(
+        update={
+            "status": "PENDING",
+            "nodes": tuple(
+                updated if item.node_id == tree.root_id else item for item in tree.nodes
+            ),
+        }
+    )
+    brief = brief.model_copy(update={"cards": (card.model_copy(update={"structure": tree}),)})
+    assert "三角形父位未证" in opening_reading(brief)[1]
 
 
 def test_reference_cannot_be_rebound_to_another_confirmation_or_cutoff(known_brief):

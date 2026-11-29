@@ -161,12 +161,19 @@ def render_outlook(brief: Brief, *, console: Console | None = None) -> None:
 
 
 def _summary_lines(
-    brief: Brief, *, is_index: bool, automatic: bool, config: str | Path | None
+    brief: Brief,
+    *,
+    is_index: bool,
+    automatic: bool,
+    config: str | Path | None,
+    budget_note: str | None = None,
 ) -> Iterator[str]:
     intraday = brief.index_context.intraday if brief.index_context else None
     opening = opening_reading(brief)
     if opening:
         yield from opening
+        if budget_note:
+            yield budget_note
     if not opening and brief.last_bar_end_at is not None:
         end = market_time_text(brief.last_bar_end_at, brief.symbol)
         if intraday:
@@ -282,6 +289,7 @@ def render_brief_summary(
     automatic: bool = False,
     config: str | Path | None = None,
     console: Console | None = None,
+    budget_note: str | None = None,
 ) -> None:
     console = console or Console()
     console.print(
@@ -297,13 +305,17 @@ def render_brief_summary(
     )
     if brief.retrospective:
         console.print("模型结果为回顾性重算。", style="yellow")
-    for line in _summary_lines(brief, is_index=is_index, automatic=automatic, config=config):
+    for line in _summary_lines(
+        brief, is_index=is_index, automatic=automatic, config=config, budget_note=budget_note
+    ):
         console.print(line, markup=False)
     if not automatic:
         console.print("详见报告，或用 --details 查看完整终端简报。", style="dim", markup=False)
 
 
-def render_brief(brief: Brief, result: AnalysisResult | None = None) -> None:
+def render_brief(
+    brief: Brief, result: AnalysisResult | None = None, *, budget_note: str | None = None
+) -> None:
     console = Console()
     intraday = brief.timeframe.endswith("m")
     console.print(
@@ -340,6 +352,8 @@ def render_brief(brief: Brief, result: AnalysisResult | None = None) -> None:
     console.print()
     for line in (*opening_reading(brief), *observation_evidence_lines(brief)):
         console.print(line, markup=False)
+    if budget_note:
+        console.print(budget_note, markup=False)
     if sections := guidance_sections(brief):
         console.print("单指数预案", style="bold")
         for name, lines in sections:

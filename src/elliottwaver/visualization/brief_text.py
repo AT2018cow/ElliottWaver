@@ -2,6 +2,7 @@
 
 from datetime import datetime
 from decimal import Decimal
+from itertools import pairwise
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
@@ -1688,6 +1689,128 @@ def _reading_groups(brief: Brief) -> tuple[_ReadingGroup, ...]:
     return tuple(_ReadingGroup(tuple(members), levels) for members, levels in groups.values())
 
 
+def _scenario_groups(
+    brief: Brief, groups: tuple[_ReadingGroup, ...]
+) -> tuple[tuple[_ReadingGroup, ...], ...]:
+    """Group displayed counts by the same observable hypothesis, not by score."""
+    scenarios: dict[str | int, list[_ReadingGroup]] = {}
+    refs = brief.reading.observation_references if brief.reading else ()
+    for group in groups:
+        index = group.indices[0]
+        card = brief.cards[index]
+        tree = card.structure
+        root = (
+            next((node for node in tree.nodes if node.node_id == tree.root_id), None)
+            if tree
+            else None
+        )
+        key: str | int = index
+        if group.levels and root is not None and card.next_leg_bias != "UNKNOWN":
+            key = digest(
+                (
+                    card.next_leg_bias,
+                    card.pattern_direction,
+                    card.stage,
+                    card.degree,
+                    card.parent_context,
+                    card.parent_pattern,
+                    card.parent_degree,
+                    card.parent_wave_label,
+                    card.parent_options,
+                    card.conditions,
+                    card.target_zones,
+                    tuple(
+                        ref.model_dump(mode="json", exclude={"scenario_id"})
+                        for ref in refs
+                        if ref.scenario_id == card.scenario_id
+                    ),
+                    tree.status,
+                    _proof_reading(card),
+                    _proof_gap_reading(card),
+                    tuple(
+                        tuple(
+                            point.model_dump(mode="json", exclude={"point_id"})
+                            for point in node.points
+                            if point.pivot.state in {"CONFIRMED", "SEED"}
+                        )
+                        for node in tree.nodes
+                    ),
+                )
+            )
+        scenarios.setdefault(key, []).append(group)
+    return tuple(tuple(members) for members in scenarios.values())
+
+
+def _linked_weekly_reading(brief: Brief, daily: BriefCard, weekly: BriefCard) -> str | None:
+    """Describe a witnessed leg without promoting it to a forecast for either period."""
+    period = brief.weekly
+    if (
+        brief.timeframe != "1d"
+        or period is None
+        or period.timeframe != "1w"
+        or not brief.reading
+        or not period.reading
+        or brief.reading.market.state != "CHECKED"
+        or period.reading.market.state != "CHECKED"
+        or not daily.structure
+        or daily.structure.status != "VERIFIED"
+        or not weekly.structure
+        or weekly.structure.status == "REJECTED"
+    ):
+        return None
+    cutoff = brief.evidence_as_of or brief.as_of
+    daily_root = next(
+        (n for n in daily.structure.nodes if n.node_id == daily.structure.root_id), None
+    )
+    weekly_root = next(
+        (n for n in weekly.structure.nodes if n.node_id == weekly.structure.root_id), None
+    )
+    if (
+        not daily_root
+        or not weekly_root
+        or daily_root.timeframe != "1d"
+        or weekly_root.timeframe != "1w"
+    ):
+        return None
+    live = brief.mode == "LIVE"
+    daily_points = tuple(p.pivot.extreme_bar_id for p in daily_root.points)
+    if not all(p.within(brief.as_of, cutoff, live=live) for p in daily_root.points):
+        return None
+    weekly_legs = {
+        (leg.wave_label, (a.pivot.extreme_bar_id, b.pivot.extreme_bar_id))
+        for a, b in pairwise(weekly_root.points)
+        for leg in weekly_root.child_links
+        if (leg.left_id, leg.right_id) == (a.point_id, b.point_id)
+        and a.pivot.state == b.pivot.state == "CONFIRMED"
+        and a.within(brief.as_of, cutoff, live=live)
+        and b.within(brief.as_of, cutoff, live=live)
+    }
+    links = {
+        relation.parent_wave_label
+        for relation in brief.wave_relations
+        if relation.daily_scenario_id == daily.scenario_id
+        and relation.weekly_scenario_id == weekly.scenario_id
+        and relation.status == "VERIFIED"
+        and relation.relation == "EXACT_LEG"
+        and relation.relative_degree is not None
+        and relation.relative_degree.known_at <= cutoff
+        and len(daily_points) >= 2
+        and relation.daily_point_ids == daily_points
+        and (relation.parent_wave_label, relation.weekly_point_ids) in weekly_legs
+    }
+    if len(links) != 1:
+        return None
+    leg = next(iter(links))
+    role = ""
+    if (
+        weekly.pattern_type == "IMPULSE"
+        and leg in {"2", "4", "W2", "W4"}
+        and daily.pattern_direction != weekly.pattern_direction
+    ):
+        role = "（已证反弹段）" if daily.pattern_direction == "UP" else "（已证回落段）"
+    return f"已证日线结构对应周线浪 {leg}{role}，后续倾向仍分别观察"
+
+
 def opening_reading(brief: Brief) -> tuple[str, ...]:
     if brief.reading is None:
         market = "CN" if brief.symbol.endswith((".SH", ".SZ", ".BJ")) else "US"
@@ -1702,6 +1825,9 @@ def opening_reading(brief: Brief) -> tuple[str, ...]:
         market += " · " + _market_line(other, brief.symbol)
 
     groups = _reading_groups(brief)
+    scenarios = _scenario_groups(brief, groups)
+    representatives = tuple(members[0] for members in scenarios)
+    scenario_members = {members[0].indices[0]: members[1:] for members in scenarios}
 
     def describe(label: str, group: _ReadingGroup) -> str:
         item = brief.cards[group.indices[0]]
@@ -1718,14 +1844,16 @@ def opening_reading(brief: Brief) -> tuple[str, ...]:
             if len(group.indices) > 1
             else ""
         )
+        siblings = scenario_members[group.indices[0]]
+        if siblings:
+            names = "、".join(card_role(i) for row in siblings for i in row.indices)
+            folded += f"（同一观察情景另含 {names}，数法分别保留）"
         return f"{label} {title}，{next_leg}{evidence}{folded}"
 
     card = brief.cards[0] if brief.cards else None
-    main = describe("主选", groups[0]) if groups else "没有合格候选"
-    judgment = f"判断 · {main} · {_search_line(brief)}"
-    alternate = None
-    if card is not None:
-        alternatives = groups[1:]
+    selected = representatives[:1]
+    if card is not None and selected:
+        alternatives = representatives[1:]
         opposite = {"UP": "DOWN", "DOWN": "UP"}.get(card.next_leg_bias)
         alternate = next(
             (row for row in alternatives if brief.cards[row.indices[0]].next_leg_bias == opposite),
@@ -1742,7 +1870,14 @@ def opening_reading(brief: Brief) -> tuple[str, ...]:
                 alternatives[0] if alternatives else None,
             )
         if alternate is not None:
-            judgment += f" · {describe(card_role(alternate.indices[0]), alternate)}"
+            selected += (alternate,)
+        # The grouping key already separates conflicting witnesses and parent
+        # roles. Equal prices alone cannot hide one of those observations.
+        selected += tuple(row for row in alternatives if row != alternate and row.levels)[:1]
+    main = describe("主选", selected[0]) if selected else "没有合格候选"
+    judgment = f"判断 · {main} · {_search_line(brief)}"
+    for group in selected[1:]:
+        judgment += f" · {describe(card_role(group.indices[0]), group)}"
     if other is not None and other.cards:
         context = other.cards[0]
         judgment += (
@@ -1751,7 +1886,22 @@ def opening_reading(brief: Brief) -> tuple[str, ...]:
         )
         if other.reading is not None and other.reading.search.state == "TRUNCATED":
             judgment += f"，{_search_line(other)}"
-        if brief.cross_timeframe is not None:
+        if (
+            other.timeframe == "1w"
+            and other.market_asof < brief.market_asof
+            and other.reading
+            and other.reading.market.state == "CHECKED"
+        ):
+            judgment += f" · 周线仅采用截至 {other.market_asof} 的完整周"
+        if card is not None and (linked := _linked_weekly_reading(brief, card, context)):
+            judgment += f" · {linked}"
+        elif brief.timeframe == "1d" and other.timeframe == "1w":
+            judgment += " · " + (
+                "日周倾向不同，关系待核"
+                if card and {card.next_leg_bias, context.next_leg_bias} == {"UP", "DOWN"}
+                else "跨周期关系待核"
+            )
+        elif brief.cross_timeframe is not None:
             if (
                 brief.cross_timeframe.state in {"ALIGNED", "CONFLICT"}
                 and card
@@ -1786,24 +1936,27 @@ def opening_reading(brief: Brief) -> tuple[str, ...]:
             )
             + "）"
         )
-    elif observed := tuple(group for group in groups if group.levels):
+    elif observed := tuple(group for group in selected if group.levels):
         parts = []
-        if alternate in observed and alternate != observed[0]:
-            observed = (
-                observed[0],
-                alternate,
-                *(group for group in observed[1:] if group != alternate),
-            )
-        for group in observed[:2]:
+        advances = {
+            (ref.scenario_id, ref.condition)
+            for ref in brief.reading.observation_references
+            if ref.advances_stage
+        }
+        for group in observed:
+            owner = brief.cards[group.indices[0]].scenario_id
             parts.append(
                 "/".join(card_role(i) for i in group.indices)
                 + " "
                 + "、".join(
-                    f"{_STATIC_LEVELS[level.kind]} {condition_price_text(level)}"
+                    f"{'推进条件' if (owner, level) in advances else _STATIC_LEVELS[level.kind]} "
+                    f"{timeframe_text(brief.timeframe)}{condition_price_text(level)}"
                     for level in group.levels
                 )
             )
         usage += "仅观察，非正式预案 · " + " · ".join(parts)
+        if len(parts) > 1:
+            usage += " · 一套数法失效不确认另一套"
     elif brief.reading is None:
         usage += "静态观察证据未记录"
     else:

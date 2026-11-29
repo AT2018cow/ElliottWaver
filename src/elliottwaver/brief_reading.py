@@ -309,6 +309,7 @@ def _observation_references(
             for bar in stage_bars
         ):
             continue
+        advances = {item.condition for item in projection.conditions if item.role == "ADVANCE"}
         for level, anchor in projection.observation_anchors:
             point = points.get(anchor.pivot_id)
             if (
@@ -356,6 +357,7 @@ def _observation_references(
                     confirmation_raw_bar_id=raw_confirm.bar_id,
                     known_at=known,
                     condition=level,
+                    advances_stage=True if level in advances else None,
                 )
             )
     return tuple(refs)

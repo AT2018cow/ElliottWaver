@@ -7,12 +7,14 @@ import json
 import math
 import re
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
 from pydantic import AwareDatetime, Field, model_validator
 
+from elliottwaver.budget_reading import BudgetReference, budget_cache_path, read_budget_reference
 from elliottwaver.config import CLASSICAL_STRATIFIED_ID
 from elliottwaver.schemas.market import AnalysisRequest, Contract
 from elliottwaver.timeframes import Timeframe
@@ -396,6 +398,72 @@ def _comparison_markdown(cases: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _cache_budget_reference(root: Path, run_id: str, case: Cell, rows: dict, summary: dict) -> None:
+    record = summary.get("retain-8000")
+    if case.request.timeframe != "1d" or record is None:
+        return
+    pair = record["pair"]
+    if pair["comparison"] != "SAME_INPUT":
+        return
+    setting = pair["setting"]
+    if (setting["axis"], setting["after"]) != ("classical_max_candidates", 8000):
+        return
+    baseline = rows["baseline"][0]
+    delta = pair["decision_delta"]
+    reference = BudgetReference(
+        run_id=run_id,
+        case_id=case.id,
+        symbol=case.source.symbol,
+        feed=case.source.feed,
+        adjustment=case.source.adjustment,
+        entrypoint=case.entrypoint,
+        mode=baseline["evidence_mode"],
+        last_end_at=baseline["prepared"]["last_end"],
+        market_session=baseline["prepared"]["last_session"],
+        market_cutoff=case.request.as_of,
+        evidence_cutoff=case.request.knowledge_cutoff,
+        recorded_at=datetime.now(UTC),
+        source_hash=baseline["source_hash"],
+        baseline_identity=baseline.get("brief_budget_identity"),
+        old_limit=setting["before"],
+        new_limit=8000,
+        repeated=summary["baseline"]["repeat"] == record["repeat"] == "MATCH",
+        ranks=tuple(
+            {
+                "rank": item["rank"],
+                "before": (item["before"] or {}).get("next_leg_bias"),
+                "after": (item["after"] or {}).get("next_leg_bias"),
+                "changed": bool(item["changed_fields"]),
+            }
+            for item in delta["top_three"]
+        ),
+        unexamined_ranks=tuple(delta["unexamined_ranks"]),
+        finding=delta["finding"],
+    )
+    series = (reference.symbol, reference.feed, reference.adjustment)
+    paths = []
+    if reference.mode == "FROZEN_DATA_REPLAY":
+        paths.append(budget_cache_path(root, *series))
+    if reference.entrypoint == "brief" and reference.baseline_identity:
+        paths.append(
+            budget_cache_path(root, *series, baseline_identity=reference.baseline_identity)
+        )
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            previous = read_budget_reference(path)
+            if (
+                previous is None
+                or previous.mode != reference.mode
+                or (previous.last_end_at, previous.entrypoint == "brief", previous.recorded_at)
+                <= (reference.last_end_at, reference.entrypoint == "brief", reference.recorded_at)
+            ):
+                atomic_write(
+                    path, canonical_json({"reference": reference, "digest": digest(reference)})
+                )
+
+
 def execute(args: argparse.Namespace) -> tuple[Path, bool]:
     reg_bytes = args.registration.read_bytes()
     config_bytes = args.config.read_bytes()
@@ -442,6 +510,7 @@ def execute(args: argparse.Namespace) -> tuple[Path, bool]:
             atomic_write(identity, canonical_json(manifest))
         summary = {}
         valid = True
+        cache_rows = []
         for case in cases:
             sample = case.source.model_dump(mode="json")
             sample["root"] = str((ROOT / sample["root"]).resolve())
@@ -492,6 +561,29 @@ def execute(args: argparse.Namespace) -> tuple[Path, bool]:
                     "pair": comparison,
                 }
             summary[case.id] = {"reason": case.reason, "cohort": case.cohort, "variants": reports}
+            if getattr(args, "brief_cache", None) is not None and "retain-8000" in reports:
+                # Keep only the small export inputs, not every worker's candidate pool.
+                original = complete["baseline"][0]
+                cache_rows.append(
+                    (
+                        case,
+                        {
+                            "baseline": [
+                                {
+                                    key: original[key]
+                                    for key in (
+                                        "prepared",
+                                        "source_hash",
+                                        "evidence_mode",
+                                        "brief_budget_identity",
+                                    )
+                                    if key in original
+                                }
+                            ]
+                        },
+                        {name: reports[name] for name in ("baseline", "retain-8000")},
+                    )
+                )
             atomic_write(
                 output / "summary.json",
                 canonical_json(
@@ -503,6 +595,9 @@ def execute(args: argparse.Namespace) -> tuple[Path, bool]:
                 ),
             )
             atomic_write(output / "comparison.md", _comparison_markdown(summary))
+        if valid:
+            for case, rows, reports in cache_rows:
+                _cache_budget_reference(args.brief_cache, run_id, case, rows, reports)
     return output, valid
 
 
@@ -525,6 +620,9 @@ def main() -> int:
     )
     parser.add_argument("--run-id")
     parser.add_argument("--output-root", type=Path, default=ROOT / "reports/search-usability")
+    parser.add_argument(
+        "--brief-cache", type=Path, help="export valid retain-8000 pairs to a daily CLI cache root"
+    )
     args = parser.parse_args()
     if (
         args.repeat < 1

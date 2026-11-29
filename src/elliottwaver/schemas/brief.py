@@ -163,6 +163,13 @@ class ObservationReference(Contract):
     confirmation_raw_bar_id: str
     known_at: AwareDatetime
     condition: LevelCondition
+    advances_stage: Literal[True] | None = Field(None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def advancing_condition(self):
+        if self.advances_stage and self.condition.kind != "CONFIRMATION":
+            raise ValueError("a static advance must cite a confirmation condition")
+        return self
 
 
 class BriefReading(Contract):

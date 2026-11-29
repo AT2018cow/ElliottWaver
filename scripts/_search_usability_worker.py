@@ -13,6 +13,7 @@ from time import perf_counter
 import pyarrow
 
 from elliottwaver.brief import build_brief
+from elliottwaver.budget_reading import budget_baseline_identity
 from elliottwaver.config import Settings
 from elliottwaver.data.quality import missing_intervals
 from elliottwaver.data.snapshots import SnapshotStore
@@ -36,6 +37,7 @@ def _prefix(bundle: MarketDataBundle) -> dict:
         "bar_count": len(bundle.bars),
         "first_start": first.start_at.isoformat(),
         "last_end": last.end_at.isoformat(),
+        "last_session": last.session_date.isoformat(),
         "last_raw_id": last.bar_id,
         "last_available_at": last.usable_at.isoformat(),
         "last_observed_at": last.observed_at.isoformat() if last.observed_at is not None else None,
@@ -287,6 +289,7 @@ def run_search_cell(task: dict) -> dict:
         "computation_hash": config.computation_hash,
         "non_search_config_digest": digest(config.model_dump(mode="json", exclude={"search"})),
         "source_hash": source_hash,
+        "brief_budget_identity": budget_baseline_identity(run.brief) if run is not None else None,
         "search": config.search.model_dump(mode="json"),
         "rounds": [
             {

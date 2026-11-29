@@ -24,6 +24,7 @@ from typer.core import TyperCommand, TyperGroup
 
 from elliottwaver import __version__
 from elliottwaver.brief import attach_previous, build_brief
+from elliottwaver.budget_reading import budget_reading
 from elliottwaver.cli.console_render import render_brief, render_brief_summary, render_result
 from elliottwaver.cli.daily import (
     DAILY_HELP,
@@ -611,7 +612,11 @@ def run_automatic(symbol: str, *, config: Path | None = None) -> None:
                 _show_previous_daily(console, instrument, settings, exc.readiness.expected_session)
             return exc.exit_code
         render_brief_summary(
-            run.brief, is_index=instrument.asset_type == "INDEX", automatic=True, console=console
+            run.brief,
+            is_index=instrument.asset_type == "INDEX",
+            automatic=True,
+            console=console,
+            budget_note=budget_reading(run.brief, settings.cache.directory),
         )
         if timeframe == "1d" and (
             waiting := waiting_for_cn_index_daily(
@@ -711,14 +716,15 @@ def run_brief(
     if json_output:
         print(canonical_json(run.brief))
     else:
+        note = budget_reading(run.brief, settings.cache.directory)
         if (
             instrument.asset_type == "INDEX"
             and run.brief.timeframe in {"1d", "15m"}
             and not details
         ):
-            render_brief_summary(run.brief, is_index=True, config=config)
+            render_brief_summary(run.brief, is_index=True, config=config, budget_note=note)
         else:
-            render_brief(run.brief, run.result)
+            render_brief(run.brief, run.result, budget_note=note)
         _show_report_entry(Console(), output)
     if open_browser and "html" in formats:
         webbrowser.open((output / "index.html").resolve().as_uri())

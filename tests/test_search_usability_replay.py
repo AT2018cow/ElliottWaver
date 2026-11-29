@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 from pydantic import ValidationError
 
+from elliottwaver.budget_reading import budget_cache_path, read_budget_reference
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.data.snapshots import SnapshotStore
 from scripts import compare_search_usability as compare
@@ -171,10 +172,11 @@ def test_decision_delta_detects_conditions_and_a_lost_reverse_even_with_same_dir
 def test_markdown_withholds_first_pair_for_bad_repeat(tmp_path, monkeypatch, side, failure):
     args = _args(tmp_path, repeat=2)
     args.baseline_only = False
+    args.brief_cache = tmp_path / "reading-cache"
     _register(
         args,
         _cell(demo_bundle("000688.SH"), tmp_path),
-        perturbations=[{"id": "wider", "axis": "beam_width", "value": 200}],
+        perturbations=[{"id": "retain-8000", "axis": "classical_max_candidates", "value": 8000}],
     )
     calls = {"baseline": 0, "variant": 0}
 
@@ -193,7 +195,7 @@ def test_markdown_withholds_first_pair_for_bad_repeat(tmp_path, monkeypatch, sid
             "evidence_mode": "FROZEN_DATA_REPLAY",
             "non_search_config_digest": "same",
             "engine_version": "engine",
-            "search": {"beam_width": 200 if task["change"] else 128},
+            "search": {"classical_max_candidates": 8000 if task["change"] else 6000},
             "rounds": [
                 {
                     "status": "OK",
@@ -209,6 +211,7 @@ def test_markdown_withholds_first_pair_for_bad_repeat(tmp_path, monkeypatch, sid
     monkeypatch.setattr(compare, "run_worker", run)
     output, valid = compare.execute(args)
     assert not valid
+    assert not args.brief_cache.exists()
     markdown = (output / "comparison.md").read_text()
     assert "基线复跑" in markdown and "对照组复跑" in markdown
     assert "复跑记录不完整" in markdown if failure == "TIMEOUT" else "复跑结果不一致" in markdown
@@ -307,3 +310,58 @@ def test_worker_pins_both_clocks_and_does_not_import_daily_preferences(tmp_path,
     assert new["rounds"][0]["display_limit"] == 1
     assert old["source"]["manifest_sha256"] == new["source"]["manifest_sha256"]
     assert new["evidence_mode"] == "LIVE_CLOCK_SIMULATION"
+
+
+def test_offline_worker_exports_frozen_fallback_and_simulation_separately(tmp_path):
+    args = _args(tmp_path)
+    args.baseline_only = False
+    args.brief_cache = tmp_path / "reading-cache"
+    bundle = demo_bundle("000688.SH")
+    rows = tuple(bar.model_copy(update={"observed_at": bar.usable_at}) for bar in bundle.bars)
+    bundle = bundle.model_copy(update={"bars": rows, "raw_bars": rows})
+    SnapshotStore(tmp_path / "cache").save(bundle)
+    cell = _cell(bundle, tmp_path)
+    cell["entrypoint"] = "brief"
+    simulation = _cell(bundle, tmp_path, label="live-simulation")
+    simulation["entrypoint"] = "brief"
+    simulation["request"].update(
+        mode="LIVE", evidence_as_of=(bundle.as_of + timedelta(seconds=15)).isoformat()
+    )
+    _register(
+        args,
+        cell,
+        simulation,
+        perturbations=[{"id": "retain-8000", "axis": "classical_max_candidates", "value": 8000}],
+    )
+    output, valid = compare.execute(args)
+    assert valid, (output / "comparison.md").read_text()
+    note = read_budget_reference(
+        budget_cache_path(
+            args.brief_cache,
+            bundle.instrument.canonical_symbol,
+            bundle.provenance.feed,
+            bundle.provenance.adjustment,
+        )
+    )
+    assert note is not None and note.baseline_identity
+    assert note.last_end_at == bundle.raw_bars[-1].end_at
+    assert note.market_session == bundle.raw_bars[-1].session_date
+    assert (note.old_limit, note.new_limit) == (6000, 8000)
+    assert note.entrypoint == "brief" and not note.repeated and note.mode == "FROZEN_DATA_REPLAY"
+    baseline = json.loads((output / "cases/live-simulation/baseline/1.json").read_text())["result"]
+    exact_identity = baseline["brief_budget_identity"]
+    simulated = read_budget_reference(
+        budget_cache_path(
+            args.brief_cache,
+            note.symbol,
+            note.feed,
+            note.adjustment,
+            baseline_identity=exact_identity,
+        )
+    )
+    assert simulated is not None and simulated.mode == "LIVE_CLOCK_SIMULATION"
+    assert simulated.baseline_identity == exact_identity != note.baseline_identity
+    assert (
+        simulated.last_end_at == note.last_end_at
+        and simulated.evidence_cutoff > note.evidence_cutoff
+    )

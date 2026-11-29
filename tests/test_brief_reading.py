@@ -7,23 +7,37 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from elliottwaver.brief import build_brief
-from elliottwaver.brief_reading import market_reading
+from elliottwaver.brief_reading import _observation_references, market_reading
+from elliottwaver.budget_reading import (
+    BudgetReference,
+    budget_baseline_identity,
+    budget_cache_path,
+    budget_reading,
+)
 from elliottwaver.cli.console_render import render_brief_summary
 from elliottwaver.config import Settings
 from elliottwaver.data.calendar import bar_window, load_calendar
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.data.periods import as_weekly, intraday_windows
+from elliottwaver.engine.projector import Projection
 from elliottwaver.schemas.brief import Brief, BriefCrossTimeframe, BriefPeriod, BriefPrevious
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
+from elliottwaver.schemas.outlook import OutlookCondition
+from elliottwaver.schemas.wave import RelativeDegree, WaveRelation
 from elliottwaver.service import AnalysisService
-from elliottwaver.util import digest
+from elliottwaver.util import canonical_json, digest, package_source_digest
 from elliottwaver.visualization.brief_formatter import (
     brief_html,
     brief_markdown,
     publish_brief,
     read_brief_report,
 )
-from elliottwaver.visualization.brief_text import _reading_groups, history_reading, opening_reading
+from elliottwaver.visualization.brief_text import (
+    _reading_groups,
+    _scenario_groups,
+    history_reading,
+    opening_reading,
+)
 
 
 @pytest.fixture(scope="module")
@@ -600,7 +614,7 @@ def test_opposing_pending_background_is_shown_without_deciding_direction(known_b
         brief.model_copy(update={"cards": (pending,), "weekly": weekly, "cross_timeframe": cross})
     )[1]
     assert "下一段偏上行" in text and "周线候选下一段偏下行" in text
-    assert "必要结构待证" in text and "跨周期关系待核" in text
+    assert "必要结构待证" in text and "日周倾向不同，关系待核" in text
     assert "结构已完成" not in text and "必要结构已证" not in text
 
 
@@ -637,3 +651,295 @@ def test_comparison_states_are_separate_and_legacy_reading_is_unknown(known_brie
     assert saved.brief_digest == legacy.brief_digest and saved.reading is None
     assert "未记录" in opening_reading(saved)[0]
     assert "未记录" in opening_reading(saved)[2]
+
+
+def test_local_advance_preserves_operator_and_never_issues_plan(known_brief):
+    run = known_brief
+    brief = run.brief
+    ref = brief.reading.observation_references[0]
+    owner = next(card for card in brief.cards if card.scenario_id == ref.scenario_id)
+    root = next(node for node in owner.structure.nodes if node.node_id == owner.structure.root_id)
+    anchor = next(p.pivot for p in root.points if p.pivot.pivot_id == ref.pivot_id)
+    level = ref.condition.model_copy(update={"kind": "CONFIRMATION"})
+    card = owner.model_copy(update={"conditions": (level,)})
+    projection = Projection(
+        (OutlookCondition(role="ADVANCE", condition=level),),
+        (),
+        (),
+        None,
+        "DOWN",
+        "UP",
+        observation_anchors=((level, anchor),),
+    )
+    references = _observation_references(
+        _request(run.source),
+        run.result,
+        run.prepared,
+        run.source,
+        0,
+        (card,),
+        {card.scenario_id: projection},
+    )
+    assert len(references) == 1 and references[0].advances_stage
+    summary = brief.model_copy(
+        update={
+            "cards": (card,),
+            "outlook": None,
+            "reading": brief.reading.model_copy(update={"observation_references": references}),
+        }
+    )
+    text = opening_reading(summary)[-1]
+    assert "仅观察，非正式预案" in text and "推进条件 日线" in text
+    comparison = {"<": "低于", "<=": "不高于", ">": "高于", ">=": "不低于"}
+    assert comparison[level.op] in text
+    assert not any(track.plan for track in summary.index_guidance.tracks)
+
+
+def test_scenario_groups_keep_distinct_counts_and_require_same_conditions(equivalent_readings):
+    brief = equivalent_readings
+    first, second = brief.cards
+    # Distinct count descriptions are not the exact headline-folding case.
+    second = second.model_copy(update={"name": "另一个数法"})
+    brief = brief.model_copy(update={"cards": (first, second)})
+    groups = _reading_groups(brief)
+    assert len(groups) == 2
+    assert _scenario_groups(brief, groups) == (groups,)
+    assert "数法分别保留" in opening_reading(brief)[1]
+    for divergent in (
+        second.model_copy(update={"parent_wave_label": "4"}),
+        second.model_copy(
+            update={
+                "conditions": (
+                    second.conditions[0].model_copy(
+                        update={"price": second.conditions[0].price + 0.01}
+                    ),
+                )
+            }
+        ),
+    ):
+        changed = brief.model_copy(update={"cards": (first, divergent)})
+        assert len(_scenario_groups(changed, _reading_groups(changed))) == 2
+        assert "数法分别保留" not in opening_reading(changed)[1]
+
+
+@pytest.mark.parametrize("weekly_pending", [False, True])
+def test_daily_weekly_text_uses_only_the_exact_visible_parent(known_brief, weekly_pending):
+    brief = known_brief.brief
+    original = brief.cards[0]
+    source_tree = original.structure
+    source_node = next(node for node in source_tree.nodes if node.node_id == source_tree.root_id)
+    daily = original.model_copy(
+        update={
+            "pattern_direction": "UP",
+            "next_leg_bias": "UP",
+            "structure": source_tree.model_copy(update={"status": "VERIFIED"}),
+        }
+    )
+    leg = source_node.child_links[0].model_copy(update={"wave_label": "4"})
+    weekly_points = source_node.points
+    if weekly_pending:
+        unrelated = weekly_points[-1]
+        assert unrelated.point_id not in {leg.left_id, leg.right_id}
+        weekly_points = (
+            *weekly_points[:-1],
+            unrelated.model_copy(
+                update={
+                    "pivot": unrelated.pivot.model_copy(
+                        update={"state": "DEVELOPING", "confirmed_at": None}
+                    )
+                }
+            ),
+        )
+    weekly_root = source_node.model_copy(
+        update={
+            "timeframe": "1w",
+            "child_links": (leg,),
+            "points": weekly_points,
+            "status": "PENDING" if weekly_pending else "VERIFIED",
+            "stage": "W5_DEVELOPING" if weekly_pending else "COMPLETE",
+        }
+    )
+    weekly = daily.model_copy(
+        update={
+            "scenario_id": "proved-weekly",
+            "pattern_direction": "DOWN",
+            "next_leg_bias": "DOWN",
+            "pattern_type": "IMPULSE",
+            "stage": weekly_root.stage,
+            "structure": daily.structure.model_copy(
+                update={
+                    "nodes": (weekly_root,),
+                    "status": weekly_root.status,
+                }
+            ),
+        }
+    )
+    period = BriefPeriod.model_construct(
+        timeframe="1w",
+        status="OK",
+        market_asof=brief.market_asof,
+        input_snapshot_id="weekly",
+        result_digest="weekly",
+        price_coordinate_id=brief.price_coordinate_id,
+        window=brief.window,
+        cards=(weekly,),
+        reading=brief.reading.model_copy(update={"observation_references": ()}),
+    )
+    points = {p.point_id: p.pivot.extreme_bar_id for p in source_node.points}
+    link = WaveRelation.model_construct(
+        weekly_scenario_id=weekly.scenario_id,
+        daily_scenario_id=daily.scenario_id,
+        parent_wave_label="4",
+        status="VERIFIED",
+        relation="EXACT_LEG",
+        weekly_point_ids=(points[leg.left_id], points[leg.right_id]),
+        daily_point_ids=tuple(points.values()),
+        relative_degree=RelativeDegree(known_at=brief.as_of),
+    )
+    view = brief.model_copy(update={"cards": (daily,), "weekly": period, "wave_relations": (link,)})
+    headline = opening_reading(view)[1]
+    assert "已证日线结构对应周线浪 4（已证反弹段）" in headline
+    assert "后续倾向仍分别观察" in headline
+    for incompatible in (
+        link.model_copy(update={"status": "PROVISIONAL"}),
+        link.model_copy(update={"weekly_scenario_id": "another-parent"}),
+        link.model_copy(update={"weekly_point_ids": ("different-start", link.weekly_point_ids[1])}),
+        link.model_copy(
+            update={"relative_degree": RelativeDegree(known_at=brief.as_of + timedelta(seconds=1))}
+        ),
+    ):
+        rejected = view.model_copy(update={"wave_relations": (incompatible,)})
+        assert "日周倾向不同，关系待核" in opening_reading(rejected)[1]
+        assert "已证反弹段" not in opening_reading(rejected)[1]
+    open_leg = weekly_root.model_copy(
+        update={
+            "points": tuple(
+                p.model_copy(update={"pivot": p.pivot.model_copy(update={"state": "DEVELOPING"})})
+                if p.point_id == leg.right_id
+                else p
+                for p in weekly_root.points
+            )
+        }
+    )
+    unresolved = weekly.model_copy(
+        update={
+            "structure": weekly.structure.model_copy(
+                update={"nodes": (open_leg,), "status": "PENDING"},
+            )
+        }
+    )
+    unresolved_view = view.model_copy(
+        update={"weekly": period.model_copy(update={"cards": (unresolved,)})}
+    )
+    assert "日周倾向不同，关系待核" in opening_reading(unresolved_view)[1]
+
+
+def test_cached_budget_remains_optional_dated_and_outside_the_brief(known_brief, tmp_path):
+    brief = known_brief.brief
+    original = brief.model_dump()
+    assert budget_reading(brief, tmp_path) is None
+    base = BudgetReference(
+        run_id="budget-test",
+        case_id="case",
+        symbol=brief.symbol,
+        feed=brief.feed,
+        adjustment=brief.adjustment,
+        entrypoint="brief",
+        mode="FROZEN_DATA_REPLAY",
+        last_end_at=brief.last_bar_end_at,
+        market_session=brief.market_asof,
+        market_cutoff=brief.as_of,
+        evidence_cutoff=brief.as_of,
+        recorded_at=brief.as_of,
+        source_hash=package_source_digest(),
+        baseline_identity=budget_baseline_identity(brief),
+        old_limit=6000,
+        new_limit=8000,
+        repeated=False,
+        finding="CHANGED",
+        ranks=(
+            {"rank": 1, "before": "UP", "after": "UP", "changed": False},
+            {"rank": 2, "before": "UP", "after": "DOWN", "changed": True},
+        ),
+        unexamined_ranks=(3,),
+    )
+    path = budget_cache_path(tmp_path, brief.symbol, brief.feed, brief.adjustment)
+    path.parent.mkdir()
+
+    def store(row):
+        path.write_text(canonical_json({"reference": row, "digest": digest(row)}))
+
+    store(base)
+    note = budget_reading(brief, tmp_path)
+    assert "同输入冻结对照" in note and "排名 2 偏上→偏下" in note
+    assert "未检查排名 3" in note and "单次，未复跑" in note
+    terminal = StringIO()
+    render_brief_summary(
+        brief, is_index=True, console=Console(file=terminal, width=300), budget_note=note
+    )
+    assert note in terminal.getvalue()
+    assert note not in brief_markdown(brief) and brief.model_dump() == original
+    assert budget_reading(brief.model_copy(update={"config_hash": "changed"}), tmp_path) is None
+    live = brief.model_copy(update={"mode": "LIVE", "evidence_as_of": brief.as_of})
+    store(base.model_copy(update={"entrypoint": "analyze"}))
+    note = budget_reading(live, tmp_path)
+    assert "历史冻结参考，非本次简报" in note and "同输入" not in note
+    identity = budget_baseline_identity(live)
+    simulated = base.model_copy(
+        update={"mode": "LIVE_CLOCK_SIMULATION", "baseline_identity": identity}
+    )
+    exact_path = budget_cache_path(
+        tmp_path,
+        brief.symbol,
+        brief.feed,
+        brief.adjustment,
+        baseline_identity=identity,
+    )
+    exact_path.parent.mkdir()
+    exact_path.write_text(canonical_json({"reference": simulated, "digest": digest(simulated)}))
+    assert "同输入离线时钟模拟，非实时验收" in budget_reading(live, tmp_path)
+    revised = live.model_copy(update={"evidence_as_of": brief.as_of + timedelta(seconds=30)})
+    assert budget_reading(revised, tmp_path) == note
+    exact_path.write_text("{}")
+    assert budget_reading(live, tmp_path) == note
+    store(base.model_copy(update={"feed": "wrong"}))
+    assert budget_reading(live, tmp_path) is None
+    store(base.model_copy(update={"last_end_at": brief.as_of + timedelta(days=1)}))
+    assert budget_reading(live, tmp_path) is None
+    path.write_text(path.read_text().replace('"after":"DOWN"', '"after":"UP"'))
+    assert budget_reading(live, tmp_path) is None
+
+
+def test_every_equal_price_scenario_has_a_judgment_and_observation(equivalent_readings):
+    brief = equivalent_readings
+    main, alternate = brief.cards
+    main = main.model_copy(update={"next_leg_bias": "UP"})
+    alternate = alternate.model_copy(update={"next_leg_bias": "DOWN"})
+    third = main.model_copy(
+        update={
+            "scenario_id": "separate-parent",
+            "structure_key": "separate-parent",
+            "role": "ALTERNATE",
+            "original_rank": 3,
+            "parent_wave_label": "4",
+        }
+    )
+    refs = brief.reading.observation_references
+    view = brief.model_copy(
+        update={
+            "cards": (main, alternate, third),
+            "reading": brief.reading.model_copy(
+                update={
+                    "observation_references": (
+                        *refs,
+                        refs[0].model_copy(update={"scenario_id": third.scenario_id}),
+                    )
+                }
+            ),
+        }
+    )
+    assert len(_scenario_groups(view, _reading_groups(view))) == 3
+    _, judgment, observations = opening_reading(view)
+    for line in (judgment, observations):
+        assert line.index("主选") < line.index("备选 1") < line.index("备选 2")
+    assert "备选 2" in brief_markdown(view)

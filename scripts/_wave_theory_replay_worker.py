@@ -131,6 +131,11 @@ def _verified_worker_identity(task: dict, config, wheel_path: str | None) -> dic
 
 def main() -> int:
     task = json.load(sys.stdin)
+    if task.get("purpose") == "search_usability_v1":
+        from _search_usability_worker import run_search_cell
+
+        print(json.dumps(run_search_cell(task)))
+        return 0
     started_at = perf_counter()
     checkpoint_prefix = task.get("checkpoint_prefix")
 

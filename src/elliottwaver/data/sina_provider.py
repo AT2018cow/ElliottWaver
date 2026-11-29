@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from elliottwaver.config import DataConfig
 from elliottwaver.data.adjustment import adjust_to_basis
 from elliottwaver.data.calendar import bar_window, latest_analyzable, load_calendar
+from elliottwaver.data.daily_readiness import DailyBarUnavailable, DailyReadiness, DailySourceFailed
 from elliottwaver.data.periods import (
     SINA_AUCTION_PROFILE,
     expected_starts,
@@ -21,6 +22,10 @@ from elliottwaver.data.quality import normalize_bars
 from elliottwaver.errors import DataError, SourceError
 from elliottwaver.schemas.market import Bar, FactorPoint, Instrument, MarketDataBundle, Provenance
 from elliottwaver.util import digest
+
+
+class SinaTransportError(SourceError):
+    """Failure is known to be at the transport boundary, not a bad response."""
 
 
 def _sina_worker(
@@ -94,7 +99,19 @@ def _sina_worker_body(connection, symbol, start, end, timeframe, asset_type):
             }
         )
     except Exception as exc:
-        connection.send({"error": f"{stage}:{type(exc).__name__}"})
+        retryable = False
+        if stage != "dependencies":
+            from requests import exceptions as transport
+
+            retryable = (
+                isinstance(exc, transport.Timeout)
+                or isinstance(exc, transport.ConnectionError)
+                and not isinstance(exc, (transport.SSLError, transport.ProxyError))
+                or isinstance(exc, transport.HTTPError)
+                and exc.response is not None
+                and exc.response.status_code in {408, 429, 500, 502, 503, 504}
+            )
+        connection.send({"error": f"{stage}:{type(exc).__name__}", "retryable": retryable})
     finally:
         connection.close()
 
@@ -124,13 +141,14 @@ def fetch_sina_payload(
     child.close()
     try:
         if not parent.poll(deadline):
-            raise SourceError("Sina retrieval exceeded its total deadline")
+            raise SinaTransportError("Sina retrieval exceeded its total deadline")
         try:
             payload = parent.recv()
         except EOFError as exc:
             raise SourceError("Sina worker exited without a complete response") from exc
         if payload.get("error"):
-            raise SourceError(
+            error = SinaTransportError if payload.get("retryable") is True else SourceError
+            raise error(
                 f"Sina retrieval failed ({payload['error']}); check AKShare and network access"
             )
         return payload
@@ -168,14 +186,29 @@ class SinaProvider:
         target = target_session(
             calendar, instrument, as_of, timeframe, end, self.config.delayed_access_buffer_minutes
         )
-        payload = self.fetcher(
-            instrument.provider_symbol,
-            start,
-            target,
-            self.config.total_fetch_deadline_seconds,
-            timeframe,
-            asset_type=instrument.asset_type,
-        )
+        index = instrument.asset_type == "INDEX"
+        eligible = bar_window(
+            calendar.session(target), instrument.market, self.config.delayed_access_buffer_minutes
+        )[2]
+        try:
+            payload = self.fetcher(
+                instrument.provider_symbol,
+                start,
+                target,
+                self.config.total_fetch_deadline_seconds,
+                timeframe,
+                asset_type=instrument.asset_type,
+            )
+        except SourceError as exc:
+            if not index:
+                raise
+            raise DailySourceFailed(
+                DailyReadiness(
+                    "SOURCE_FAILED", "sina-index", target, eligible, instrument.timezone
+                ),
+                exc,
+                retryable=isinstance(exc, SinaTransportError),
+            ) from exc
         observed = datetime.now(UTC)
         bars = []
         for row in payload["raw"]:
@@ -207,18 +240,32 @@ class SinaProvider:
         daily_target = latest_analyzable(
             calendar, instrument, as_of, self.config.delayed_access_buffer_minutes, through=end
         )
-        if not raw or raw[-1].session_date != daily_target:
+        missing = None
+        if index and (not raw or raw[-1].session_date != daily_target):
+            missing = DailyReadiness(
+                "MISSING_SESSION",
+                "sina-index",
+                daily_target,
+                eligible,
+                instrument.timezone,
+                raw[-1].session_date if raw else None,
+                observed,
+            )
+            if not raw:
+                raise DailyBarUnavailable(missing)
+        elif not raw or raw[-1].session_date != daily_target:
             raise DataError(f"STALE_DATA: Sina lacks the required {target} session")
         daily, raw_daily, expected = (), (), ()
         if instrument.asset_type == "INDEX":
             factors = ()
             adjusted = raw
+            basis = raw[-1].session_date
             provenance = Provenance(
                 provider="sina-index",
                 feed="sina-index",
                 adjustment="none",
-                basis_date=target,
-                price_coordinate_id=digest(["sina-index", target, "none"]),
+                basis_date=basis,
+                price_coordinate_id=digest(["sina-index", basis, "none"]),
                 factor_hash="",
                 parser_version=f"sina-index-v1/akshare/{payload['version']}",
                 source_timeframe="1d",
@@ -339,7 +386,7 @@ class SinaProvider:
                 )
                 + calendar_warning,
             )
-        return MarketDataBundle(
+        bundle = MarketDataBundle(
             instrument=instrument.model_copy(
                 update={"identity_verified": True, "name": payload["name"]}
             ),
@@ -354,3 +401,6 @@ class SinaProvider:
             expected_bar_starts=expected,
             provenance=provenance,
         )
+        if missing is not None:
+            raise DailyBarUnavailable(missing, partial=bundle)
+        return bundle

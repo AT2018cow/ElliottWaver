@@ -9,6 +9,8 @@ from elliottwaver.config import Settings
 from elliottwaver.data.alpaca_provider import AlpacaProvider
 from elliottwaver.data.baostock_provider import BaoStockProvider
 from elliottwaver.data.calendar import latest_analyzable, load_calendar
+from elliottwaver.data.daily_readiness import DailyBarUnavailable, DailySourceFailed
+from elliottwaver.data.index_daily_backup import alternate_daily_snapshot
 from elliottwaver.data.massive_provider import MassiveIndexProvider
 from elliottwaver.data.periods import (
     SINA_AUCTION_PROFILE,
@@ -418,9 +420,29 @@ def fetch_bundle(
             )
         else:
             provider_timeframe = "1d" if request.timeframe == "1w" else request.timeframe
-            bundle = source.fetch(
-                instrument, start, target, request.as_of, timeframe=provider_timeframe
-            )
+            primary_started = datetime.now(UTC)
+            try:
+                bundle = source.fetch(
+                    instrument, start, target, request.as_of, timeframe=provider_timeframe
+                )
+            except (DailyBarUnavailable, DailySourceFailed) as exc:
+                alternate = alternate_daily_snapshot(
+                    request,
+                    settings.data,
+                    instrument,
+                    start=start,
+                    target=target,
+                    calendar=calendar,
+                    store=store,
+                    primary=exc,
+                    started_at=primary_started,
+                    finished_at=datetime.now(UTC),
+                )
+                if alternate is None:
+                    raise
+                # The alternate audit and snapshot are stored under their own identities.
+                # Never remember them in the main source lookup. Retry the main source next time.
+                return alternate
             if request.timeframe == "1w":
                 bundle = as_weekly(bundle)
         if (

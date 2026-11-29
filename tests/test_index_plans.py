@@ -32,7 +32,12 @@ from elliottwaver.index_guidance import (
     size_index_tool,
     target_distance,
 )
-from elliottwaver.schemas.brief import BriefPrevious
+from elliottwaver.schemas.brief import (
+    BriefMarketReading,
+    BriefPrevious,
+    BriefReading,
+    BriefSearchReading,
+)
 from elliottwaver.schemas.index_plan import IndexSizingInput
 from elliottwaver.schemas.market import AnalysisRequest, Bar, MarketDataBundle
 from elliottwaver.schemas.outlook import OutlookCase, OutlookCondition
@@ -53,6 +58,7 @@ from elliottwaver.visualization.brief_formatter import (
     publish_brief,
     read_brief_report,
 )
+from elliottwaver.visualization.brief_text import opening_reading
 
 TARGET = PriceZone(low=108, high=110, label="目标", methods=("test",), independent_method_count=1)
 
@@ -172,6 +178,27 @@ def subsequent(origin, plan, quotes, *, dates=None, as_of=None):
             }
         )
     )
+
+
+def test_old_frozen_plan_is_not_displayed_as_current_structure_confirmation(origin):
+    issued = projected(origin)
+    reading = BriefReading(
+        market=BriefMarketReading(
+            state="CHECKED",
+            last_end_at=issued.last_bar_end_at,
+            expected_end_at=issued.last_bar_end_at,
+            expected_session=issued.market_asof,
+        ),
+        search=BriefSearchReading(state="TRUNCATED", reasons=("CANDIDATE_RETENTION_LIMIT",)),
+    )
+    current = issued.model_copy(
+        update={
+            "reading": reading,
+            "cards": (issued.cards[0].model_copy(update={"structure_key": "another-count"}),),
+        }
+    )
+    assert "旧冻结预案沿用原条款，非本次数法确认" in opening_reading(current)[2]
+    assert current.index_guidance.model_dump() == issued.index_guidance.model_dump()
 
 
 def test_index_and_stock_use_separate_guidance_paths(origin):

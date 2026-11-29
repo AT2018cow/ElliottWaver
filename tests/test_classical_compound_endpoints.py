@@ -147,7 +147,8 @@ def test_two_connectors_have_separate_prefix_evidence_and_z_is_not_backfilled(di
             assert root.compound_endpoints[0].bar_ids != root.compound_endpoints[2].bar_ids
 
 
-def test_regular_search_keeps_a_closed_double_and_a_developing_triple_on_the_same_prefix():
+@pytest.mark.parametrize("retention", ("first_seen", "stratified_v1"))
+def test_regular_search_keeps_a_closed_double_and_a_developing_triple_on_the_same_prefix(retention):
     source, req, cfg, ends = _compound((100, 148, 138.4, 160, 150, 168), 1)
     cfg = cfg.model_copy(
         update={
@@ -155,7 +156,11 @@ def test_regular_search_keeps_a_closed_double_and_a_developing_triple_on_the_sam
                 update={"scales": (0.035, 0.8, 3.5), "min_anchor_bars": 6}
             ),
             "search": cfg.search.model_copy(
-                update={"max_bridge_intervals": 21, "max_expansions": 6200}
+                update={
+                    "max_bridge_intervals": 21,
+                    "max_expansions": 6200,
+                    "classical_retention_policy": retention,
+                }
             ),
         }
     )
@@ -188,8 +193,9 @@ def test_regular_search_keeps_a_closed_double_and_a_developing_triple_on_the_sam
         (5, "COMPLETE", ("X1", "Y", "X2", "Z")),
     ),
 )
+@pytest.mark.parametrize("retention", ("first_seen", "stratified_v1"))
 def test_regular_archives_keep_compound_stage_evidence_outside_ranked_cards(
-    phase, stage, labels, tmp_path
+    phase, stage, labels, tmp_path, retention
 ):
     source, request, cfg, ends = _compound((100, 148, 138.4, 160, 150, 168), 1)
     cfg = cfg.model_copy(
@@ -198,7 +204,11 @@ def test_regular_archives_keep_compound_stage_evidence_outside_ranked_cards(
                 update={"scales": (0.035, 0.8, 3.5), "min_anchor_bars": 6}
             ),
             "search": cfg.search.model_copy(
-                update={"max_bridge_intervals": 21, "max_expansions": 6200}
+                update={
+                    "max_bridge_intervals": 21,
+                    "max_expansions": 6200,
+                    "classical_retention_policy": retention,
+                }
             ),
         }
     )
@@ -238,7 +248,39 @@ def test_regular_archives_keep_compound_stage_evidence_outside_ranked_cards(
     if phase == 3:
         closed = details["WXY", "COMPLETE"]
         assert closed.root.points == reading.root.points[:4]
-        assert closed.structure.status != "VERIFIED"
+        if retention == "first_seen":
+            assert closed.structure.status == "SEARCH_LIMITED"
+        else:
+            # The fixture contains three disjoint 5-3-5 zigzags. The new
+            # policy has time to check them even though geometry is capped.
+            assert closed.structure.status == "VERIFIED"
+            assert (
+                result.status == "SEARCH_LIMITED"
+                and result.diagnostics.root_retention.proof_reserve > 0
+            )
+            nodes = {node.node_id: node for node in closed.structure.nodes}
+            expected_ends = (
+                (100, 126.4, 116.8, 148),
+                (148, 142.72, 144.64, 138.4),
+                (138.4, 150.28, 145.96, 160),
+            )
+            for i, (link, expected) in enumerate(
+                zip(closed.root.child_links, expected_ends, strict=True)
+            ):
+                zigzag = nodes[link.child_node_id]
+                assert link.status == zigzag.status == "VERIFIED"
+                assert zigzag.points[0] == closed.root.points[i]
+                assert zigzag.points[-1] == closed.root.points[i + 1]
+                assert tuple(point.pivot.price for point in zigzag.points) == expected
+                for subdivision, expected_size in zip(zigzag.child_links, (6, 4, 6), strict=True):
+                    leaf = nodes[subdivision.child_node_id]
+                    assert subdivision.status == leaf.status == "VERIFIED"
+                    assert len(leaf.points) == expected_size
+                    assert all(
+                        point.pivot.confirmed_at <= early.as_of
+                        and point.bar_id == source.raw_bars[point.pivot.index].bar_id
+                        for point in leaf.points
+                    )
     prefix = source.model_copy(
         update={
             "bars": source.bars[: ends[phase] + 2],
@@ -283,9 +325,17 @@ def test_regular_archives_keep_compound_stage_evidence_outside_ranked_cards(
             AnalysisResult.model_validate(forged)
     if phase == 3:
         archive_data = saved.model_dump(mode="json")
-        archive_data["compound_stage_details"][0]["structure"]["nodes"][0]["points"][0][
-            "extreme_observed_at"
-        ] = (saved.as_of + timedelta(days=1)).isoformat()
+        item = next(
+            row
+            for row in archive_data["compound_stage_details"]
+            if row["scenario_id"] == reading.scenario_id
+        )
+        nodes = item["structure"]["nodes"]
+        delayed_id = nodes[0]["points"][0]["bar_id"]
+        for node in nodes:
+            for point in node["points"]:
+                if point["bar_id"] == delayed_id:
+                    point["extreme_observed_at"] = (saved.as_of + timedelta(days=1)).isoformat()
         # Historical downloads can carry later receipt dates. A LIVE reading
         # cannot use that same receipt until it was actually observed.
         AnalysisResult.model_validate(archive_data)

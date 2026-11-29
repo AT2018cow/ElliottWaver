@@ -94,10 +94,10 @@ def _history(direction=1):
     )
 
 
-def _settings():
+def _settings(retention="first_seen"):
     return Settings(
         analysis=dict(engine_profile="classical_v1", scales=(0.5, 0.25), min_anchor_bars=30),
-        search=dict(max_expansions=2000),
+        search=dict(max_expansions=2000, classical_retention_policy=retention),
     )
 
 
@@ -167,7 +167,8 @@ def test_frozen_brief_issues_cutoff_bound_ambiguity_with_multiple_scales(
     assert read_brief_report(path)[1].result_digest == restored.result_digest
 
 
-def test_live_ambiguity_waits_for_an_earlier_raw_receipt_at_the_same_market_cutoff():
+@pytest.mark.parametrize("retention", ("first_seen", "stratified_v1"))
+def test_live_ambiguity_waits_for_an_earlier_raw_receipt_at_the_same_market_cutoff(retention):
     source = _history()
     cutoff = source.bars[-3].usable_at
     late = cutoff + timedelta(seconds=20)
@@ -175,7 +176,7 @@ def test_live_ambiguity_waits_for_an_earlier_raw_receipt_at_the_same_market_cuto
     source = source.model_copy(
         update={"raw_bars": (*source.raw_bars[:13], original, *source.raw_bars[14:])}
     )
-    service = AnalysisService(_settings())
+    service = AnalysisService(_settings(retention))
     request = AnalysisRequest(symbol="SPX", as_of=cutoff, evidence_as_of=cutoff)
     early = service.analyze_bundle(request, source)
     late_report = service.analyze_bundle(

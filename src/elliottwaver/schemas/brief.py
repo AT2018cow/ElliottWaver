@@ -8,7 +8,7 @@ from pydantic import AwareDatetime, Field, model_validator
 from elliottwaver.schemas.classical_guidance import ClassicalGuidance
 from elliottwaver.schemas.index_context import IndexContext
 from elliottwaver.schemas.index_plan import IndexGuidance, PlanStructureEvidence
-from elliottwaver.schemas.market import Contract
+from elliottwaver.schemas.market import Contract, DailyFallbackAudit
 from elliottwaver.schemas.outlook import BriefOutlook
 from elliottwaver.schemas.wave import (
     Degree,
@@ -121,6 +121,57 @@ class BriefIssue(Contract):
     message: str
 
 
+class BriefMarketReading(Contract):
+    state: Literal["CHECKED", "LATE", "STALE", "GAPS", "RANGE_UNVERIFIED", "UNKNOWN"]
+    last_end_at: AwareDatetime
+    expected_session: date | None = None
+    expected_end_at: AwareDatetime | None = None
+    limitations: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def coherent_calendar_reading(self):
+        if (self.expected_session is None) != (self.expected_end_at is None):
+            raise ValueError("market reading needs a complete expected interval")
+        if self.state == "CHECKED" and (
+            self.last_end_at != self.expected_end_at or self.limitations
+        ):
+            raise ValueError("a checked market reading requires the expected input")
+        return self
+
+
+class BriefSearchReading(Contract):
+    state: Literal["NOT_TRUNCATED", "TRUNCATED", "NOT_RUN"]
+    reasons: tuple[str, ...] = ()
+    root_phase: str | None = None
+
+    @model_validator(mode="after")
+    def coherent_limits(self):
+        if self.state != "TRUNCATED" and (self.reasons or self.root_phase):
+            raise ValueError("search limits require a truncated search")
+        return self
+
+
+class ObservationReference(Contract):
+    """A static report annotation, not a runtime trigger or plan."""
+
+    scenario_id: str
+    timeframe: Timeframe
+    snapshot_id: str
+    price_coordinate_id: str
+    pivot_id: str
+    extreme_raw_bar_id: str
+    confirmation_raw_bar_id: str
+    known_at: AwareDatetime
+    condition: LevelCondition
+
+
+class BriefReading(Contract):
+    version: Literal["1.0"] = "1.0"
+    market: BriefMarketReading
+    search: BriefSearchReading
+    observation_references: tuple[ObservationReference, ...] = ()
+
+
 class BriefPeriod(Contract):
     timeframe: Timeframe
     status: Literal["OK", "UNCLEAR", "INSUFFICIENT_DATA", "STALE_DATA", "SEARCH_LIMITED"]
@@ -137,6 +188,13 @@ class BriefPeriod(Contract):
     omitted_top_k_count: int | None = Field(None, ge=0)
     omitted_top_k_weight: float | None = Field(None, ge=0, le=1)
     issues: tuple[BriefIssue, ...] = ()
+    reading: BriefReading | None = Field(None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def no_background_observation_references(self):
+        if self.reading and self.reading.observation_references:
+            raise ValueError("static observation references belong to the main timeframe")
+        return self
 
 
 class BriefCrossTimeframe(Contract):
@@ -350,6 +408,7 @@ class Brief(Contract):
     price_coordinate_id: str
     feed: str
     adjustment: str
+    daily_fallback: DailyFallbackAudit | None = Field(None, exclude_if=lambda value: value is None)
     latest_price: float = Field(gt=0)
     last_bar_end_at: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     last_bar_id: str | None = Field(None, exclude_if=lambda value: value is None)
@@ -369,6 +428,7 @@ class Brief(Contract):
     omitted_top_k_count: int | None = Field(None, ge=0)
     omitted_top_k_weight: float | None = Field(None, ge=0, le=1)
     issues: tuple[BriefIssue, ...] = ()
+    reading: BriefReading | None = Field(None, exclude_if=lambda value: value is None)
     weekly_state: Literal["NOT_REQUESTED", "AVAILABLE", "INSUFFICIENT_DATA"] = "NOT_REQUESTED"
     weekly: BriefPeriod | None = None
     background_state: Literal["NOT_REQUESTED", "AVAILABLE", "INSUFFICIENT_DATA"] = Field(
@@ -390,7 +450,84 @@ class Brief(Contract):
     index_guidance: IndexGuidance | None = Field(None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
+    def scoped_reading(self):
+        if self.reading is None:
+            return self
+        cutoff = self.evidence_as_of or self.as_of
+        if self.reading.market.last_end_at != self.last_bar_end_at:
+            raise ValueError("market reading is not from the brief tail")
+        for view in (self, self.weekly, self.background):
+            if view is None or view.reading is None:
+                continue
+            market = view.reading.market
+            if market.last_end_at > self.as_of or (
+                market.expected_end_at is not None and market.expected_end_at > self.as_of
+            ):
+                raise ValueError("market reading extends beyond its decision")
+            if view is not self and view.window.end_at not in (None, market.last_end_at):
+                raise ValueError("market reading is not from the background tail")
+        cards = {card.scenario_id: card for card in self.cards}
+        seen = set()
+        for ref in self.reading.observation_references:
+            card = cards.get(ref.scenario_id)
+            root = (
+                next(
+                    (
+                        node
+                        for node in card.structure.nodes
+                        if node.node_id == card.structure.root_id
+                    ),
+                    None,
+                )
+                if card is not None and card.structure
+                else None
+            )
+            key = (ref.scenario_id, ref.condition)
+            if (
+                key in seen
+                or self.reading.market.state != "CHECKED"
+                or ref.timeframe != self.timeframe
+                or ref.snapshot_id != self.input_snapshot_id
+                or ref.condition.coordinate_id != ref.price_coordinate_id
+                or ref.price_coordinate_id != self.price_coordinate_id
+                or not ref.known_at <= ref.condition.active_from <= cutoff
+                or card is None
+                or ref.condition not in card.conditions
+                or root is None
+                or not any(
+                    point.pivot.pivot_id == ref.pivot_id
+                    and point.pivot.state in {"CONFIRMED", "SEED"}
+                    and point.pivot.confirmed_at == ref.known_at
+                    and point.pivot.price == ref.condition.price
+                    and point.price_coordinate_id == ref.price_coordinate_id
+                    and point.bar_id == ref.extreme_raw_bar_id
+                    and point.raw_confirmation_bar_id == ref.confirmation_raw_bar_id
+                    and point.confirmation_bar_end_at is not None
+                    for point in root.points
+                )
+            ):
+                raise ValueError(
+                    "static observation reference lacks its issuing condition and proof"
+                )
+            seen.add(key)
+        return self
+
+    @model_validator(mode="after")
     def valid_evidence_window(self):
+        if (fallback := self.daily_fallback) is not None and (
+            self.feed != fallback.selected_feed
+            or self.timeframe != "1d"
+            or (
+                self.mode == "LIVE"
+                and (
+                    self.as_of != fallback.market_cutoff
+                    or self.market_asof != fallback.session
+                    or fallback.evidence_cutoff > (self.evidence_as_of or self.generated_at)
+                    or self.last_bar_observed_at not in (None, fallback.candidate_received_at)
+                )
+            )
+        ):
+            raise ValueError("daily fallback audit does not match the issuing brief")
         if (scope := self.observation_scope) is not None and (
             not scope.matches(self.timeframe, self.market_asof, self.as_of)
             or scope.end_at != self.last_bar_end_at

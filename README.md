@@ -4,7 +4,7 @@
 
 **中文终端摘要直接显示主备浪型、当前浪、短期目标区和需要重新数浪的价位。** 日线观察接下来的 5 个完整交易日，周线观察 2 个完整交易周，盘中周期观察发行后尚未开始的 5 根主周期 K 线。需要查看单周期候选细节或长历史时，用 `elliottwaver analyze`。CLI 也支持历史查询、自选批量和到期结算。 [版本说明](CHANGELOG.md)
 
-当前版本为 **0.9.1**。这是手册补丁，分析规则与 0.9.0 相同。用 `elliottwaver --version` 查看已安装的包版本，用报告中的 `engine_version` 核对实际规则。 [发布包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.1) · [升级速览](docs/USER_GUIDE.md#upgrade-from-08)
+当前源码的本地交付版本为 **0.9.2**，改进单指数简报及行情等待、缺栏诊断，既有主源继续使用，备用源自动回退默认关闭。用 `elliottwaver --version` 查看运行的版本，用报告中的 `engine_version` 核对实际规则。 [本地版本说明](CHANGELOG.md) · [0.9.1 GitHub 发布包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.1)
 
 从 0.9.0 起，单指数日用入口默认采用经典规则。命令没变，报告会进一步区分某个价格端点已经确认、浪型内部结构已经证实，以及父子浪关系仍待核对。跨版比较出现 `CONFIG_CHANGED` 时，先看规则或配置是否变了，不把主选不同直接当成行情换浪。 [结果读法与历史对比](docs/USER_GUIDE.md#upgrade-from-08)
 
@@ -166,6 +166,7 @@ SNAPSHOT_ID='替换为完整snapshot_id'
 - [中文使用手册](docs/USER_GUIDE.md)：安装、实际操作、结果解读、配置及排错。
 - [详细实现方案](docs/IMPLEMENTATION_PLAN.md)：外部实现参考、设计修订、数据契约、算法细节、开发任务和验收标准。
 - [经典波浪理论补全方案](docs/ELLIOTT_WAVE_THEORY_COMPLETION_PLAN.md)列出单指数数浪的理论范围、旧版反例、七批开发工作和逐条验收条件。
+- [单指数搜索与报告可用性方案](docs/SEARCH_USABILITY_IMPLEMENTATION_PLAN.md)列出固定快照对照、简报阅读改进、有界搜索和行情兜底的实施与验收计划，逐批状态见[实施记录](docs/reviews/search-usability-implementation.md)。
 - [实现及验收状态](docs/IMPLEMENTATION_STATUS.md)：当前完成范围、验收证据、已知边界和复现方式。
 - [个股多周期验证摘要 v3](docs/validation_20261118_ext5_v3.json)：输入/结果身份、覆盖区间、规则和前缀一致性。
 - [沪深京指数验证摘要 v3](docs/validation_20261118_cn_index_v3.json)：指数日线/周线与个股回归的快照、状态和前缀一致性。

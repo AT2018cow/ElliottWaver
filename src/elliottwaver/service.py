@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from elliottwaver import CLASSICAL_RULES_ID, ENGINE_VERSION
-from elliottwaver.config import Settings
+from elliottwaver.config import CLASSICAL_STRATIFIED_ID, Settings
 from elliottwaver.data.adjustment import adjust_to_basis
 from elliottwaver.data.periods import as_weekly, available_pairs, background_bundle, bar_available
 from elliottwaver.data.quality import missing_intervals, proof_gap_times
@@ -77,7 +77,7 @@ from elliottwaver.engine.proof_frontier import (
     PROOF_FRONTIER_ID,
     ProofCache,
     ProofFrontier,
-    proof_priority,
+    proof_schedule,
 )
 from elliottwaver.engine.rules import (
     COMPOUND_PROOF,
@@ -154,6 +154,11 @@ TEMPLATE_LABELS = {
 
 def engine_rules_version(settings: Settings) -> str:
     if settings.analysis.engine_profile == "classical_v1":
+        retention = (
+            f"/{CLASSICAL_STRATIFIED_ID}"
+            if settings.search.classical_retention_policy == "stratified_v1"
+            else ""
+        )
         return (
             f"{ENGINE_VERSION}/{CLASSICAL_RULES_ID}/{PROOF_FRONTIER_ID}/{DEGREE_EVIDENCE_ID}"
             f"/live-receipt-clock-v1/{INTERVAL_MEMO_ID}/{COMPONENT_BOUNDS_ID}/{ROOT_FRONTIER_ID}"
@@ -173,7 +178,7 @@ def engine_rules_version(settings: Settings) -> str:
             f"/{PERIOD_COMPOUND_ENDING_ID}/{COMPOUND_STAGE_DETAILS_ID}/{PERIOD_EXPANDING_ACTION_CLUE_ID}"
             f"/{LEADING_WAVE2_EVIDENCE_ID}/timeframe-observation-v1/orthodox-excursion-v2"
             f"/{PROOF_CLOCK_ID}/replay-slot-scope-v1/calendar-padding-v1/classical-evidence-repair-v1"
-            "/session-receipt-boundaries-v1"
+            f"/session-receipt-boundaries-v1{retention}"
         )
     if settings.analysis.engine_profile == "hierarchical_v1":
         return f"{ENGINE_VERSION}/hierarchical-rules-v3"
@@ -488,7 +493,11 @@ class AnalysisService:
             )
 
         frontier = (
-            ProofFrontier(lambda c, work, cache: certify(c, work, cache, c.variant), interval_cache)
+            ProofFrontier(
+                lambda c, work, cache: certify(c, work, cache, c.variant),
+                interval_cache,
+                stratified=config.search.classical_retention_policy == "stratified_v1",
+            )
             if isinstance(interval_cache, BoundedIntervalCache)
             else None
         )
@@ -554,7 +563,13 @@ class AnalysisService:
         excluded: list[tuple[float, float, str, Candidate]] = []
         structural_rejections = 0
         structure_proofs: dict[str, ProofTree] = {}
-        proof_order = sorted(candidates, key=proof_priority) if classical else candidates
+        proof_order = (
+            proof_schedule(
+                candidates, stratified=config.search.classical_retention_policy == "stratified_v1"
+            )
+            if classical
+            else candidates
+        )
         scoring_ranges = ScoringRanges(bars, indicators) if classical else None
         for candidate in proof_order:
             candidate_key = candidate.key
@@ -727,6 +742,7 @@ class AnalysisService:
                     evidence,
                     structure.verified_depth,
                 )
+            observation_anchors = []
             conditions, zones, path = project(
                 candidate,
                 bars,
@@ -736,6 +752,7 @@ class AnalysisService:
                 bundle.instrument.tick_size,
                 timeframe=request.timeframe,
                 exact_percentages=classical,
+                observation_anchors=observation_anchors if classical else None,
             )
             projection = gate_projection(
                 candidate,
@@ -745,6 +762,7 @@ class AnalysisService:
                 bundle.instrument.tick_size,
                 (conditions, zones, path),
                 variant=scenario_variant,
+                observation_anchors=observation_anchors,
             )
             completed_triangle = (
                 classical
@@ -1062,12 +1080,18 @@ class AnalysisService:
             if classical and budget
             else None,
             root_frontier_stop=budget.root_frontier_stop if classical and budget else None,
+            root_retention=budget.root_retention if classical and budget else None,
             proof_expansions=(budget.expansions - at_geometry_end + early_expansions)
             if classical and budget
             else None,
             frontier_proof_expansions=early_expansions if frontier is not None else None,
             leading_wave2_proof_expansions=leading_wave2_expansions,
             frontier_proof_attempts=frontier.attempted if frontier is not None else None,
+            frontier_proof_group_count=(
+                len(frontier.groups_attempted)
+                if frontier is not None and frontier.stratified
+                else None
+            ),
             frontier_proofs_reused=frontier.reused if frontier is not None else None,
             interval_rule_cache_hits=budget.interval_rule_cache_hits - initial_rule_hits
             if classical and budget

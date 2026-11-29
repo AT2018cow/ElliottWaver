@@ -2404,10 +2404,36 @@ class CompoundOutlineEvidence(Contract):
 class RootFrontierStop(Contract):
     """First unfinished root query, not a count of the unvisited tree."""
 
-    reason: Literal["EXPANSION_LIMIT", "CANDIDATE_RETENTION_LIMIT"]
+    reason: Literal["EXPANSION_LIMIT", "CANDIDATE_RETENTION_LIMIT", "ROOT_PROOF_RESERVE"]
     phase: Literal["BACKBONE", "ORTHODOX", "RETAIN"]
     endpoint_bar_ids: tuple[str, ...] = Field(min_length=2)
     tip_bar_id: str
+
+
+class RetainedCandidateGroup(Contract):
+    pattern: Pattern
+    direction: Literal["UP", "DOWN"]
+    phase: Literal["COMPLETE", "DEVELOPING"]
+    retained: int = Field(ge=0)
+    replaced: int = Field(ge=0)
+    declined: int = Field(ge=0)
+
+
+class RootRetention(Contract):
+    policy: Literal["stratified_v1"] = "stratified_v1"
+    capacity: int = Field(ge=1)
+    peak: int = Field(ge=0)
+    proof_reserve: int = Field(ge=0)
+    groups: tuple[RetainedCandidateGroup, ...] = ()
+
+    @model_validator(mode="after")
+    def bounded_accounting(self):
+        keys = {(row.pattern, row.direction, row.phase) for row in self.groups}
+        if len(keys) != len(self.groups) or not (
+            sum(row.retained for row in self.groups) <= self.peak <= self.capacity
+        ):
+            raise ValueError("inconsistent root candidate retention diagnostics")
+        return self
 
 
 class ZigZagScaleConflict(Contract):
@@ -2460,6 +2486,9 @@ class SearchDiagnostics(Contract):
         None, ge=0, exclude_if=lambda value: value is None
     )
     frontier_proof_attempts: int | None = Field(None, ge=0, exclude_if=lambda value: value is None)
+    frontier_proof_group_count: int | None = Field(
+        None, ge=0, exclude_if=lambda value: value is None
+    )
     frontier_proofs_reused: int | None = Field(None, ge=0, exclude_if=lambda value: value is None)
     interval_rule_cache_hits: int | None = Field(None, ge=0, exclude_if=lambda value: value is None)
     interval_grammar_cache_hits: int | None = Field(
@@ -2479,6 +2508,7 @@ class SearchDiagnostics(Contract):
     root_frontier_stop: RootFrontierStop | None = Field(
         None, exclude_if=lambda value: value is None
     )
+    root_retention: RootRetention | None = Field(None, exclude_if=lambda value: value is None)
     anchor_unreachable_branches: int | None = Field(
         None, ge=0, exclude_if=lambda value: value is None
     )

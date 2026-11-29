@@ -187,14 +187,20 @@ def test_brief_headline_distinguishes_confirmed_abcs_from_an_unproved_short_c(
         assert case.structure.status == "PENDING" and case.variant is None
         assert _rule(case, SHORT_C_PROOF).status == _rule(case, "C_PROGRESS").status == "PENDING"
         assert title.endswith("轮廓已闭合 · 必要结构待证")
-    else:
+    elif final < 140:
         assert title.endswith("结构已完成")
-        if final < 140:
-            assert case.structure.status == "VERIFIED"
-            assert case.variant == "SHORT_C_ZIGZAG" and _rule(case, SHORT_C_PROOF).status == "PASS"
-        else:
-            assert _rule(case, "C_PROGRESS").status == "PASS"
-            assert all(rule.rule_id != SHORT_C_PROOF for rule in case.rules)
+        assert case.structure.status == "VERIFIED"
+        assert case.variant == "SHORT_C_ZIGZAG" and _rule(case, SHORT_C_PROOF).status == "PASS"
+    else:
+        assert _rule(case, "C_PROGRESS").status == "PASS"
+        assert all(rule.rule_id != SHORT_C_PROOF for rule in case.rules)
+        assert case.structure.status == "PENDING"
+        assert (case.structure.verified_depth, case.structure.requested_depth) == (1, 2)
+        assert [(link.wave_label, link.status) for link in case.structure.nodes[0].child_links] == [
+            (label, "VERIFIED") for label in ("A", "B", "C")
+        ]
+        assert title.endswith("轮廓已闭合 · 首层分浪已证，深层待证")
+        assert "结构已完成" not in title
     for name in ("report.md", "index.html"):
         assert title in (path / name).read_text()
     monkeypatch.setenv("COLUMNS", "180")

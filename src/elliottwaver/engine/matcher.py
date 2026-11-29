@@ -15,6 +15,7 @@ from elliottwaver.engine.component_bounds import (
     EvidenceCapacity,
     profile_floors,
 )
+from elliottwaver.engine.root_retention import CandidateReservoir
 from elliottwaver.engine.rules import (
     ClassicalPathFacts,
     RejectedPath,
@@ -41,6 +42,7 @@ from elliottwaver.schemas.wave import (
     Pattern,
     PivotPoint,
     RootFrontierStop,
+    RootRetention,
     RuleResult,
     WaveScenario,
 )
@@ -108,6 +110,7 @@ class SearchBudget:
     root_dead_ends: int = 0
     orthodox_backbones_reused: int = 0
     root_frontier_stop: RootFrontierStop | None = None
+    root_retention: RootRetention | None = None
     compound_outlines_deferred: tuple[CompoundOutlineEvidence, ...] = ()
     live_evidence: bool = field(default=False, kw_only=True)
     _bar_ids: OrderedDict[int, tuple[Bar, str]] = field(default_factory=OrderedDict, repr=False)
@@ -470,6 +473,9 @@ def search(
     found: dict[str, Candidate] = {}
     extrema: dict[tuple[int, int], tuple[float, float]] = {}
     classical = classical_as_of is not None
+    stratified = classical and config.classical_retention_policy == "stratified_v1"
+    reservoir = CandidateReservoir(config.classical_max_candidates, found) if stratified else None
+    budget.root_retention = None
     price_extents = budget.price_extents(bars, evidence_bars) if classical else None
     if price_extents is not None and any(
         price_extents.ready_at(i) > classical_as_of for i in range(len(bars))
@@ -488,14 +494,22 @@ def search(
         return point.index, point.kind, point.extreme_bar_id, point.price
 
     witnesses = {endpoint_identity(point): point for point in merged}
-    evaluated_paths: dict[tuple, tuple[str, ...]] = {}
+    evaluated_paths: OrderedDict[tuple, tuple[str, ...]] = OrderedDict()
+    path_cache_limit = min(4096, max(128, 2 * config.classical_max_candidates))
     queued: deque[tuple[int, Callable[[], Iterator[None]]]] = deque()
     retention_reached = False
     # Loan work only once, after three quarters of the remaining shared
     # allowance. The live geometry walkers resume at the next edge, including
     # when the loan is unused. This is not a second cap on geometry.
-    proof_loan = max(0, budget.limit - budget.expansions) // 4 if on_proof_frontier else 0
-    proof_checkpoint = budget.limit - proof_loan
+    initial_remaining = max(0, budget.limit - budget.expansions)
+    proof_loan = initial_remaining // 4 if on_proof_frontier else 0
+    # Under replacement, the geometry walk no longer stops at the first full
+    # pool. Keep a separate quarter for proofs of the final retained pool.
+    proof_reserve = proof_loan if stratified else 0
+    proof_checkpoint = (
+        budget.limit - proof_reserve - proof_loan if stratified else budget.limit - proof_loan
+    )
+    geometry_stopped = False
     templates = CLASSICAL_TEMPLATES if classical else TEMPLATES
     max_points = max(template.complete_points for template in templates)
     root_records = RootRuleRecords() if classical else None
@@ -511,7 +525,7 @@ def search(
         )
 
     def record_stop(
-        reason: Literal["EXPANSION_LIMIT", "CANDIDATE_RETENTION_LIMIT"],
+        reason: Literal["EXPANSION_LIMIT", "CANDIDATE_RETENTION_LIMIT", "ROOT_PROOF_RESERVE"],
         phase: Literal["BACKBONE", "ORTHODOX", "RETAIN"],
         suffix: tuple[PivotPoint, ...],
         tip: PivotPoint,
@@ -523,6 +537,17 @@ def search(
                 endpoint_bar_ids=tuple(budget.bar_id(sources[point.index]) for point in suffix),
                 tip_bar_id=budget.bar_id(sources[tip.index]),
             )
+
+    def take_root() -> Literal["EXPANSION_LIMIT", "ROOT_PROOF_RESERVE"] | None:
+        nonlocal geometry_stopped
+        if proof_reserve and budget.limit - budget.expansions <= proof_reserve:
+            geometry_stopped = True
+            budget.mark_limit("ROOT_PROOF_RESERVE")
+            return "ROOT_PROOF_RESERVE"
+        if not budget.take():
+            geometry_stopped = True
+            return "EXPANSION_LIMIT"
+        return None
 
     def offer(
         completed: tuple[PivotPoint, ...], tip: PivotPoint, tip_scales: tuple[float, ...] = ()
@@ -540,8 +565,13 @@ def search(
             path_key = (tuple(point.pivot_id for point in completed), endpoint_identity(tip))
             if path_key in evaluated_paths:
                 budget.cache_hits += 1
+                if stratified:
+                    evaluated_paths.move_to_end(path_key)
                 for key in evaluated_paths[path_key]:
-                    previous = found[key]
+                    previous = found.get(key)
+                    if previous is None:
+                        # This exact duplicate path cannot reopen an evicted seat.
+                        continue
                     scales = tuple(sorted(set(previous.scales + source_scales)))
                     if scales != previous.scales:
                         found[key] = replace(previous, scales=scales)
@@ -640,8 +670,9 @@ def search(
                 if classical and key not in found and len(found) >= config.classical_max_candidates:
                     budget.mark_limit("CANDIDATE_RETENTION_LIMIT")
                     record_stop("CANDIDATE_RETENTION_LIMIT", "RETAIN", completed, tip)
-                    retention_reached = True
-                    return
+                    if reservoir is None:
+                        retention_reached = True
+                        return
                 if key in found:
                     previous = found[key]
                     scales = tuple(sorted(set(previous.scales + candidate.scales)))
@@ -650,11 +681,18 @@ def search(
                     ):
                         candidate = previous
                     candidate = replace(candidate, scales=scales)
-                found[key] = candidate
+                    found[key] = candidate
+                elif reservoir is not None:
+                    if not reservoir.offer(candidate):
+                        continue
+                else:
+                    found[key] = candidate
                 if classical:
                     accepted_keys.append(key)
         if path_key is not None:
             evaluated_paths[path_key] = tuple(accepted_keys)
+            if stratified and len(evaluated_paths) > path_cache_limit:
+                evaluated_paths.popitem(last=False)
 
     def defer(
         advance: Callable[[list[tuple[int, ...]], int], Iterator[None]],
@@ -706,9 +744,9 @@ def search(
                 extended = []
                 for path in paths:
                     for previous in predecessors(path[0], length):
-                        if not budget.take():
+                        if (reason := take_root()) is not None:
                             record_stop(
-                                "EXPANSION_LIMIT",
+                                reason,
                                 "BACKBONE",
                                 tuple(pivots[i] for i in (previous, *path)),
                                 tip,
@@ -795,9 +833,9 @@ def search(
                 extended = []
                 for path in reversed(paths):
                     for j in predecessors(path[0], length):
-                        if not budget.take():
+                        if (reason := take_root()) is not None:
                             record_stop(
-                                "EXPANSION_LIMIT",
+                                reason,
                                 "ORTHODOX",
                                 tuple(candidates[i] for i in (j, *path)),
                                 tip,
@@ -867,11 +905,13 @@ def search(
         if retention_reached:
             break
         if state is False:
-            if "EXPANSION_LIMIT" in budget.cutoffs:
+            if geometry_stopped or (not stratified and "EXPANSION_LIMIT" in budget.cutoffs):
                 break
             continue
         if on_proof_frontier is not None and proof_loan and budget.expansions >= proof_checkpoint:
-            on_proof_frontier(tuple(found.values()), budget, proof_loan)
+            available_loan = min(proof_loan, budget.limit - budget.expansions - proof_reserve)
+            if available_loan > 0:
+                on_proof_frontier(tuple(found.values()), budget, available_loan)
             proof_loan = 0
         if advanced:
             branches.append(branch)
@@ -883,6 +923,8 @@ def search(
     )
     queued.clear()
     branches.clear()
+    if reservoir is not None:
+        budget.root_retention = reservoir.diagnostics(proof_reserve)
     return list(found.values()), budget
 
 

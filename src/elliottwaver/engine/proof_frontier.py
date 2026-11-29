@@ -1,6 +1,6 @@
 """Bounded early service for mandatory classical subdivisions during geometry search."""
 
-from collections import ChainMap
+from collections import ChainMap, deque
 from collections.abc import Callable, MutableMapping, Sequence
 
 from elliottwaver.engine.hierarchical import (
@@ -10,6 +10,7 @@ from elliottwaver.engine.hierarchical import (
     needs_early_running_flat_proof,
 )
 from elliottwaver.engine.matcher import Candidate, SearchBudget
+from elliottwaver.engine.root_retention import Group, candidate_group
 from elliottwaver.engine.rules import (
     COMPOUND_PROOF,
     RUNNING_FLAT_PROOF,
@@ -60,29 +61,53 @@ def _complete_search(structure: ProofTree) -> bool:
     )
 
 
+def proof_schedule(
+    candidates: Sequence[Candidate], *, stratified: bool, include_optional: bool = True
+) -> list[Candidate]:
+    """Service mandatory evidence first, with one turn per family/direction/phase."""
+    ranked = sorted(((proof_priority(item), item) for item in candidates), key=lambda row: row[0])
+    if not stratified:
+        return [item for rank, item in ranked if include_optional or rank < _OPTIONAL]
+    mandatory: dict[Group, deque[Candidate]] = {}
+    optional = []
+    for rank, item in ranked:
+        if rank < _OPTIONAL:
+            mandatory.setdefault(candidate_group(item), deque()).append(item)
+        elif include_optional:
+            optional.append(item)
+    active = deque(mandatory.values())
+    result = []
+    while active:
+        queue = active.popleft()
+        result.append(queue.popleft())
+        if queue:
+            active.append(queue)
+    return [*result, *optional]
+
+
 class ProofFrontier:
     """Loan existing work, keeping incomplete results out of the durable cache."""
 
-    def __init__(self, prove: Prove, shared_cache: BoundedIntervalCache):
+    def __init__(
+        self, prove: Prove, shared_cache: BoundedIntervalCache, *, stratified: bool = False
+    ):
         self.prove = prove
         self.shared_cache = shared_cache
         self.attempted = 0
         self.expansions = 0
         self.reused = 0
+        self.stratified = stratified
+        self.groups_attempted: set[Group] = set()
         self._settled: dict[str, tuple[Candidate, ProofTree]] = {}
 
     def __call__(
         self, candidates: Sequence[Candidate], budget: SearchBudget, allowance: int
     ) -> None:
-        jobs = sorted(
-            (
-                (priority, i, c)
-                for i, c in enumerate(candidates)
-                if (priority := proof_priority(c)) < _OPTIONAL
-            ),
-        )[:_MAX_EARLY_ATTEMPTS]
+        jobs = proof_schedule(candidates, stratified=self.stratified, include_optional=False)[
+            :_MAX_EARLY_ATTEMPTS
+        ]
         remaining = min(allowance, budget.limit - budget.expansions)
-        for index, (_, _, candidate) in enumerate(jobs):
+        for index, candidate in enumerate(jobs):
             if remaining <= 0:
                 break
             # The first candidate gets useful room, but no expensive alternative
@@ -91,6 +116,7 @@ class ProofFrontier:
             work = budget.proof_slice(grant)
             overlay = BoundedIntervalCache(self.shared_cache.maximum_weight)
             self.attempted += 1
+            self.groups_attempted.add(candidate_group(candidate))
             structure = self.prove(candidate, work, ChainMap(overlay, self.shared_cache))
             budget.charge_proof_slice(work)
             remaining -= work.expansions

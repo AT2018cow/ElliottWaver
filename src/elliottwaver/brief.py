@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from elliottwaver.brief_grouping import grouping_followups
+from elliottwaver.brief_reading import make_reading
 from elliottwaver.data.adjustment import adjust_from_issuance, provider_price_scale
 from elliottwaver.data.periods import as_weekly, available_pairs, background_bundle
 from elliottwaver.data.quality import missing_intervals
@@ -51,6 +52,7 @@ from elliottwaver.schemas.brief import (
     BriefIssue,
     BriefPeriod,
     BriefPrevious,
+    BriefReading,
     BriefWindow,
     BriefWindowComparison,
     GroupingAlternative,
@@ -427,7 +429,9 @@ def _omitted_top_k(result: AnalysisResult, cards: tuple[BriefCard, ...]) -> dict
     }
 
 
-def _period(result: AnalysisResult, prepared: MarketDataBundle, details) -> BriefPeriod:
+def _period(
+    result: AnalysisResult, prepared: MarketDataBundle, details, reading: BriefReading | None = None
+) -> BriefPeriod:
     cards = _select_cards(result, prepared)
     return BriefPeriod(
         timeframe=result.timeframe,
@@ -442,6 +446,7 @@ def _period(result: AnalysisResult, prepared: MarketDataBundle, details) -> Brie
         omitted_weight=result.omitted_weight,
         **_omitted_top_k(result, cards),
         issues=_issues(result),
+        reading=reading,
     )
 
 
@@ -718,6 +723,8 @@ def build_brief(
     request = service.with_receipt_cutoff(request)
     advanced = settings.analysis.engine_profile != "classic_v4"
     classical = settings.analysis.engine_profile == "classical_v1"
+    with_reading = classical and source.instrument.asset_type == "INDEX"
+    buffer = settings.data.delayed_access_buffer_minutes
     live_evidence = classical and request.mode == "LIVE"
     proof_at = request.knowledge_cutoff if live_evidence else request.as_of
     day_budget = (
@@ -772,7 +779,16 @@ def build_brief(
             )
             background_result = background_context.result
             background_timeframe = background_prepared.timeframe
-            background = _period(background_result, background_prepared, background_context.anchors)
+            background = _period(
+                background_result,
+                background_prepared,
+                background_context.anchors,
+                make_reading(
+                    background_request, background_result, background_prepared, derived, buffer
+                )
+                if with_reading
+                else None,
+            )
             background_state = (
                 "AVAILABLE"
                 if background_result.status in {"OK", "UNCLEAR", "SEARCH_LIMITED"}
@@ -793,7 +809,20 @@ def build_brief(
         try:
             weekly_context, weekly_prepared = service.weekly_background(request, source)
             weekly_result = weekly_context.result
-            weekly = _period(weekly_result, weekly_prepared, weekly_context.anchors)
+            weekly = _period(
+                weekly_result,
+                weekly_prepared,
+                weekly_context.anchors,
+                make_reading(
+                    request.model_copy(update={"timeframe": "1w", "anchor": None}),
+                    weekly_result,
+                    weekly_prepared,
+                    source,
+                    buffer,
+                )
+                if with_reading
+                else None,
+            )
             weekly_state = (
                 "AVAILABLE"
                 if weekly_result.status in {"OK", "UNCLEAR", "SEARCH_LIMITED"}
@@ -1012,6 +1041,7 @@ def build_brief(
         price_coordinate_id=result.price_coordinate_id,
         feed=result.feed,
         adjustment=result.adjustment,
+        daily_fallback=source.provenance.daily_fallback if result.timeframe == "1d" else None,
         latest_price=result.latest_price,
         last_bar_end_at=prepared.bars[-1].end_at,
         last_bar_id=prepared.bars[-1].bar_id,
@@ -1028,6 +1058,17 @@ def build_brief(
         omitted_weight=result.omitted_weight,
         **_omitted_top_k(result, cards),
         issues=tuple(issues),
+        reading=make_reading(
+            request,
+            result,
+            prepared,
+            analysis_source,
+            buffer,
+            cards=cards,
+            projections=context.projections,
+        )
+        if with_reading
+        else None,
         weekly_state=weekly_state,
         weekly=weekly,
         background_state=background_state,
@@ -1925,6 +1966,9 @@ def attach_previous(
             "index_guidance": True,
             "index_context": True,
             "schema_version": True,
+            "reading": True,
+            "weekly": {"reading"},
+            "background": {"reading"},
             "outlook": {"issued_at"},
         }
         if (

@@ -22,6 +22,8 @@ from elliottwaver.schemas.brief import (
 )
 from elliottwaver.schemas.classical_guidance import ClassicalGuidance, WaveMultiple
 from elliottwaver.schemas.index_context import IntradayTrack
+from elliottwaver.schemas.index_plan import IndexTrack
+from elliottwaver.schemas.market import asset_type_for
 from elliottwaver.schemas.outlook import OutlookCase
 from elliottwaver.schemas.wave import (
     AnalysisResult,
@@ -33,6 +35,7 @@ from elliottwaver.schemas.wave import (
     StructureNode,
     WaveObservationScope,
     WaveScenario,
+    WaveStructure,
     compound_prefix_key,
 )
 
@@ -250,11 +253,29 @@ def has_confirmed_parent_step(candidate: BriefCard | WaveScenario) -> bool:
     )
 
 
+_PARTIAL_DEPTH_TEXT = "首层分浪已证，深层待证"
+
+
+def _only_deeper_proof_pending(structure: WaveStructure, root: StructureNode) -> bool:
+    return (
+        structure.version == "classical_structure_v1"
+        and structure.status in {"PENDING", "SEARCH_LIMITED"}
+        and 1 <= structure.verified_depth < structure.requested_depth
+        and set(structure.reasons) == {"DEEPER_EVIDENCE_INCOMPLETE"}
+        and root.stage == "COMPLETE"
+        and bool(root.child_links)
+        and all(link.status == "VERIFIED" for link in root.child_links)
+        and all(rule.status == "PASS" for rule in root.rules)
+    )
+
+
 def candidate_title(candidate: BriefCard | WaveScenario) -> str:
     name = PATTERN.get(candidate.variant or "", PATTERN[candidate.pattern_type])
     stage = stage_text(candidate.stage)
     structure = candidate.structure
     if structure is not None and structure.version == "classical_structure_v1" and structure.nodes:
+        if candidate.stage == "COMPLETE" and structure.status != "VERIFIED":
+            stage = "轮廓已闭合"
         root = structure.nodes[0]
         if root.node_id == structure.root_id and root.pattern_type == candidate.pattern_type:
             if root.pattern_type == "TRIANGLE":
@@ -272,6 +293,8 @@ def candidate_title(candidate: BriefCard | WaveScenario) -> str:
                 for rule in root.rules
             ):
                 stage = "轮廓已闭合 · 必要结构待证"
+            elif _only_deeper_proof_pending(structure, root):
+                stage = f"轮廓已闭合 · {_PARTIAL_DEPTH_TEXT}"
     direction = "上涨" if candidate.pattern_direction == "UP" else "下跌"
     return f"{direction}{name} · {stage}"
 
@@ -778,6 +801,7 @@ def feed_text(value: str) -> str:
     return {
         "sina": "新浪个股行情",
         "sina-index": "新浪指数行情",
+        "eastmoney-index": "东方财富指数日线",
         "tencent-cn-index": "腾讯指数行情",
         "tushare-cn-index": "Tushare 指数行情",
         "yahoo-index": "Yahoo 指数行情",
@@ -786,6 +810,17 @@ def feed_text(value: str) -> str:
         "iex": "Alpaca IEX 行情",
         "synthetic": "合成演示行情",
     }.get(value, value or "未配置")
+
+
+def brief_feed_text(brief: Brief) -> str:
+    label = feed_text(brief.feed)
+    if (audit := brief.daily_fallback) is not None:
+        reason = (
+            "新浪缺少当日日线" if audit.primary_status == "MISSING_SESSION" else "新浪取数暂时失败"
+        )
+        prefix = "备用源" if brief.mode == "LIVE" else "原快照采用备用源"
+        label += f"（{prefix}，{reason}）"
+    return label
 
 
 def adjustment_text(value: str) -> str:
@@ -1412,6 +1447,265 @@ def summary_cards(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
     return tuple(cards)
 
 
+_MARKET_READING = {
+    "CHECKED": "与应见时段核对一致",
+    "LATE": "应见栏未在证据截止前收到",
+    "STALE": "未覆盖应见行情",
+    "GAPS": "分析窗口有缺栏",
+    "RANGE_UNVERIFIED": "影线口径待核，仅收盘可见",
+    "UNKNOWN": "覆盖待核",
+}
+_SEARCH_LIMITS = {
+    "CANDIDATE_RETENTION_LIMIT": "候选保留",
+    "EXPANSION_LIMIT": "搜索扩展",
+    "BEAM_LIMIT": "几何束宽",
+    "STRUCTURE_LIMIT": "子浪证明",
+    "PARENT_EVIDENCE_LIMIT": "父位证据",
+    "ROOT_PROOF_RESERVE": "证据预算预留",
+}
+_ROOT_PHASES = {"BACKBONE": "根路径", "ORTHODOX": "正统点", "RETAIN": "候选保留"}
+_STATIC_LEVELS = {"INVALIDATION": "失效位", "STAGE_EXIT": "重数位", "CONFIRMATION": "观察位"}
+
+
+def _proof_reading(card: BriefCard) -> str:
+    structure = card.structure
+    if structure is None:
+        return "必要结构证据未记录"
+    if structure.status == "VERIFIED":
+        return "必要结构已证"
+    root = next((node for node in structure.nodes if node.node_id == structure.root_id), None)
+    if root is not None and any(rule.status == "FAIL" for rule in root.rules):
+        return "规则未通过"
+    if root is not None:
+        if _only_deeper_proof_pending(structure, root):
+            return _PARTIAL_DEPTH_TEXT
+        pending = tuple(
+            dict.fromkeys(item.wave_label for item in root.child_links if item.status != "VERIFIED")
+        )
+        if pending:
+            return f"必要结构待证（{'、'.join(pending)} 浪）"
+        if any(
+            rule.rule_id.startswith("SEGMENT_EXTREMA_") and rule.status == "PENDING"
+            for rule in root.rules
+        ):
+            return "必要结构待证（正统端点）"
+    return "必要结构待证"
+
+
+def _market_line(view: Brief | BriefPeriod, symbol: str) -> str:
+    label = timeframe_text(view.timeframe)
+    if view.reading is None:
+        return f"{label}截至 {view.market_asof}，覆盖未记录"
+    m = view.reading.market
+    last = (
+        market_time_text(m.last_end_at, symbol)
+        if view.timeframe.endswith("m")
+        else str(view.market_asof)
+    )
+    expected = (
+        (
+            market_time_text(m.expected_end_at, symbol)
+            if view.timeframe.endswith("m")
+            else str(m.expected_session)
+        )
+        if m.expected_end_at is not None
+        else "未核定"
+    )
+    extras = "，另有缺栏" if m.state != "GAPS" and "UNKNOWN_GAPS" in m.limitations else ""
+    status = _MARKET_READING[m.state]
+    if "INCOMPLETE_INTERVAL" in m.limitations:
+        status = (
+            "行情栏未覆盖完整时段" if m.state == "UNKNOWN" else f"{status}，行情栏未覆盖完整时段"
+        )
+    return f"{label}最新可见 {last}，应见 {expected}，{status}{extras}"
+
+
+def _search_line(view: Brief | BriefPeriod) -> str:
+    if view.reading is None:
+        return "搜索截断原因未记录" if view.status == "SEARCH_LIMITED" else "搜索状态未记录"
+    search = view.reading.search
+    if search.state == "TRUNCATED":
+        reasons = [_SEARCH_LIMITS.get(reason, reason) for reason in search.reasons]
+        if search.root_phase is not None:
+            phase = _ROOT_PHASES.get(search.root_phase, search.root_phase)
+            if phase not in reasons:
+                reasons.append(phase)
+        return "搜索受限" + (f"（{'、'.join(reasons)}）" if reasons else "")
+    if search.state == "NOT_RUN":
+        return "未执行搜索"
+    return "本次未报截断"
+
+
+def _static_groups(brief: Brief) -> tuple[tuple[tuple[str, ...], tuple[LevelCondition, ...]], ...]:
+    if brief.reading is None:
+        return ()
+    groups: dict[tuple, tuple[list[str], tuple[LevelCondition, ...]]] = {}
+    for index, card in enumerate(brief.cards):
+        levels = tuple(
+            ref.condition
+            for ref in brief.reading.observation_references
+            if ref.scenario_id == card.scenario_id
+        )
+        if not levels:
+            continue
+        key = (
+            brief.timeframe,
+            brief.price_coordinate_id,
+            card.next_leg_bias,
+            card.stage,
+            _proof_reading(card),
+            card.parent_options,
+            card.conditions,
+            levels,
+        )
+        members, _ = groups.setdefault(key, ([], levels))
+        members.append(card_role(index))
+    return tuple((tuple(names), levels) for names, levels in groups.values())
+
+
+def opening_reading(brief: Brief) -> tuple[str, ...]:
+    if brief.reading is None:
+        market = "CN" if brief.symbol.endswith((".SH", ".SZ", ".BJ")) else "US"
+        if (
+            not brief.engine_version.endswith("/classical_v1")
+            or asset_type_for(market, brief.symbol) != "INDEX"
+        ):
+            return ()
+    other = brief.weekly or brief.background
+    market = f"行情 · {_market_line(brief, brief.symbol)} · {brief_feed_text(brief)}"
+    if other is not None:
+        market += " · " + _market_line(other, brief.symbol)
+
+    def describe(label: str, item: BriefCard) -> str:
+        title = candidate_title(item)
+        proof = _proof_reading(item)
+        next_leg = f"下一段{direction_text(item.next_leg_bias)}"
+        evidence = f"，{proof}" if not title.endswith(proof) else ""
+        return f"{label} {title}，{next_leg}{evidence}"
+
+    card = brief.cards[0] if brief.cards else None
+    main = describe("主选", card) if card is not None else "没有合格候选"
+    judgment = f"判断 · {main} · {_search_line(brief)}"
+    if card is not None:
+        alternatives = brief.cards[1:]
+        alternate = next(
+            (row for row in alternatives if row.next_leg_bias != card.next_leg_bias), None
+        )
+        if alternate is None:
+            alternate = next(
+                (row for row in alternatives if row.conditions != card.conditions), None
+            )
+        if alternate is not None:
+            judgment += f" · {describe('备选', alternate)}"
+    if other is not None and other.cards:
+        context = other.cards[0]
+        judgment += (
+            f" · {timeframe_text(other.timeframe)}候选下一段"
+            f"{direction_text(context.next_leg_bias)}，{_proof_reading(context)}"
+        )
+        if other.reading is not None and other.reading.search.state == "TRUNCATED":
+            judgment += f"，{_search_line(other)}"
+        if brief.cross_timeframe is not None:
+            if (
+                brief.cross_timeframe.state in {"ALIGNED", "CONFLICT"}
+                and card
+                and (_proof_reading(card) == _proof_reading(context) == "必要结构已证")
+            ):
+                judgment += " · " + (
+                    "下一段倾向一致"
+                    if brief.cross_timeframe.state == "ALIGNED"
+                    else "下一段倾向有分歧"
+                )
+            else:
+                judgment += " · 跨周期关系待核"
+    tracks = brief.index_guidance.tracks if brief.index_guidance is not None else ()
+    plans = tuple(track for track in tracks if track.plan is not None)
+    active = tuple(
+        track for track in plans if track.observation.state in {"WAITING", "NEAR", "TRIGGERED"}
+    )
+    usage = "观察 · "
+    if active:
+        held_over = card is None or any(
+            track.plan.structure_key != card.structure_key for track in active
+        )
+        usage += (
+            "旧冻结预案沿用原条款，非本次数法确认" if held_over else "正式预案仍按原冻结条款观察"
+        )
+        usage += (
+            "（"
+            + "，".join(
+                ("短线" if t.horizon == "SHORT" else "波段")
+                + f" {plan_status_reading(brief, t)[0]}"
+                for t in active
+            )
+            + "）"
+        )
+    elif groups := _static_groups(brief):
+        parts = []
+        for names, levels in groups[:2]:
+            parts.append(
+                "/".join(names)
+                + " "
+                + "、".join(
+                    f"{_STATIC_LEVELS[level.kind]} {condition_price_text(level)}"
+                    for level in levels
+                )
+            )
+        usage += "仅观察，非正式预案 · " + " · ".join(parts)
+    elif brief.reading is None:
+        usage += "静态观察证据未记录"
+    else:
+        usage += "无可核观察位" + (
+            "，本次行情未齐" if brief.reading.market.state != "CHECKED" else "，端点或条件证据不足"
+        )
+    if not active and plans:
+        usage += " · 旧预案状态见详情"
+    return market, judgment, usage
+
+
+def observation_evidence_lines(brief: Brief) -> tuple[str, ...]:
+    if brief.reading is None:
+        return ()
+    names = {card.scenario_id: card_role(i) for i, card in enumerate(brief.cards)}
+    return tuple(
+        f"{names[ref.scenario_id]} · {_STATIC_LEVELS[ref.condition.kind]} "
+        f"{condition_price_text(ref.condition)} · {ref.condition.reason} · "
+        f"可核时间 {market_time_text(ref.known_at, brief.symbol)} · "
+        f"原始端点栏 {ref.extreme_raw_bar_id} ／ 确认栏 {ref.confirmation_raw_bar_id}"
+        for ref in brief.reading.observation_references
+    )
+
+
+def history_reading(brief: Brief) -> str | None:
+    if (previous := brief.previous) is None or previous.change == "FIRST_RECORD":
+        return None
+    if brief.reading is None and not brief.engine_version.endswith("/classical_v1"):
+        return previous_change_text(previous.change)
+    if previous.change == "NOT_COMPARABLE" or previous.input_change in {"SCOPE", "NOT_COMPARABLE"}:
+        return "口径或原始快照无法核实，数法差异不可归因"
+    changes = []
+    config = previous.change == "CONFIG_CHANGED" or previous.input_change == "CONFIG_CHANGED"
+    revised = previous.data_revision == "REVISED" or previous.change == "DATA_REVISED"
+    if config:
+        changes.append("配置或规则版本有变化")
+    if revised:
+        changes.append("历史行情有修订")
+    if (
+        previous.previous_last_bar_end_at is not None
+        and brief.last_bar_end_at is not None
+        and brief.last_bar_end_at > previous.previous_last_bar_end_at
+    ):
+        changes.append("最新可见 K 线推进")
+    if config or revised:
+        changes.append("目标或数法差异不能单独归因于新行情")
+    else:
+        if previous.change == "SEARCH_LIMITED":
+            changes.append("本次搜索受限，尚不能判为换浪")
+        else:
+            changes.append(previous_change_text(previous.change))
+    return " · ".join(changes)
+
+
 def comparison_text(brief: Brief) -> tuple[str, ...]:
     lines = []
     if scope := brief.observation_scope:
@@ -1420,6 +1714,17 @@ def comparison_text(brief: Brief) -> tuple[str, ...]:
         if period is not None and (scope := period.observation_scope) is not None:
             lines.append("对照 · " + observation_scope_text(scope, brief.symbol))
     if cross := brief.cross_timeframe:
+        background = brief.weekly or brief.background
+        pending_proof = (
+            brief.reading is not None
+            and brief.cards
+            and background is not None
+            and background.cards
+            and (
+                _proof_reading(brief.cards[0]) != "必要结构已证"
+                or _proof_reading(background.cards[0]) != "必要结构已证"
+            )
+        )
         labels = {
             "ALIGNED": "日线与周线的下一段方向一致",
             "CONFLICT": "日线与周线的下一段方向有分歧",
@@ -1441,7 +1746,9 @@ def comparison_text(brief: Brief) -> tuple[str, ...]:
                 if cross.state in {"ALIGNED", "CONFLICT"}
                 else ""
             )
-        if cross.state == "NOT_AVAILABLE" and brief.timeframe.endswith("m"):
+        if pending_proof:
+            lines.append("跨周期关系待核 · 候选倾向分别列出，未作方向仲裁")
+        elif cross.state == "NOT_AVAILABLE" and brief.timeframe.endswith("m"):
             lines.append(cross.reason)
         elif cross.state == "ALIGNED" and cross.background_bias is not None:
             lines.append(
@@ -1461,8 +1768,8 @@ def comparison_text(brief: Brief) -> tuple[str, ...]:
             "INCONCLUSIVE": "证据不足，暂无结论",
         }
         lines.append(f"换起点复核 · {labels[window.state]}")
-    if (previous := brief.previous) and previous.change != "FIRST_RECORD":
-        lines.append(f"相较上次 · {previous_change_text(previous.change)}")
+    if summary := history_reading(brief):
+        lines.append(f"相较上次 · {summary}")
     return tuple(lines)
 
 
@@ -1606,6 +1913,24 @@ PLAN_REASON_TEXT = {
     "STRUCTURE_REPLACED": "新主选持续后替换旧预案",
     "PLAN_ISSUED": "已发行",
 }
+
+
+def plan_status_reading(brief: Brief, track: IndexTrack) -> tuple[str, str]:
+    obs = track.observation
+    if (
+        track.plan is None
+        and obs.reason == "DATA_PENDING"
+        and brief.reading is not None
+        and brief.reading.market.state == "CHECKED"
+        and brief.reading.search.state == "TRUNCATED"
+    ):
+        return "搜索受限", "行情已核对，当前搜索未完成，未发行新预案"
+    return (
+        PLAN_STATE_TEXT[obs.state] if obs.quality == "OK" else "数据待核",
+        PLAN_REASON_TEXT.get(obs.reason, obs.reason),
+    )
+
+
 PLAN_PRIORITY = {"INVALIDATED": 0, "STAGE_EXIT": 0, "TRIGGERED": 1, "NEAR": 2}
 
 
@@ -1624,9 +1949,8 @@ def guidance_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
     for track in sorted(guidance.tracks, key=priority):
         plan, obs = track.plan, track.observation
         term = "短线" if track.horizon == "SHORT" else "波段"
-        state = PLAN_STATE_TEXT[obs.state] if obs.quality == "OK" else "数据待核"
+        state, reasons = plan_status_reading(brief, track)
         title = f"{term} · {track.holding_sessions} 会话 · {state}"
-        reasons = PLAN_REASON_TEXT.get(obs.reason, obs.reason)
         lines = [
             f"{reasons} · 指数 {price_text(guidance.last_price)} 点 · 行情年龄 {guidance.last_price_age_seconds / 60:g} 分钟"
         ]

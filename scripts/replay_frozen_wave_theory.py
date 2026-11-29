@@ -42,16 +42,32 @@ def _last_checkpoint(stderr: str | bytes | None) -> dict | None:
     return None
 
 
-def run_worker(task: dict, *, import_path: Path, timeout_s: float, root: Path) -> dict:
+def run_worker(
+    task: dict,
+    *,
+    import_path: Path,
+    timeout_s: float,
+    root: Path,
+    memory_mib: int | None = None,
+    isolate_settings: bool = False,
+) -> dict:
     env = {
-        **os.environ,
+        **{
+            key: value
+            for key, value in os.environ.items()
+            if not isolate_settings or not key.upper().startswith("ELLIOTTWAVER_")
+        },
         "PYTHONPATH": str(import_path),
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
     }
+    command = (sys.executable, str(WORKER))
+    if memory_mib is not None:
+        limit = memory_mib * 1024 * 1024
+        command = ("prlimit", f"--as={limit}:{limit}", "--", *command)
     try:
         result = subprocess.run(
-            (sys.executable, str(WORKER)),
+            command,
             input=canonical_json(task),
             cwd=root,
             env=env,
@@ -66,14 +82,21 @@ def run_worker(task: dict, *, import_path: Path, timeout_s: float, root: Path) -
             outcome["last_checkpoint"] = checkpoint
         return outcome
     if result.returncode != 0:
-        return {
+        outcome = {
             "outcome": "WORKER_FAILED",
             "returncode": result.returncode,
             "detail": result.stderr[-2000:],
         }
+        if checkpoint := _last_checkpoint(result.stderr):
+            outcome["last_checkpoint"] = checkpoint
+        return outcome
     try:
         payload = json.loads(result.stdout)
-        if isinstance(payload, dict) and isinstance(payload.get("rounds"), list):
+        if (
+            isinstance(payload, dict)
+            and isinstance(payload.get("rounds"), list)
+            and (task.get("purpose") != "search_usability_v1" or len(payload["rounds"]) == 1)
+        ):
             return {**payload, "outcome": "RECORDED"}
         return {"outcome": "INVALID_RESULT", "detail": "worker did not return replay records"}
     except json.JSONDecodeError:

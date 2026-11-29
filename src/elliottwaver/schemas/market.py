@@ -108,6 +108,61 @@ class FactorPoint(Contract):
     known_at: AwareDatetime | None = None
 
 
+class DailyFallbackAudit(Contract):
+    """Evidence for the specific decision to use an independent daily snapshot."""
+
+    policy: Literal["sina-eastmoney-index-daily-v1"]
+    primary_feed: Literal["sina-index"] = "sina-index"
+    selected_feed: Literal["eastmoney-index"] = "eastmoney-index"
+    session: date
+    primary_status: Literal["MISSING_SESSION", "RETRYABLE_SOURCE_FAILURE"]
+    primary_started_at: AwareDatetime
+    primary_finished_at: AwareDatetime
+    primary_latest_session: date | None = None
+    primary_received_at: AwareDatetime | None = None
+    primary_partial_snapshot_id: str | None = Field(None, pattern=r"^[0-9a-f]{64}$")
+    candidate_snapshot_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    candidate_started_at: AwareDatetime
+    candidate_received_at: AwareDatetime
+    market_cutoff: AwareDatetime
+    evidence_cutoff: AwareDatetime
+    qualification_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    qualification_session: date
+    reference_snapshot_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    comparison_start: date
+    comparison_end: date
+    max_price_difference: float = Field(ge=0, le=0.005)
+
+    @model_validator(mode="after")
+    def actual_order(self):
+        if not (
+            self.market_cutoff
+            <= self.primary_started_at
+            <= self.primary_finished_at
+            <= self.candidate_started_at
+            <= self.candidate_received_at
+            <= self.evidence_cutoff
+            and self.comparison_start <= self.comparison_end <= self.session
+            and self.qualification_session <= self.session
+        ):
+            raise ValueError("fallback observations or comparison are out of order")
+        if self.primary_status == "MISSING_SESSION":
+            if self.primary_received_at is None or not (
+                self.primary_started_at <= self.primary_received_at <= self.primary_finished_at
+            ):
+                raise ValueError("a missing daily bar needs a complete primary response receipt")
+        elif any(
+            v is not None
+            for v in (
+                self.primary_received_at,
+                self.primary_latest_session,
+                self.primary_partial_snapshot_id,
+            )
+        ):
+            raise ValueError("a failed primary request cannot claim a partial receipt")
+        return self
+
+
 class Provenance(Contract):
     provider: str
     feed: str
@@ -132,6 +187,17 @@ class Provenance(Contract):
     volume_comparable: bool = True
     known_suspensions: tuple[date, ...] = ()
     warnings: tuple[str, ...] = ()
+    daily_fallback: DailyFallbackAudit | None = Field(None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def fallback_source(self):
+        if self.daily_fallback and (
+            self.provider != self.daily_fallback.selected_feed
+            or self.feed != self.daily_fallback.selected_feed
+            or self.fetched_at != self.daily_fallback.candidate_received_at
+        ):
+            raise ValueError("fallback audit does not match the actual source and receipt")
+        return self
 
 
 class MarketDataBundle(Contract):

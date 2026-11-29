@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -40,7 +41,7 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def stage(output: Path) -> Path:
+def stage(output: Path, *, current: bool = False) -> Path:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     source = output / "source"
@@ -50,7 +51,22 @@ def stage(output: Path) -> Path:
     )
     for name in ("pyproject.toml", "README.md", "LICENSE"):
         shutil.copy2(REPO / name, source / name)
-    pending = _stage_policy(source)
+    if current:
+        pending = False
+        package_version = tomllib.loads((source / "pyproject.toml").read_text())["project"][
+            "version"
+        ]
+        if f'__version__ = "{package_version}"' not in (
+            source / PACKAGE / "__init__.py"
+        ).read_text() or ' = "classical_v1"' not in next(
+            line
+            for line in (source / PACKAGE / "cli/daily.py").read_text().splitlines()
+            if line.startswith("DAILY_INDEX_ENGINE_PROFILE:")
+        ):
+            raise ValueError("current version or daily policy does not match its release metadata")
+    else:
+        pending = _stage_policy(source)
+        package_version = "0.9.0"
     subprocess.run(
         [
             sys.executable,
@@ -67,7 +83,7 @@ def stage(output: Path) -> Path:
         cwd=output,
         check=True,
     )
-    (wheel,) = (output / "wheel").glob("elliottwaver-0.9.0-*.whl")
+    (wheel,) = (output / "wheel").glob(f"elliottwaver-{package_version}-*.whl")
     installed = output / "installed"
     subprocess.run(
         [
@@ -110,7 +126,7 @@ def stage(output: Path) -> Path:
                 wheel=str(wheel),
                 wheel_sha256=_sha(wheel),
                 installed=str(installed),
-                package_version="0.9.0",
+                package_version=package_version,
                 daily_index_engine_profile="classical_v1",
                 isolated_differences=differences,
                 workspace_promotion_pending=pending,
@@ -129,5 +145,6 @@ def stage(output: Path) -> Path:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--current", action="store_true", help="package this checkout unchanged")
     args = parser.parse_args()
-    print(stage(args.output))
+    print(stage(args.output, current=args.current))

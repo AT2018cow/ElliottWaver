@@ -12,11 +12,11 @@ from elliottwaver.visualization.brief_formatter import relation_evidence, struct
 from elliottwaver.visualization.brief_text import (
     METRIC_NOTE,
     PLAN_REASON_TEXT,
-    PLAN_STATE_TEXT,
     adjustment_text,
     alternation_lines,
     anchor_text,
     appearance_lines,
+    brief_feed_text,
     candidate_title,
     card_role,
     classical_purpose_text,
@@ -35,16 +35,19 @@ from elliottwaver.visualization.brief_text import (
     guidance_sections,
     guideline_target_lines,
     has_confirmed_parent_step,
+    history_reading,
     impulse_detail_sections,
     impulse_detail_summary,
     index_context_sections,
     intraday_track_text,
     market_time_text,
     mode_text,
+    observation_evidence_lines,
     observation_scope_text,
     omission_text,
+    opening_reading,
     outlook_heading,
-    previous_change_text,
+    plan_status_reading,
     price_text,
     retracement_lines,
     status_text,
@@ -161,7 +164,10 @@ def _summary_lines(
     brief: Brief, *, is_index: bool, automatic: bool, config: str | Path | None
 ) -> Iterator[str]:
     intraday = brief.index_context.intraday if brief.index_context else None
-    if brief.last_bar_end_at is not None:
+    opening = opening_reading(brief)
+    if opening:
+        yield from opening
+    if not opening and brief.last_bar_end_at is not None:
         end = market_time_text(brief.last_bar_end_at, brief.symbol)
         if intraday:
             current = next((item for item in intraday.inputs if item.timeframe == "15m"), None)
@@ -171,19 +177,20 @@ def _summary_lines(
             if current and current.last_bar_usable_at <= visible_by:
                 end += f" · 可见 {market_time_text(current.last_bar_usable_at, brief.symbol)}"
         yield f"最近完整 K 线 {end}"
-    if brief.status in {"STALE_DATA", "INSUFFICIENT_DATA"}:
+    if not opening and brief.status in {"STALE_DATA", "INSUFFICIENT_DATA"}:
         for issue in brief.issues:
             if issue.code == brief.status:
                 yield diagnostic_text(issue.code, issue.message)
                 break
-    yield (
-        f"主选 · {candidate_title(brief.cards[0])}"
-        if brief.cards
-        else "目前没有达到规则和证据要求的主选。"
-    )
-    if (previous := brief.previous) and previous.previous_digest is not None:
-        yield f"与上次相比 · {previous_change_text(previous.change)}"
-    if (cross := brief.cross_timeframe) and cross.state == "CONFLICT":
+    if not opening:
+        yield (
+            f"主选 · {candidate_title(brief.cards[0])}"
+            if brief.cards
+            else "目前没有达到规则和证据要求的主选。"
+        )
+    if prior := history_reading(brief):
+        yield f"与上次相比 · {prior}"
+    if not opening and (cross := brief.cross_timeframe) and cross.state == "CONFLICT":
         yield f"主周期与{timeframe_text(cross.background_timeframe or '1w')}的方向有分歧。"
     for issue in brief.issues:
         if issue.code == ZIGZAG_AMBIGUITY_WARNING:
@@ -194,8 +201,7 @@ def _summary_lines(
         for track in guidance.tracks:
             obs = track.observation
             horizon = "短线" if track.horizon == "SHORT" else "波段"
-            state = PLAN_STATE_TEXT[obs.state] if obs.quality == "OK" else "数据待核"
-            reason = PLAN_REASON_TEXT.get(obs.reason, obs.reason)
+            state, reason = plan_status_reading(brief, track)
             yield f"{horizon} {track.holding_sessions} 个交易日 · {state} · {reason}"
             if track.candidate_wait_reason and track.candidate_wait_reason != obs.reason:
                 reason = PLAN_REASON_TEXT.get(
@@ -248,7 +254,11 @@ def _summary_lines(
         if is_index:
             yield "当前简报未启用日线预案的盘中跟踪。"
 
-    if brief.cards and not (guidance and any(track.plan for track in guidance.tracks)):
+    if (
+        not opening
+        and brief.cards
+        and not (guidance and any(track.plan for track in guidance.tracks))
+    ):
         card = brief.cards[0]
         if not is_index:
             outlook = brief.outlook
@@ -283,7 +293,7 @@ def render_brief_summary(
     price = price_text(brief.latest_price)
     price_label = f"指数 {price} 点" if is_index else f"分析价格 {price}"
     console.print(
-        f"{mode_text(brief.mode)} · {feed_text(brief.feed)} · {price_label}", markup=False
+        f"{mode_text(brief.mode)} · {brief_feed_text(brief)} · {price_label}", markup=False
     )
     if brief.retrospective:
         console.print("模型结果为回顾性重算。", style="yellow")
@@ -304,7 +314,7 @@ def render_brief(brief: Brief, result: AnalysisResult | None = None) -> None:
         markup=False,
     )
     console.print(
-        f"{mode_text(brief.mode)} · {feed_text(brief.feed)} · {adjustment_text(brief.adjustment)}",
+        f"{mode_text(brief.mode)} · {brief_feed_text(brief)} · {adjustment_text(brief.adjustment)}",
         markup=False,
     )
     if brief.evidence_as_of is not None:
@@ -328,6 +338,8 @@ def render_brief(brief: Brief, result: AnalysisResult | None = None) -> None:
             )
     console.print(f"分析价格 {price_text(brief.latest_price)}", markup=False)
     console.print()
+    for line in (*opening_reading(brief), *observation_evidence_lines(brief)):
+        console.print(line, markup=False)
     if sections := guidance_sections(brief):
         console.print("单指数预案", style="bold")
         for name, lines in sections:

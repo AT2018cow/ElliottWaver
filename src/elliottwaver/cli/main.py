@@ -1,9 +1,11 @@
 """CLI entrypoints for daily analysis and research."""
 
 import json
+import sqlite3
 import time
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -44,13 +46,18 @@ from elliottwaver.config import (
     tushare_token,
 )
 from elliottwaver.data.calendar import parse_as_of
+from elliottwaver.data.daily_readiness import (
+    DailyBarUnavailable,
+    DailySourceFailed,
+    waiting_for_cn_index_daily,
+)
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.data.quality import missing_intervals
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.data.workflow import fetch_bundle
 from elliottwaver.engine.templates import TEMPLATES
-from elliottwaver.errors import DataError, ElliottWaverError, InputError, SourceError
+from elliottwaver.errors import DataError, ElliottWaverError, ExportError, InputError, SourceError
 from elliottwaver.evaluation.index_plans import (
     published_plan_transitions,
     summarize_developing_evidence,
@@ -60,6 +67,7 @@ from elliottwaver.evaluation.index_plans import (
 from elliottwaver.evaluation.replay import replay
 from elliottwaver.forecast import ModelRegistry, load_model
 from elliottwaver.history import HistoryStore, base_lineage_key
+from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.market import AnalysisRequest, Instrument
 from elliottwaver.service import AnalysisService, engine_rules_version, prepare_bundle
 from elliottwaver.settlement import SettlementStore, support_matrix
@@ -97,6 +105,20 @@ def guarded(function):
             raise SystemExit(2) from exc
 
     return wrapped
+
+
+class _BriefHistoryUnavailable(DataError):
+    def __init__(self, brief: Brief):
+        super().__init__("本地历史库不可用，本次分析未发布新简报")
+        self.brief = brief
+
+
+@contextmanager
+def _brief_history_access(brief: Brief):
+    try:
+        yield
+    except (OSError, sqlite3.Error) as exc:
+        raise _BriefHistoryUnavailable(brief) from exc
 
 
 def _day(value):
@@ -400,17 +422,18 @@ def _run_brief_core(
         model_issue=model_issue,
     )
     run = build_brief(request, source, settings, **brief_options)
-    history = HistoryStore(settings.cache.directory)
     formats = _brief_formats(format, settings)
     output_root = Path(output_dir) if output_dir else settings.output.directory
-    context = resolve_index_context(
-        run,
-        request,
-        settings,
-        history,
-        store,
-        reference_snapshot=reference_snapshot,
-    )
+    with _brief_history_access(run.brief):
+        history = HistoryStore(settings.cache.directory)
+        context = resolve_index_context(
+            run,
+            request,
+            settings,
+            history,
+            store,
+            reference_snapshot=reference_snapshot,
+        )
     request_key = (
         digest(
             [
@@ -432,7 +455,8 @@ def _run_brief_core(
         else None
     )
     with store.lock(digest(["brief-lineage", base_lineage_key(run.brief), run.brief.mode])):
-        saved = history.lookup_issuance(request_key) if request_key else None
+        with _brief_history_access(run.brief):
+            saved = history.lookup_issuance(request_key) if request_key else None
         if saved is not None:
             issued_path, issued_digest = saved
             issued, result = read_brief_report(issued_path, expected_digest=issued_digest)
@@ -440,18 +464,20 @@ def _run_brief_core(
             return replace(run, brief=issued, result=result), issued_path
         previous_source = None
         previous_result = None
-        try:
-            previous_row = history.previous(run.brief)
-            previous = None
-            if previous_row is not None:
-                previous, previous_result = history.load_report(previous_row)
-        except DataError:
-            previous_row, previous, previous_result = None, None, None
+        with _brief_history_access(run.brief):
+            try:
+                previous_row = history.previous(run.brief)
+                previous = None
+                if previous_row is not None:
+                    previous, previous_result = history.load_report(previous_row)
+            except DataError:
+                previous_row, previous, previous_result = None, None, None
         if previous_row is not None:
             try:
                 previous_source = store.load(previous_row["source_snapshot_id"])
             except DataError:
                 pass
+        summary = run.brief
         for attempt in range(2):
             run = attach_previous(
                 run,
@@ -466,29 +492,94 @@ def _run_brief_core(
             store.save(run.prepared)
             if run.weekly_prepared is not None:
                 store.save(run.weekly_prepared)
+            output = None
             try:
-                output = publish_brief(
-                    run,
-                    output_root,
-                    formats,
-                    renderer,
-                )
+                # Reads can succeed while another WAL connection holds the writer.
+                # Hold our reservation through registration, not just a probe.
+                with history.publication_transaction() as db:
+                    output = publish_brief(run, output_root, formats, renderer)
+                    if run.brief.mode == "LIVE":
+                        published, _ = read_brief_report(
+                            output, expected_digest=run.brief.brief_digest
+                        )
+                        run = replace(run, brief=published)
+                    history.register(run.brief, output, request_key=request_key, transaction=db)
             except PublicationWindowElapsed:
                 if attempt:
                     raise
                 run = build_brief(request, source, settings, **brief_options)
+                summary = run.brief
+            except sqlite3.Error as exc:
+                if output is not None:
+                    raise ExportError(f"简报已保存，但历史登记失败 · {output}") from exc
+                raise _BriefHistoryUnavailable(summary) from exc
             else:
                 break
-        if run.brief.mode == "LIVE":
-            published, _ = read_brief_report(output, expected_digest=run.brief.brief_digest)
-            run = replace(run, brief=published)
-        history.register(run.brief, output, request_key=request_key)
     _refresh_report_entry(output)
     return run, output
 
 
 def _brief_exit_code(status: str, *, allow_stale: bool = False) -> int:
     return 3 if status == "INSUFFICIENT_DATA" or (status == "STALE_DATA" and not allow_stale) else 0
+
+
+def _show_previous_daily(
+    console: Console, instrument: Instrument, settings: Settings, target: date
+) -> None:
+    root = settings.cache.directory
+    try:
+        history = HistoryStore(root, read_only=True)
+        if not history.path.is_file():
+            return
+        rows = history.query(
+            instrument.canonical_symbol,
+            as_of=target,
+            mode="LIVE",
+            timeframe="1d",
+            retrospective=False,
+            visible_by=datetime.now(UTC),
+            limit=-1,
+        )
+    except (OSError, sqlite3.Error):
+        console.print("本地历史库不可用 · 无法显示上次有效日线报告。")
+        return
+    for row in rows:
+        try:
+            prior = history.load(row)
+        except (DataError, OSError, TypeError, ValueError):
+            continue
+        if (
+            prior.symbol != instrument.canonical_symbol
+            or prior.mode != "LIVE"
+            or prior.timeframe != "1d"
+            or prior.market_asof > target
+            or prior.retrospective
+            or prior.status in {"INSUFFICIENT_DATA", "STALE_DATA"}
+        ):
+            continue
+        try:
+            directory = Path(row["report_path"])
+            path = next(
+                (
+                    directory / name
+                    for name in ("index.html", "report.md", "brief.json")
+                    if (directory / name).is_file()
+                ),
+                None,
+            )
+            if path is None:
+                continue
+            link = path.resolve().as_uri()
+        except OSError:
+            continue
+        console.print(
+            Text(
+                f"上次有效日线报告 · 行情截至 {prior.market_asof} · 本次未新发布 · {path}",
+                style=Style(link=link),
+            ),
+            soft_wrap=True,
+        )
+        return
 
 
 @guarded
@@ -505,12 +596,29 @@ def run_automatic(symbol: str, *, config: Path | None = None) -> None:
             run, output = _run_brief_core(
                 instrument.canonical_symbol, timeframe=timeframe, settings=settings
             )
+        except _BriefHistoryUnavailable as exc:
+            render_brief_summary(
+                exc.brief,
+                is_index=instrument.asset_type == "INDEX",
+                automatic=True,
+                console=console,
+            )
+            console.print(f"{timeframe_text(timeframe)} · {exc}", markup=False)
+            return exc.exit_code
         except (DataError, SourceError) as exc:
             console.print(f"{timeframe_text(timeframe)}暂不可用 · {exc}", markup=False)
+            if timeframe == "1d" and isinstance(exc, (DailyBarUnavailable, DailySourceFailed)):
+                _show_previous_daily(console, instrument, settings, exc.readiness.expected_session)
             return exc.exit_code
         render_brief_summary(
             run.brief, is_index=instrument.asset_type == "INDEX", automatic=True, console=console
         )
+        if timeframe == "1d" and (
+            waiting := waiting_for_cn_index_daily(
+                run.source, settings.data.delayed_access_buffer_minutes
+            )
+        ):
+            console.print(f"当日日线待更新 · {waiting.message()}", markup=False)
         report = output
         return _brief_exit_code(run.brief.status)
 

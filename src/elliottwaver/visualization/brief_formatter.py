@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from elliottwaver.brief import BriefRun
+from elliottwaver.brief_reading import search_reading
 from elliottwaver.compound_grammar import COMPOUND_PROOF
 from elliottwaver.engine.rules import RUNNING_FLAT_PROOF
 from elliottwaver.errors import DataError, ExportError
@@ -30,6 +31,7 @@ from elliottwaver.visualization.brief_text import (
     alternation_lines,
     anchor_text,
     appearance_lines,
+    brief_feed_text,
     candidate_title,
     card_role,
     classical_channel_lines,
@@ -46,7 +48,6 @@ from elliottwaver.visualization.brief_text import (
     diagonal_overlap_line,
     diagonal_unplaced_line,
     extension_evidence_lines,
-    feed_text,
     fifth_ending_line,
     flat_endpoint_line,
     forecast_row,
@@ -58,7 +59,9 @@ from elliottwaver.visualization.brief_text import (
     index_context_sections,
     market_time_text,
     mode_text,
+    observation_evidence_lines,
     omission_text,
+    opening_reading,
     orthodox_excursion_lines,
     outlook_heading,
     price_text,
@@ -84,7 +87,7 @@ from elliottwaver.visualization.report_index import (
     catalog_metadata,
 )
 
-BRIEF_TEXT_RENDER_VERSION = "brief-render-v11"
+BRIEF_TEXT_RENDER_VERSION = "brief-render-v12"
 BRIEF_FORMATS = frozenset({"html", "md"})
 _PATTERN_CODE = re.compile(r"\b(?:" + "|".join(map(re.escape, PATTERN)) + r")\b", re.ASCII)
 
@@ -646,10 +649,13 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
         f"# {brief.symbol} · {title}",
         "",
         f"{timeframe_text(brief.timeframe)} · 行情截至 {brief.market_asof} · {status_text(brief.status)}",
-        f"{mode_text(brief.mode)} · {feed_text(brief.feed)} · {adjustment_text(brief.adjustment)}",
+        f"{mode_text(brief.mode)} · {brief_feed_text(brief)} · {adjustment_text(brief.adjustment)}",
         f"分析价格 {price_text(brief.latest_price)}",
         "",
     ]
+    opening = opening_reading(brief)
+    if opening:
+        lines += [*_md_items(opening), ""]
     if sections := guidance_sections(brief):
         lines += ["## 单指数预案", ""]
         for name, content in sections:
@@ -658,8 +664,9 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
         lines += [f"## {name}", "", *_md_items(content), ""]
     if (heading := outlook_heading(brief)) is not None:
         lines += [f"## {heading}", ""]
-    for title, content in summary_cards(brief):
-        lines += [f"### {title}", "", *_md_items(content), ""]
+    if not opening:
+        for title, content in summary_cards(brief):
+            lines += [f"### {title}", "", *_md_items(content), ""]
     if not brief.cards:
         lines += ["当前没有达到规则和证据要求的候选。", ""]
     lines += [*_md_items(comparison_text(brief)), "", forecast_message(brief.forecast_status), ""]
@@ -673,6 +680,11 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
             "",
         ]
     lines += ["## 核对依据", "", *_md_items(_window_details(brief)), ""]
+    if opening:
+        if references := observation_evidence_lines(brief):
+            lines += ["### 仅观察条件的原始依据", "", *_md_items(references), ""]
+        for title, content in summary_cards(brief):
+            lines += [f"### {title}", "", *_md_items(content), ""]
     if brief.cards:
         lines += [METRIC_NOTE, ""]
         if omitted := omission_text(brief):
@@ -781,7 +793,14 @@ def brief_html(brief: Brief, result: AnalysisResult | None = None) -> str:
             f"<th>状态</th><th>概率</th></tr></thead><tbody>{rows}</tbody></table>"
         )
 
+    opening = opening_reading(brief)
     evidence = [_evidence_details("分析范围和起点", _window_details(brief))]
+    if opening:
+        if refs := observation_evidence_lines(brief):
+            evidence.append(_evidence_details("仅观察条件的原始依据", refs))
+        if cards:
+            evidence.append(f"<details><summary>候选条件与目标参考</summary>{cards}</details>")
+            cards = ""
     for index, card in enumerate(brief.cards):
         lines = _evidence_details(
             "子浪证据", structure_evidence(card.structure) if card.structure is not None else ()
@@ -854,9 +873,9 @@ th,td{{border:1px solid #d8e2ea;padding:8px;text-align:left}}
 <main><header><h1>{html.escape(brief.symbol)} · 收盘摘要</h1>
 <p>{html.escape(timeframe_text(brief.timeframe))} · 行情截至 {brief.market_asof} ·
 {html.escape(status_text(brief.status))}</p>
-<p>{html.escape(mode_text(brief.mode))} · {html.escape(feed_text(brief.feed))} ·
+<p>{html.escape(mode_text(brief.mode))} · {html.escape(brief_feed_text(brief))} ·
 {html.escape(adjustment_text(brief.adjustment))}</p>
-<p>分析价格 {price_text(brief.latest_price)}</p></header>
+<p>分析价格 {price_text(brief.latest_price)}</p>{_item_list(opening) if opening else ""}</header>
 {guidance}{context}{outlook}{cards}{comparisons}{retrospective}
 <p>{html.escape(forecast_message(brief.forecast_status))}</p>{forecasts}
 <p><a href="daily.html">打开 K 线图</a></p>
@@ -939,11 +958,17 @@ def read_brief_report(
                 or result.as_of != brief.as_of
                 or result.evidence_as_of != brief.evidence_as_of
                 or result.observation_scope != expected.observation_scope
+                or (
+                    expected.reading is not None
+                    and search_reading(result) != expected.reading.search
+                )
             ):
                 raise ValueError(f"analysis identity mismatch for {name}")
             return result
 
         result = checked_analysis("daily.json", brief)
+        if brief.daily_fallback is not None and result.feed != brief.daily_fallback.selected_feed:
+            raise ValueError("fallback brief does not use the audited source")
         if brief.weekly is not None:
             checked_analysis("weekly.json", brief.weekly)
         for relation in brief.wave_relations:

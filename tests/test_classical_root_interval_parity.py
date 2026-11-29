@@ -258,13 +258,21 @@ def test_offline_cli_explains_a_proved_truncation_with_other_subwaves_still_pend
 
 
 @pytest.mark.parametrize("direction", (1, -1))
+@pytest.mark.parametrize("retention", ("first_seen", "stratified_v1"))
 def test_offline_cli_archives_diagonal_geometry_without_inventing_a_parent_role(
-    direction, tmp_path
+    direction, tmp_path, retention
 ):
     prices = (100, 150, 128, 166, 145, 168, 161)
     if direction < 0:
         prices = tuple(400 - p for p in prices)
     snapshot, request, settings, expected = _source(prices, direction, exact_calendar=True)
+    settings = settings.model_copy(
+        update={
+            "search": settings.search.model_copy(
+                update={"classical_retention_policy": retention},
+            )
+        }
+    )
     source = prepare_bundle(request, snapshot)
     report, terminal, markdown = _offline_cli(source, request, settings, tmp_path)
     (diagonal,) = (

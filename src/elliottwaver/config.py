@@ -48,6 +48,9 @@ class AnalysisConfig(Section):
         return self
 
 
+CLASSICAL_STRATIFIED_ID = "root-retention-stratified-v1"
+
+
 class SearchConfig(Section):
     beam_width: int = Field(128, ge=1, le=1024)
     max_expansions: int = Field(50000, ge=1, le=1000000)
@@ -56,6 +59,7 @@ class SearchConfig(Section):
     classical_max_candidates: int = Field(6000, ge=1, le=50000)
     classical_max_exact_parent_links: int = Field(24000, ge=1, le=200000)
     classical_interval_cache_weight: int = Field(40000, ge=0, le=400000)
+    classical_retention_policy: Literal["first_seen", "stratified_v1"] = "first_seen"
 
     @field_validator("max_bridge_intervals")
     @classmethod
@@ -94,6 +98,7 @@ class DataConfig(Section):
         "sina", "tushare-cn-equity", "tencent-cn-equity", "baostock"
     ] = "sina"
     cn_index_intraday_feed: Literal["", "tushare-cn-index", "tencent-cn-index"] = ""
+    cn_index_daily_backup_evidence: dict[str, Path] = Field(default_factory=dict)
     request_timeout_seconds: float = Field(20, gt=0, le=60)
     max_attempts: int = Field(3, ge=1, le=5)
     total_fetch_deadline_seconds: float = Field(120, gt=0, le=600)
@@ -183,6 +188,8 @@ class Settings(BaseSettings):
     def computation_hash(self) -> str:
         analysis = self.analysis.model_dump()
         search = self.search.model_dump()
+        if self.search.classical_retention_policy == "first_seen":
+            search.pop("classical_retention_policy")  # Keep existing archives comparable.
         # The classic profile must keep the exact 0.2.1 configuration identity.
         if self.analysis.engine_profile == "classic_v4":
             analysis.pop("engine_profile", None)

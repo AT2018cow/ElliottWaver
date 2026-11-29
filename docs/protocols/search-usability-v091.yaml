@@ -1,0 +1,20 @@
+schema_version: 1
+analysis:
+  engine_profile: classical_v1
+  top_k: 3
+  history_years: 5
+  min_anchor_bars: 60
+  max_analysis_bars: 600
+  max_anchors: 4
+  anchor_mode: recent
+  warmup_bars: 130
+  scales: [1.4, 2.4, 3.8]
+  macro_scale: 4.0
+search:
+  beam_width: 128
+  max_expansions: 50000
+  max_bridge_intervals: 5
+  max_subwave_depth: 0
+  classical_max_candidates: 6000
+  classical_max_exact_parent_links: 24000
+  classical_interval_cache_weight: 40000

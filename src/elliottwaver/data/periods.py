@@ -210,7 +210,12 @@ def as_weekly(bundle: MarketDataBundle) -> MarketDataBundle:
     raw = weekly_bars(bundle.raw_bars, bundle.sessions)
     if not bars:
         raise DataError("No complete weeks are available")
-    provenance = bundle.provenance.model_copy(update={"basis_date": bars[-1].session_date})
+    provenance = bundle.provenance.model_copy(
+        update={
+            "basis_date": bars[-1].session_date,
+            "source_timeframe": bundle.provenance.source_timeframe or "1d",
+        }
+    )
     groups = {}
     for day in bundle.sessions:
         groups.setdefault(day.isocalendar()[:2], []).append(day)

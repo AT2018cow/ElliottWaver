@@ -9,7 +9,7 @@ from elliottwaver.engine.rules import wave5_length_cap
 from elliottwaver.schemas.classical_guidance import ClassicalGuidance
 from elliottwaver.schemas.market import Bar
 from elliottwaver.schemas.outlook import ConditionRole, OutlookCondition
-from elliottwaver.schemas.wave import LevelCondition, PriceZone, ProjectedPoint
+from elliottwaver.schemas.wave import LevelCondition, PivotPoint, PriceZone, ProjectedPoint
 
 BaseProjection = tuple[
     tuple[LevelCondition, ...], tuple[PriceZone, ...], tuple[ProjectedPoint, ...]
@@ -26,6 +26,7 @@ def project(
     timeframe: str = "1d",
     *,
     exact_percentages: bool = False,
+    observation_anchors: list[tuple[LevelCondition, PivotPoint]] | None = None,
 ) -> BaseProjection:
     points = candidate.points
     p = [x.price for x in points]
@@ -37,20 +38,21 @@ def project(
     target_floor: float | None = None
     target_direction = s
 
-    def condition(kind, price, upward, reason, inclusive=True):
+    def condition(kind, price, upward, reason, inclusive=True, *, anchor=None):
         if price <= 0:
             return
-        conditions.append(
-            LevelCondition(
-                kind=kind,
-                side="HIGH" if upward else "LOW",
-                op=(">=" if inclusive else ">") if upward else ("<=" if inclusive else "<"),
-                price=price,
-                active_from=as_of,
-                reason=reason,
-                coordinate_id=coordinate_id,
-            )
+        level = LevelCondition(
+            kind=kind,
+            side="HIGH" if upward else "LOW",
+            op=(">=" if inclusive else ">") if upward else ("<=" if inclusive else "<"),
+            price=price,
+            active_from=as_of,
+            reason=reason,
+            coordinate_id=coordinate_id,
         )
+        conditions.append(level)
+        if observation_anchors is not None and anchor is not None:
+            observation_anchors.append((level, points[anchor]))
 
     if candidate.stage == "COMPLETE":
         target_direction = -s
@@ -62,26 +64,36 @@ def project(
             for r in (0.382, 0.5, 0.618, 0.786, 1.0)
         ]
         condition(
-            "STAGE_EXIT", p[-1], s > 0, "越过已完成浪终点需要重新评估当前调整阶段", inclusive=False
+            "STAGE_EXIT",
+            p[-1],
+            s > 0,
+            "越过已完成浪终点需要重新评估当前调整阶段",
+            inclusive=False,
+            anchor=-1,
         )
     elif candidate.template.name in {"IMPULSE", "DIAGONAL"}:
         l1 = abs(p[1] - p[0])
         if len(points) <= 4:
             origin = p[2]
-            condition("INVALIDATION", p[0], s < 0, "浪2不可触及浪1起点")
+            condition("INVALIDATION", p[0], s < 0, "浪2不可触及浪1起点", anchor=0)
             targets = [(origin + s * r * l1, "fibonacci_extension") for r in (1.0, 1.618, 2.618)]
-            confirmation = p[1]
+            confirmation = 1
         else:
             origin = p[4]
             if candidate.stage == "W4_DEVELOPING":
                 if candidate.template.name == "DIAGONAL":
-                    condition("INVALIDATION", p[2], s < 0, "楔形浪4不可完全回撤浪3")
+                    condition("INVALIDATION", p[2], s < 0, "楔形浪4不可完全回撤浪3", anchor=2)
                 else:
-                    condition("INVALIDATION", p[1], s < 0, "普通推动浪4不可与浪1重叠")
+                    condition("INVALIDATION", p[1], s < 0, "普通推动浪4不可与浪1重叠", anchor=1)
             else:
                 if candidate.template.name == "DIAGONAL":
                     condition(
-                        "INVALIDATION", p[4], s < 0, "越过已确认浪4端点否定当前浪5", inclusive=False
+                        "INVALIDATION",
+                        p[4],
+                        s < 0,
+                        "越过已确认浪4端点否定当前浪5",
+                        inclusive=False,
+                        anchor=4,
                     )
                 else:
                     condition(
@@ -90,6 +102,7 @@ def project(
                         s < 0,
                         "跌向镜像的浪4边界结束当前浪5阶段",
                         inclusive=False,
+                        anchor=4,
                     )
                 cap = wave5_length_cap(p, s, exact_percentages=exact_percentages)
                 if cap is not None:
@@ -103,9 +116,16 @@ def project(
             targets.append(
                 (p[3] + slope * (points[4].index + duration - points[3].index), "channel")
             )
-            confirmation = p[3]
-        if s * (confirmation - current) > tick:
-            condition("CONFIRMATION", confirmation, s > 0, "越过前一推动浪终点", inclusive=False)
+            confirmation = 3
+        if s * (p[confirmation] - current) > tick:
+            condition(
+                "CONFIRMATION",
+                p[confirmation],
+                s > 0,
+                "越过前一推动浪终点",
+                inclusive=False,
+                anchor=confirmation,
+            )
     elif candidate.template.name == "TRIANGLE":
         if len(points) >= 6:
             origin = p[-1]
@@ -123,9 +143,13 @@ def project(
             depth = p[1] - s * 0.9 * a
             if s * (p[2] - depth) > tick:
                 condition("CONFIRMATION", depth, s < 0, "达到平台B的90%最低回撤")
-            condition("STAGE_EXIT", p[1], s > 0, "越过A端点时重新评估B浪", inclusive=False)
+            condition(
+                "STAGE_EXIT", p[1], s > 0, "越过A端点时重新评估B浪", inclusive=False, anchor=1
+            )
         else:
-            condition("INVALIDATION", p[2], s < 0, "越过已确认B端点否定平台C", inclusive=False)
+            condition(
+                "INVALIDATION", p[2], s < 0, "越过已确认B端点否定平台C", inclusive=False, anchor=2
+            )
             boundary = p[1] - s * 0.25 * a
             if s * (boundary - current) > tick:
                 condition("CONFIRMATION", boundary, s > 0, "平台C进入A端点附近")
@@ -140,14 +164,16 @@ def project(
     elif candidate.template.name == "WXY":
         w = abs(p[1] - p[0])
         if candidate.stage == "X_DEVELOPING":
-            condition("INVALIDATION", p[0], s < 0, "双锯齿X不可触及W起点")
+            condition("INVALIDATION", p[0], s < 0, "双锯齿X不可触及W起点", anchor=0)
             depth = p[1] - s * 0.5 * w
             if s * (p[2] - depth) > tick:
                 condition("CONFIRMATION", depth, s < 0, "达到双锯齿X的50%最低回撤")
         else:
-            condition("INVALIDATION", p[2], s < 0, "越过已确认X端点否定双锯齿Y", inclusive=False)
+            condition(
+                "INVALIDATION", p[2], s < 0, "越过已确认X端点否定双锯齿Y", inclusive=False, anchor=2
+            )
         if s * (p[1] - current) > tick:
-            condition("CONFIRMATION", p[1], s > 0, "双锯齿Y越过W终点", inclusive=False)
+            condition("CONFIRMATION", p[1], s > 0, "双锯齿Y越过W终点", inclusive=False, anchor=1)
         target_floor = p[1] + s * tick
         targets = [(p[2] + s * r * w, "fibonacci_extension") for r in (1.0, 1.618)]
     else:
@@ -161,11 +187,19 @@ def project(
                 s < 0,
                 "锯齿B不得越过A起点" if exact_touch_allowed else "锯齿B不可完全回撤A",
                 inclusive=not exact_touch_allowed,
+                anchor=0,
             )
         else:
-            condition("INVALIDATION", p[2], s < 0, "越过已确认B终点否定当前C阶段", inclusive=False)
+            condition(
+                "INVALIDATION",
+                p[2],
+                s < 0,
+                "越过已确认B终点否定当前C阶段",
+                inclusive=False,
+                anchor=2,
+            )
         if s * (p[1] - current) > tick:
-            condition("CONFIRMATION", p[1], s > 0, "C越过A终点", inclusive=False)
+            condition("CONFIRMATION", p[1], s > 0, "C越过A终点", inclusive=False, anchor=1)
         targets = [(origin + s * r * a, "fibonacci_extension") for r in (1.0, 1.618)]
 
     feasible = sorted(
@@ -240,6 +274,7 @@ class Projection:
     advance_pending: bool = False
     stop_hit: bool = False
     max_event_bars: int | None = None
+    observation_anchors: tuple[tuple[LevelCondition, PivotPoint], ...] = ()
 
 
 def project_completed_triangle(
@@ -555,6 +590,7 @@ def gate_projection(
     base: BaseProjection,
     *,
     variant: str | None = None,
+    observation_anchors: Sequence[tuple[LevelCondition, PivotPoint]] = (),
 ) -> Projection:
     """Use the same base levels for the scenario and the typed outlook."""
     conditions, zones, path = base
@@ -595,4 +631,9 @@ def gate_projection(
         advance_direction=advance_direction(candidate),
         advance_pending=advance_pending,
         stop_hit=stop_hit,
+        observation_anchors=tuple(
+            (level, point)
+            for level, point in observation_anchors
+            if any(item.condition == level for item in gated)
+        ),
     )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import fcntl
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -36,13 +36,16 @@ def base_lineage_key(brief: Brief) -> str:
 
 
 class HistoryStore:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, read_only: bool = False):
         self.root = root
-        self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "history.sqlite3"
+        self._read_only = read_only
+        if read_only:
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
         with (self.root / "history.init.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            with closing(sqlite3.connect(self.path)) as db:
+            with closing(self._connect()) as db:
                 if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                     db.execute("PRAGMA journal_mode=WAL")
                 db.execute(
@@ -144,6 +147,19 @@ class HistoryStore:
                 )
                 db.commit()
 
+    def _connect(self) -> sqlite3.Connection:
+        if self._read_only:
+            # An optional read must not wait on a writer, create a DB or migrate it.
+            return sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro", uri=True, timeout=0)
+        return sqlite3.connect(self.path)
+
+    @contextmanager
+    def publication_transaction(self):
+        """Reserve WAL write access and retain it until the receipt is registered."""
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
     @staticmethod
     def _migrate_base_lineage(db: sqlite3.Connection) -> None:
         row = db.execute(
@@ -216,7 +232,7 @@ class HistoryStore:
     ) -> dict | None:
         identity = digest(plan) if plan else None
         lineage = digest([symbol, "retrospective"] if retrospective else [symbol])
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             db.row_factory = sqlite3.Row
             row = db.execute(
                 """
@@ -264,17 +280,24 @@ class HistoryStore:
         return None
 
     def lookup_issuance(self, key: str) -> tuple[Path, str] | None:
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             row = db.execute(
                 "SELECT report_path, brief_digest FROM live_issuances WHERE request_key = ?", (key,)
             ).fetchone()
         return (Path(row[0]), row[1]) if row is not None else None
 
-    def register(self, brief: Brief, report_path: Path, *, request_key: str | None = None) -> None:
+    def register(
+        self,
+        brief: Brief,
+        report_path: Path,
+        *,
+        request_key: str | None = None,
+        transaction: sqlite3.Connection | None = None,
+    ) -> None:
         report_path = report_path.resolve()
         brief, _ = read_brief_report(report_path, expected_digest=brief.brief_digest)
         visible_at = read_issuance(report_path, brief)
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) if transaction is None else nullcontext(transaction) as db:
             db.execute(
                 """
                 INSERT INTO briefs
@@ -393,7 +416,8 @@ class HistoryStore:
                         and item.transition_id is not None
                     ),
                 )
-            db.commit()
+            if transaction is None:
+                db.commit()
 
     def reminders(
         self,
@@ -419,7 +443,7 @@ class HistoryStore:
                 "brief_digest IN (SELECT brief_digest FROM briefs WHERE base_lineage_key = ?)"
             )
             values.append(digest([symbol, "retrospective"] if retrospective else [symbol]))
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute(
                 "SELECT * FROM index_reminders WHERE "
@@ -441,7 +465,7 @@ class HistoryStore:
         ]
 
     def intraday_alerts(self, symbol: str, *, brief_digest: str) -> list[dict]:
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             rows = db.execute(
                 """SELECT payload, first_seen_at, acknowledged_at FROM intraday_index_alerts
                    WHERE symbol = ? AND brief_digest = ? ORDER BY first_seen_at DESC, transition_id""",
@@ -465,7 +489,7 @@ class HistoryStore:
             if retrospective is not None
             else None
         )
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             rows = db.execute(
                 """
                 SELECT a.payload, a.first_seen_at, a.brief_digest, a.mode
@@ -497,7 +521,7 @@ class HistoryStore:
         ]
 
     def acknowledge_reminder(self, symbol: str, transition_id: str, *, mode: str | None) -> bool:
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             cursor = db.execute(
                 """
                 UPDATE index_reminders SET acknowledged_at = COALESCE(acknowledged_at, ?)
@@ -546,7 +570,7 @@ class HistoryStore:
             clauses.extend(("as_of <= ?", "(mode != 'LIVE' OR observed_at <= ?)"))
             values.extend((cutoff, cutoff))
         values.append(limit)
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute(
                 "SELECT * FROM briefs WHERE "
@@ -563,7 +587,7 @@ class HistoryStore:
         last_bar = brief.last_bar_end_at.isoformat() if brief.last_bar_end_at else None
         current_marker = last_bar or f"{brief.market_asof.isoformat()}T00:00:00+00:00"
         cutoff = brief.as_of.astimezone(UTC).isoformat()
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect()) as db:
             db.row_factory = sqlite3.Row
             row = db.execute(
                 """

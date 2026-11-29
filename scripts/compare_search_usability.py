@@ -1,0 +1,325 @@
+"""Run serial, resumable search comparisons without changing the sealed theory grid."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import re
+import shutil
+from pathlib import Path
+from typing import Annotated, Literal
+
+import yaml
+from pydantic import AwareDatetime, Field, model_validator
+
+from elliottwaver.config import CLASSICAL_STRATIFIED_ID
+from elliottwaver.schemas.market import AnalysisRequest, Contract
+from elliottwaver.timeframes import Timeframe
+from elliottwaver.util import atomic_write, canonical_json, digest, package_source_digest
+from scripts.replay_frozen_wave_theory import CHECKPOINT_PREFIX, WORKER, run_worker
+
+ROOT = Path(__file__).resolve().parents[1]
+NAME = r"^[a-z0-9][a-z0-9-]{0,63}$"
+CHECKSUM = r"^[a-f0-9]{64}$"
+
+
+class Source(Contract):
+    root: str
+    snapshot_id: str = Field(pattern=CHECKSUM)
+    symbol: str
+    feed: str
+    adjustment: str
+    timeframe: Timeframe
+
+
+class Cell(Contract):
+    id: str = Field(pattern=NAME)
+    reason: str = Field(min_length=1)
+    cohort: Literal["development", "calibration", "diagnostic", "synthetic"]
+    entrypoint: Literal["analyze", "brief"]
+    source: Source
+    request: AnalysisRequest
+    signal_bar_id: str | None = None
+    prepared_start: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def registered_request(self):
+        if self.request.symbol != self.source.symbol:
+            raise ValueError("request symbol differs from the source")
+        allowed_period = self.request.timeframe == self.source.timeframe or (
+            self.request.timeframe == "1w" and self.source.timeframe == "1d"
+        )
+        if not allowed_period:
+            raise ValueError("request timeframe differs from the source")
+        if self.request.mode == "LIVE":
+            if self.cohort != "synthetic" or self.request.evidence_as_of is None:
+                raise ValueError("LIVE is only accepted as an explicit synthetic clock simulation")
+        elif self.request.mode != "FROZEN_DATA_REPLAY":
+            raise ValueError("no certified point-in-time replay in this manifest")
+        if self.signal_bar_id is not None and self.request.bar_end_at is None:
+            raise ValueError("a registered signal bar requires an exact interval end")
+        return self
+
+
+class Perturbation(Contract):
+    id: str = Field(pattern=NAME)
+    axis: Literal[
+        "max_expansions",
+        "classical_max_candidates",
+        "beam_width",
+        "classical_interval_cache_weight",
+        "classical_retention_policy",
+    ]
+    value: Annotated[int, Field(strict=True, ge=0)] | Literal["stratified_v1"]
+
+    @model_validator(mode="after")
+    def compatible_axis_value(self):
+        if (self.axis == "classical_retention_policy") != (self.value == "stratified_v1"):
+            raise ValueError("the stratified policy is a separate, non-numeric perturbation")
+        return self
+
+
+class Registration(Contract):
+    schema_version: Literal["1.0"]
+    cases: tuple[Cell, ...] = Field(min_length=1)
+    perturbations: tuple[Perturbation, ...] = ()
+
+    @model_validator(mode="after")
+    def unique_keys(self):
+        for group in (self.cases, self.perturbations):
+            if len({row.id for row in group}) != len(group):
+                raise ValueError("registration IDs must be unique")
+        if any(row.id == "baseline" for row in self.perturbations):
+            raise ValueError("baseline is reserved")
+        return self
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _selected(available: tuple, requested: list[str] | None) -> tuple:
+    if not requested:
+        return available
+    if unknown := set(requested) - {row.id for row in available}:
+        raise ValueError(f"unknown names: {', '.join(sorted(unknown))}")
+    return tuple(row for row in available if row.id in requested)
+
+
+def _read_receipt(path: Path, signature: str) -> dict:
+    row = json.loads(path.read_text())
+    claimed = row.pop("receipt_digest")
+    if claimed != digest(row) or row["task_digest"] != signature:
+        raise ValueError(f"invalid saved comparison receipt: {path}")
+    return row
+
+
+def _write_receipt(path: Path, signature: str, result: dict) -> dict:
+    row = {"task_digest": signature, "result": result}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, canonical_json({**row, "receipt_digest": digest(row)}))
+    return row
+
+
+def _repeat_status(rows: list[dict]) -> str:
+    if any(row.get("outcome") != "RECORDED" for row in rows):
+        return "INCOMPLETE"
+    if len(rows) < 2:
+        return "NOT_CHECKED"
+    identities = {
+        digest((row["source"], row["prepared"], row["rounds"][0]["decision_signature"]))
+        for row in rows
+    }
+    return "MATCH" if len(identities) == 1 else "MISMATCH"
+
+
+def _comparison(baseline: dict, variant: dict, axis: str) -> dict:
+    if any(row.get("outcome") != "RECORDED" for row in (baseline, variant)):
+        return {"comparison": "INCOMPLETE"}
+    inputs = ("source", "request", "prepared", "evidence_mode", "source_hash")
+    differences = [key for key in inputs if baseline[key] != variant[key]]
+    changed_engine = None
+    if baseline["engine_version"] != variant["engine_version"]:
+        if (
+            axis == "classical_retention_policy"
+            and baseline["search"].get(axis) == "first_seen"
+            and variant["search"].get(axis) == "stratified_v1"
+            and variant["engine_version"]
+            == f"{baseline['engine_version']}/{CLASSICAL_STRATIFIED_ID}"
+        ):
+            changed_engine = CLASSICAL_STRATIFIED_ID
+        else:
+            differences.append("engine_version")
+    search_axes = [
+        key for key in baseline["search"] if baseline["search"][key] != variant["search"][key]
+    ]
+    if differences or search_axes != [axis]:
+        return {
+            "comparison": "INPUT_MISMATCH",
+            "input_changes": differences,
+            "changed_search_settings": search_axes,
+        }
+    old, new = (row["rounds"][0] for row in (baseline, variant))
+    return {
+        "comparison": "SAME_INPUT",
+        "changed_search_settings": search_axes,
+        **({"registered_engine_change": changed_engine} if changed_engine else {}),
+        "changed_main_fields": [
+            field
+            for field in ("status", "scope", "scenarios", "diagnostics")
+            if old[field] != new[field]
+        ],
+    }
+
+
+def execute(args: argparse.Namespace) -> tuple[Path, bool]:
+    reg_bytes = args.registration.read_bytes()
+    config_bytes = args.config.read_bytes()
+    registration = Registration.model_validate_json(reg_bytes)
+    config = yaml.safe_load(config_bytes)
+    if (
+        not isinstance(config, dict)
+        or (config.get("analysis") or {}).get("engine_profile") != "classical_v1"
+    ):
+        raise ValueError("the explicit YAML must select classical_v1")
+    cases = _selected(registration.cases, args.case)
+    changes = () if args.baseline_only else _selected(registration.perturbations, args.variant)
+    variants = {"baseline": None, **{row.id: row for row in changes}}
+    source_hash = package_source_digest()
+    manifest = {
+        "schema_version": "1.0",
+        "registration_sha256": _sha(reg_bytes),
+        "config_sha256": _sha(config_bytes),
+        "source_hash": source_hash,
+        "runner_sha256": {
+            path.name: _sha(path.read_bytes())
+            for path in (
+                Path(__file__),
+                WORKER,
+                WORKER.with_name("_search_usability_worker.py"),
+                WORKER.with_name("replay_frozen_wave_theory.py"),
+            )
+        },
+        "cases": [row.id for row in cases],
+        "variants": list(variants),
+        "repeat": args.repeat,
+        "timeout_s": args.timeout_seconds,
+        "worker_address_space_mib": args.memory_mib,
+    }
+    run_id = args.run_id or digest(manifest)[:20]
+    output = args.output_root / run_id
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (identity := output / "run_manifest.json").is_file():
+            if json.loads(identity.read_text()) != manifest:
+                raise ValueError("run registration changed; use a fresh --run-id")
+        else:
+            atomic_write(identity, canonical_json(manifest))
+        summary = {}
+        valid = True
+        for case in cases:
+            sample = case.source.model_dump(mode="json")
+            sample["root"] = str((ROOT / sample["root"]).resolve())
+            complete = {}
+            for label, change in variants.items():
+                task = {
+                    **case.model_dump(mode="json", exclude={"source", "id", "reason", "cohort"}),
+                    "purpose": "search_usability_v1",
+                    "sample": sample,
+                    "config_values": config,
+                    "change": change.model_dump(mode="json", exclude={"id"}) if change else None,
+                    "expect_source_hash": source_hash,
+                    "checkpoint_prefix": CHECKPOINT_PREFIX,
+                }
+                signature = digest(task)
+                rows = []
+                for number in range(1, args.repeat + 1):
+                    path = output / "cases" / case.id / label / f"{number}.json"
+                    if path.is_file():
+                        receipt = _read_receipt(path, signature)
+                    else:
+                        result = run_worker(
+                            task,
+                            import_path=ROOT / "src",
+                            root=ROOT,
+                            timeout_s=args.timeout_seconds,
+                            memory_mib=args.memory_mib,
+                            isolate_settings=True,
+                        )
+                        receipt = _write_receipt(path, signature, result)
+                    rows.append(receipt["result"])
+                complete[label] = rows
+            reports = {}
+            for label, rows in complete.items():
+                repeat = _repeat_status(rows)
+                comparison = (
+                    _comparison(complete["baseline"][0], rows[0], variants[label].axis)
+                    if variants[label] is not None
+                    else None
+                )
+                if repeat in {"INCOMPLETE", "MISMATCH"} or (
+                    comparison is not None and comparison["comparison"] != "SAME_INPUT"
+                ):
+                    valid = False
+                reports[label] = {
+                    "repeat": repeat,
+                    "outcomes": [row["outcome"] for row in rows],
+                    "pair": comparison,
+                }
+            summary[case.id] = {"reason": case.reason, "cohort": case.cohort, "variants": reports}
+            atomic_write(
+                output / "summary.json",
+                canonical_json(
+                    {
+                        "cases": summary,
+                        "valid": valid,
+                        "all_cases_recorded": len(summary) == len(cases),
+                    }
+                ),
+            )
+    return output, valid
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--registration", type=Path, required=True)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--case", action="append")
+    variants = parser.add_mutually_exclusive_group()
+    variants.add_argument(
+        "--variant", action="append", help="a perturbation ID, in addition to baseline"
+    )
+    variants.add_argument("--baseline-only", action="store_true")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument(
+        "--time-limit", "--timeout-seconds", dest="timeout_seconds", type=float, default=120
+    )
+    parser.add_argument(
+        "--memory-mib", type=int, required=True, help="hard per-worker address space limit"
+    )
+    parser.add_argument("--run-id")
+    parser.add_argument("--output-root", type=Path, default=ROOT / "reports/search-usability")
+    args = parser.parse_args()
+    if (
+        args.repeat < 1
+        or args.memory_mib < 1
+        or not math.isfinite(args.timeout_seconds)
+        or args.timeout_seconds <= 0
+    ):
+        parser.error("repeat, memory and timeout must be positive")
+    if args.run_id and not re.fullmatch(NAME, args.run_id):
+        parser.error("use a lowercase alphanumeric --run-id with optional hyphens")
+    if shutil.which("prlimit") is None:
+        parser.error("prlimit is required to enforce the worker memory limit")
+    try:
+        output, valid = execute(args)
+    except (OSError, ValueError, KeyError, yaml.YAMLError) as exc:
+        parser.error(str(exc))
+    print(output / "summary.json")
+    return 0 if valid else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

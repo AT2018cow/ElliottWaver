@@ -1,6 +1,6 @@
 # ElliottWaver 实现与验收状态
 
-当前发布版本为 0.9.2，单指数保留经典规则、原命令与既有主源，新增首屏和行情诊断。实时备用源资格不在本版验收范围内，自动回退默认关闭。安装、日常操作和研究流程见[中文使用手册](USER_GUIDE.md)。目标规格见[详细实现方案](IMPLEMENTATION_PLAN.md)、[收盘分析与概率评估实施设计](WAVE_ANALYSIS_DESIGN.md)和[单指数实施与验收方案](SINGLE_INDEX_TRADING_IMPLEMENTATION_PLAN.md)。
+当前发布版本为 0.9.3。单指数保留经典规则、原命令与既有主源，改进简报首屏、行情诊断和证据核验。科创 50 和科创 100 的同日双源补采已核验，实际自动切换尚未在运行中验证，备用源自动回退仍默认关闭。安装、日常操作和研究流程见[中文使用手册](USER_GUIDE.md)。目标规格见[详细实现方案](IMPLEMENTATION_PLAN.md)、[收盘分析与概率评估实施设计](WAVE_ANALYSIS_DESIGN.md)和[单指数实施与验收方案](SINGLE_INDEX_TRADING_IMPLEMENTATION_PLAN.md)。
 
 自 0.9.0 起，单指数日用 CLI 默认启用经典规则。其余已发布能力按对应的证明范围阅读。真实行情概率的证据边界未改变。 [升级与新证据速览](USER_GUIDE.md#upgrade-from-08) · [逐项台账](reviews/2026-11-27-wave-theory-assertions.md) · [0.9.0 发布复验](reviews/2026-11-29-v090-release-verification.md)
 

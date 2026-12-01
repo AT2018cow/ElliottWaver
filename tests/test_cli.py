@@ -393,6 +393,44 @@ def test_init_settings_apply_to_fetch_inspect_and_end_bounded_analysis(tmp_path,
 
 
 @pytest.mark.parametrize(
+    ("with_end", "with_as_of", "mode"),
+    [
+        (False, False, "LIVE"),
+        (True, False, "FROZEN_DATA_REPLAY"),
+        (False, True, "FROZEN_DATA_REPLAY"),
+        (True, True, "FROZEN_DATA_REPLAY"),
+    ],
+)
+def test_data_fetch_reports_request_scope_not_fetch_wall_clock(
+    tmp_path, monkeypatch, with_end, with_as_of, mode
+):
+    bundle = demo_bundle("AAPL")
+    market_end = bundle.bars[-2].session_date
+    cutoff = bundle.as_of.isoformat()
+    received = []
+
+    def fetch(request, settings, **kwargs):
+        received.append(request)
+        return bundle
+
+    monkeypatch.setattr(cli, "fetch_bundle", fetch)
+    config = tmp_path / "config.yaml"
+    config.write_text("{}")
+    args = ["data", "fetch", "AAPL", "--config", str(config)]
+    if with_end:
+        args.extend(("--end", market_end.isoformat()))
+    if with_as_of:
+        args.extend(("--as-of", cutoff))
+    response = CliRunner().invoke(app, args)
+    assert response.exit_code == 0, response.output
+    (request,) = received
+    assert json.loads(response.stdout)["mode"] == request.mode == mode
+    assert request.end == (market_end if with_end else None)
+    if with_as_of:
+        assert request.as_of == bundle.as_of
+
+
+@pytest.mark.parametrize(
     ("token", "message"), [("", "TUSHARE_AUTH_REQUIRED"), ("fixture", "TUSHARE_HTTP")]
 )
 def test_tushare_failure_keeps_daily_report_entry(tmp_path, monkeypatch, token, message):

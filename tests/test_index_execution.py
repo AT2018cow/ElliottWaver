@@ -439,30 +439,43 @@ def test_forward_fixture_accepts_verified_receipt_but_keeps_missing_slots(
         now=data.cutoff,
     )
     assert score["issuance_counts"] == {"MISSED": 2}
-    from elliottwaver.config import IndexGuidanceConfig
-
-    changed = build_brief(
-        request,
-        source,
-        Settings(index_guidance=IndexGuidanceConfig(short_sessions=3)),
-        include_weekly=False,
-        check_windows=False,
-        outlook_issued_at=issued,
-    )
-    different = replace(changed, brief=changed.brief.model_copy(update={"generated_at": issued}))
-    store.save(different.prepared)
-    mismatched = tmp_path / "different"
-    publish_brief(different, mismatched, formats=(), clock=lambda: issued)
-    score = evaluate_index_trading(
-        descriptor,
-        tmp_path / "different-score",
-        report_directory=mismatched,
-        snapshot_directory=cache,
-        tool_archive_path=path,
-        seal_path=seal / "seal.json",
-        now=data.cutoff,
-    )
-    assert score["issuance_counts"] == {"POLICY_MISMATCH": 1, "MISSED": 1}
+    for name, config in (
+        ("horizon", Settings(index_guidance={"short_sessions": 3})),
+        ("grace", Settings(index_guidance={"daily_receipt_grace_minutes": 7})),
+        ("buffer", Settings(data={"delayed_access_buffer_minutes": 25})),
+    ):
+        changed = build_brief(
+            request,
+            source,
+            config,
+            include_weekly=False,
+            check_windows=False,
+            outlook_issued_at=issued,
+        )
+        assert changed.brief.config_hash == protocol.analysis_config_hash
+        assert changed.brief.index_guidance.policy_hash == config.index_guidance_policy_hash
+        assert config.index_guidance_policy_hash != protocol.guidance_policy_hash
+        assert all(
+            t.plan.policy_hash == config.index_guidance_policy_hash
+            for t in changed.brief.index_guidance.tracks
+            if t.plan
+        )
+        different = replace(
+            changed, brief=changed.brief.model_copy(update={"generated_at": issued})
+        )
+        store.save(different.prepared)
+        mismatched = tmp_path / f"different-{name}"
+        publish_brief(different, mismatched, formats=(), clock=lambda: issued)
+        score = evaluate_index_trading(
+            descriptor,
+            tmp_path / f"different-score-{name}",
+            report_directory=mismatched,
+            snapshot_directory=cache,
+            tool_archive_path=path,
+            seal_path=seal / "seal.json",
+            now=data.cutoff,
+        )
+        assert score["issuance_counts"] == {"POLICY_MISMATCH": 1, "MISSED": 1}
 
 
 def test_development_omits_labels_crossing_the_split(tmp_path, protocol_fixture):

@@ -27,6 +27,7 @@ def _run_and_publish(tmp_path):
             symbol="AAPL",
             as_of=decision.usable_at,
             end=decision.session_date,
+            mode="FROZEN_DATA_REPLAY",
         ),
         bundle,
         Settings(),
@@ -103,6 +104,9 @@ def test_revised_settlement_adds_revision_and_keeps_initial(tmp_path):
     )
     revised_bundle = bundle.model_copy(
         update={
+            "provenance": bundle.provenance.model_copy(
+                update={"fetched_at": bundle.provenance.fetched_at + timedelta(seconds=1)}
+            ),
             "bars": (*bundle.bars[:future_index], revised, *bundle.bars[future_index + 1 :]),
             "raw_bars": (
                 *bundle.raw_bars[:future_index],

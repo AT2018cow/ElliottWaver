@@ -1,0 +1,37 @@
+{
+  "baseline": "ba9d0ae9441ee895d988f8147f5af41bd5cf4813",
+  "version": "0.9.3",
+  "wheel": "elliottwaver-0.9.3-py3-none-any.whl",
+  "wheel_sha256": "4f1c4c4d705ec549b1053f44eb3fa9786912a81774676d7a7a3b8a79c04edb21",
+  "installed_origin": "/tmp/elliottwaver-audit-ba9d0ae/b06/wheel-stage/installed/elliottwaver/__init__.py",
+  "installed_module_count": 113,
+  "wheel_record_files": 119,
+  "same_module_sha256s": true,
+  "extras": [
+    "cn",
+    "dev",
+    "png",
+    "us"
+  ],
+  "requires_python": ">=3.11",
+  "license": "GPL-3.0-only",
+  "license_bytes_match": true,
+  "stage_policy": "classical_v1",
+  "metadata_sha256": "f3b51b869204894c235d5da0ff2b884ae0dc9ee9c1a6de0e40127e923aa21cfb",
+  "checks": {
+    "ruff": "PASS",
+    "ruff_format_files": 268,
+    "pip_check": "PASS",
+    "installed_console_version": "0.9.3",
+    "build_mode": "no-index no-build-isolation no-deps to temporary staging directory",
+    "scope_memory_max_bytes": 2415919104,
+    "scope_memory_swap_max_bytes": 0,
+    "scope_wall_time_limit_seconds": 180,
+    "scope_elapsed_seconds": 7.95,
+    "scope_peak_bytes": 165326848,
+    "scope_oom_events": 0,
+    "scope_includes": "full B06 short checks and wheel build/install, not the full pytest run",
+    "requirements_lock_versions_matching": 67,
+    "requirements_lock_versions_total": 67
+  }
+}

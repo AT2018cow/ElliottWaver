@@ -267,7 +267,9 @@ def test_any_holdout_entry_requires_the_same_precommitted_candidate(
     assert not spec.output.exists()
 
 
-@pytest.mark.parametrize("change", ["analysis", "report-policy", "source", "receipt"])
+@pytest.mark.parametrize(
+    "change", ["analysis", "report-policy", "receipt-buffer", "source", "receipt"]
+)
 def test_replay_rejects_a_stale_or_modified_blind_seal_before_workers(
     frozen_cli, monkeypatch, capsys, change
 ):
@@ -276,8 +278,13 @@ def test_replay_rejects_a_stale_or_modified_blind_seal_before_workers(
     spec.seal.write_text(json.dumps(original))
     if change == "analysis":
         spec.config.write_text(spec.config.read_text() + "search:\n  beam_width: 256\n")
-    elif change == "report-policy":
-        spec.config.write_text(spec.config.read_text() + "index_guidance:\n  short_sessions: 3\n")
+    elif change in {"report-policy", "receipt-buffer"}:
+        overlay = (
+            "index_guidance:\n  short_sessions: 3\n"
+            if change == "report-policy"
+            else "data:\n  delayed_access_buffer_minutes: 25\n"
+        )
+        spec.config.write_text(spec.config.read_text() + overlay)
         updated = blind.candidate_seal(spec.grid, spec.config)
         assert updated["candidate_config_hash"] == original["candidate_config_hash"]
         assert updated["candidate_report_policy_hash"] != original["candidate_report_policy_hash"]
@@ -425,6 +432,179 @@ def test_candidate_only_keeps_holdout_seal_and_does_not_launch_baseline(
     assert counts["candidate"]["worker_outcomes"] == {"TIMEOUT" if fails else "RECORDED": 1}
     assert spec.command(*args, "--resume", with_wheel=False) == (2 if fails else 0)
     assert len(calls) == 1
+
+
+def _successful_worker(task):
+    metric = _complete_perf_rows()[0]["candidate"]["rounds"][0]
+    return {
+        "outcome": "RECORDED",
+        "prefix_snapshot_id": "same-prefix",
+        "rounds": [dict(metric, signal_bar_id=task["slot"]["signal_bar_id"])] * task["rounds"],
+        "source_hash": task["expect_source_hash"],
+        "wheel_sha256": task["expect_wheel_sha256"],
+        "computation_hash": task["expect_hash"],
+        "engine_version": task["expect_engine"],
+        "report_policy_hash": task["expect_report_policy_hash"],
+    }
+
+
+def test_retry_only_named_failures_and_preserve_the_original_receipts(frozen_cli, monkeypatch):
+    spec = frozen_cli
+    one, two, good = [
+        row["key"]
+        for row in spec.grid["slots"]
+        if row["split"] == "development" and row["status"] == "PRESENT"
+    ][:3]
+    calls = []
+
+    def worker(task, *, timeout_s, **kwargs):
+        key = task["slot"]["key"]
+        calls.append((key, timeout_s))
+        if timeout_s == 1 and key != good:
+            return (
+                {"outcome": "TIMEOUT", "timeout_s": 1}
+                if key == one
+                else {"outcome": "WORKER_FAILED", "returncode": -9}
+            )
+        return _successful_worker(task)
+
+    monkeypatch.setattr(replay, "run_worker", worker)
+    args = (
+        "--slot",
+        one,
+        "--slot",
+        two,
+        "--slot",
+        good,
+        "--candidate-only",
+        "--timeout-seconds",
+        "1",
+    )
+
+    def load():
+        return json.loads(spec.output.read_text())
+
+    assert spec.command(*args, with_wheel=False) == 2
+    original = load()
+    assert spec.command(*args, "--resume", with_wheel=False) == 2
+    assert original == load() and len(calls) == 3
+    with pytest.raises(SystemExit):
+        spec.command(*args, "--resume", "--retry-slot", good, with_wheel=False)
+    assert calls == [(one, 1), (two, 1), (good, 1)]
+
+    for key in (one, two):
+        assert spec.command(
+            *args, "--resume", "--retry-slot", key, "--retry-timeout-seconds", "4", with_wheel=False
+        ) == (2 if key == one else 0)
+    state = load()
+    assert state["scope"] == original["scope"] and state["rows"] == original["rows"]
+    assert state["summary"]["diagnostic_recovery"]["recovered_slots"] == sorted((one, two))
+    assert state["summary"]["diagnostic_recovery"]["included_in_p95_gate"] is False
+    assert state["summary"]["coverage_by_group"] == original["summary"]["coverage_by_group"]
+    attempts = state["retry_attempts"]
+    assert len({a["attempt_id"] for a in attempts}) == 2
+    assert [a["original_row_digest"] for a in attempts] == [
+        r["row_digest"] for r in original["rows"][:2]
+    ]
+    assert calls == [(one, 1), (two, 1), (good, 1), (one, 4), (two, 4)]
+    assert spec.command(*args, "--resume", with_wheel=False) == 0
+    with pytest.raises(SystemExit):
+        spec.command(*args, "--resume", "--retry-slot", one, with_wheel=False)
+    attempts[0]["worker_timeout_s"] = 5
+    spec.output.write_text(json.dumps(state))
+    with pytest.raises(SystemExit):
+        spec.command(*args, "--resume", with_wheel=False)
+
+
+def test_active_pause_and_failed_save_leave_retry_unfinished(frozen_cli, monkeypatch):
+    spec = frozen_cli
+    key = next(
+        row["key"]
+        for row in spec.grid["slots"]
+        if row["split"] == "development" and row["status"] == "PRESENT"
+    )
+    args = ("--slot", key, "--candidate-only", "--timeout-seconds", "1")
+    retry_args = (*args, "--resume", "--retry-slot", key)
+
+    def pause(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(replay, "run_worker", pause)
+    with pytest.raises(KeyboardInterrupt):
+        spec.command(*args, with_wheel=False)
+    assert json.loads(spec.output.read_text())["rows"] == []
+    with pytest.raises(SystemExit):
+        spec.command(*retry_args, with_wheel=False)
+    monkeypatch.setattr(replay, "run_worker", lambda *a, **kw: {"outcome": "TIMEOUT"})
+    assert spec.command(*args, "--resume", with_wheel=False) == 2
+    original = json.loads(spec.output.read_text())["rows"]
+
+    monkeypatch.setattr(replay, "run_worker", pause)
+    with pytest.raises(KeyboardInterrupt):
+        spec.command(*retry_args, with_wheel=False)
+    paused = json.loads(spec.output.read_text())
+    assert paused["rows"] == original and paused["retry_attempts"][0]["row"] is None
+    assert paused["summary"]["diagnostic_recovery"]["attempt_outcomes"] == {"UNFINISHED": 1}
+    monkeypatch.setattr(replay, "run_worker", lambda task, **kw: _successful_worker(task))
+    write = replay.atomic_write
+
+    def fail_completed_save(path, data):
+        last = json.loads(data)["retry_attempts"][-1]
+        if last["row"] is not None:
+            raise OSError("simulated interruption before result commit")
+        write(path, data)
+
+    with monkeypatch.context() as local:
+        local.setattr(replay, "atomic_write", fail_completed_save)
+        with pytest.raises(SystemExit):
+            spec.command(*retry_args, with_wheel=False)
+    stopped = json.loads(spec.output.read_text())
+    assert stopped["rows"] == original
+    assert stopped["summary"]["diagnostic_recovery"]["recovered_slots"] == []
+    assert [entry["row"] for entry in stopped["retry_attempts"]] == [None, None]
+    assert spec.command(*retry_args, with_wheel=False) == 0
+    restored = json.loads(spec.output.read_text())
+    assert restored["rows"] == original
+    assert len({entry["attempt_id"] for entry in restored["retry_attempts"]}) == 3
+    assert restored["summary"]["diagnostic_recovery"]["recovered_slots"] == [key]
+
+
+def test_recovered_paired_slot_never_enters_performance_timings(frozen_cli, monkeypatch):
+    spec = frozen_cli
+    key = next(
+        row["key"]
+        for row in spec.grid["slots"]
+        if row["split"] == "development" and row["status"] == "PRESENT"
+    )
+    monkeypatch.setattr(replay, "_performance_keys", lambda *_: (key,))
+
+    def worker(task, *, timeout_s, **kwargs):
+        if timeout_s == 1 and task["wheel"] is None:
+            return {"outcome": "TIMEOUT"}
+        return _successful_worker(task)
+
+    monkeypatch.setattr(replay, "run_worker", worker)
+    flags = ("--preset", "performance", "--timeout-seconds", "1")
+    assert spec.command(*flags) == 0
+    before = json.loads(spec.output.read_text())
+    assert (
+        spec.command(
+            *flags,
+            "--resume",
+            "--retry-slot",
+            key,
+            "--retry-timeout-seconds",
+            "5",
+            "--require-legacy-p95",
+        )
+        == 1
+    )
+    after = json.loads(spec.output.read_text())
+    assert before["rows"] == after["rows"]
+    assert after["retry_attempts"][0]["row"]["outcome"] == "PAIRED"
+    assert after["summary"]["p95_gate"] == "NOT_MET"
+    assert after["summary"]["successful_timings"] == []
+    assert after["summary"]["diagnostic_recovery"]["recovered_slots"] == [key]
 
 
 def test_performance_preselection_and_denominator_keep_the_registered_groups(frozen_cli):

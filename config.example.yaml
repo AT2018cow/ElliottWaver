@@ -30,6 +30,7 @@ index_guidance:
   short_sessions: 5
   swing_sessions: 20
   activation_sessions: 2
+  daily_receipt_grace_minutes: 5
   daily_trigger: close
   near_atr: 0.5
   max_chase_atr: 0.5

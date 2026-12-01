@@ -298,7 +298,7 @@ def score(candidate_file: Path, directory: Path, output_dir: Path) -> dict:
         if row["decision_date"] <= stop
     ]
     if not rows:
-        raise ValueError("No mature prospective holdout events")
+        raise ValueError("No mature historical holdout events")
     base = candidate["baselines"]
     comparison = {"frequency": np.tile(base["frequency"]["probabilities"], (len(rows), 1))}
     for name in ("momentum", "price"):
@@ -315,6 +315,8 @@ def score(candidate_file: Path, directory: Path, output_dir: Path) -> dict:
     baseline_metrics = evidence.pop("baseline_metrics")
     model = {
         "schema_version": "1.2",
+        "operational_allowed": False,
+        "study_mode": "HISTORICAL_FROZEN_RESEARCH",
         "feature_version": feature_version,
         "event_versions": {EVENT: "V1"},
         "scope": {**SCOPE, "symbols": candidate["symbols"]},
@@ -347,7 +349,7 @@ def score(candidate_file: Path, directory: Path, output_dir: Path) -> dict:
             }
         },
     }
-    validate_model(model, operational=True)
+    validate_model(model)
     model["model_id"] = digest(model)
     destination = output_dir / "model.json"
     try:

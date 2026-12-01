@@ -403,6 +403,7 @@ class Brief(Contract):
     as_of: AwareDatetime
     evidence_as_of: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     mode: str
+    issuance_required: Literal[True] | None = Field(None, exclude_if=lambda value: value is None)
     engine_version: str
     config_hash: str
     generated_at: AwareDatetime

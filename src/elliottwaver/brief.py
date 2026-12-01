@@ -6,12 +6,19 @@ import math
 import re
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from elliottwaver.brief_grouping import grouping_followups
 from elliottwaver.brief_reading import make_reading
 from elliottwaver.data.adjustment import adjust_from_issuance, provider_price_scale
-from elliottwaver.data.periods import as_weekly, available_pairs, background_bundle
+from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.periods import (
+    as_weekly,
+    available_pairs,
+    background_bundle,
+    covers_daily_session,
+)
 from elliottwaver.data.quality import missing_intervals
 from elliottwaver.engine.classical_guidance import (
     attach_period_b_triangle_ratios,
@@ -753,7 +760,15 @@ def build_brief(
                     update={"timeframe": target, "anchor": None, "anchor_at": None}
                 )
                 background_prepared = prepare_bundle(background_request, derived)
-                analysis_source = source.model_copy(update={"auxiliary": background_prepared.bars})
+                auxiliary = background_prepared.bars
+                if request.evidence_as_of is not None:
+                    auxiliary = tuple(
+                        bar.model_copy(
+                            update={"observed_at": max(bar.observed_at, raw.observed_at)}
+                        )
+                        for bar, raw in zip(auxiliary, background_prepared.raw_bars, strict=True)
+                    )
+                analysis_source = source.model_copy(update={"auxiliary": auxiliary})
             except DataError as exc:
                 background_state = "INSUFFICIENT_DATA"
                 background_request = None
@@ -815,7 +830,9 @@ def build_brief(
                 weekly_prepared,
                 weekly_context.anchors,
                 make_reading(
-                    request.model_copy(update={"timeframe": "1w", "anchor": None}),
+                    request.model_copy(
+                        update={"timeframe": "1w", "anchor": None, "anchor_at": None}
+                    ),
                     weekly_result,
                     weekly_prepared,
                     source,
@@ -978,9 +995,24 @@ def build_brief(
         window_state=window_comparison.state,
     )
     forecast_at = issued_at if request.mode == "LIVE" else None
-    forecasts = forecasts_for_brief(
-        result, prepared, indicators, outlook=outlook, issued_at=forecast_at, **forecast_inputs
-    )
+
+    def read_forecasts(outlook, at):
+        try:
+            return forecasts_for_brief(
+                result, prepared, indicators, outlook=outlook, issued_at=at, **forecast_inputs
+            )
+        except (ValueError, TypeError, ArithmeticError, KeyError):
+            if not any(issue.code == "MODEL_INVALID" for issue in issues):
+                issues.append(
+                    BriefIssue(
+                        code="MODEL_INVALID",
+                        scope="forecast",
+                        message="概率模型无法可靠推断，本次仅出具基础数浪",
+                    )
+                )
+            return ()
+
+    forecasts = read_forecasts(outlook, forecast_at)
     generated_at = datetime.now(UTC)
     while issue_now:
         issued_at = max(proof_at, generated_at)
@@ -996,14 +1028,7 @@ def build_brief(
             for item in forecasts
         )
         if outlook.cases != previous_cases or expiry_elapsed:
-            forecasts = forecasts_for_brief(
-                result,
-                prepared,
-                indicators,
-                outlook=outlook,
-                issued_at=issued_at,
-                **forecast_inputs,
-            )
+            forecasts = read_forecasts(outlook, issued_at)
         elif on_time:
             break
         generated_at = datetime.now(UTC)
@@ -1030,6 +1055,7 @@ def build_brief(
         as_of=request.as_of,
         evidence_as_of=result.evidence_as_of,
         mode=request.mode,
+        issuance_required=True if request.mode == "LIVE" else None,
         engine_version=result.engine_version,
         config_hash=result.config_hash,
         generated_at=generated_at,
@@ -1101,6 +1127,7 @@ def build_brief(
             indicators.atr,
             settings.index_guidance,
             projected_zones=projection.zones if projection is not None else None,
+            daily_buffer_minutes=buffer,
         )
         brief = brief.model_copy(update={"schema_version": "1.3", "index_guidance": guidance})
     brief_digest = digest(brief.model_dump(mode="json", exclude={"brief_digest", "generated_at"}))
@@ -1657,6 +1684,7 @@ def _triggered_conditions(
     *,
     scope_comparable: bool,
     revision_comparable: bool,
+    previous_visible_at: datetime | None = None,
 ) -> tuple[tuple[LevelCondition, ...], tuple[dict, ...], str | None]:
     if current.timeframe.endswith("m"):
         if not scope_comparable or not revision_comparable:
@@ -1676,9 +1704,16 @@ def _triggered_conditions(
     horizon = sum(previous.market_asof < day <= current.market_asof for day in dates)
     if not horizon:
         return (), (), None
+    if previous.mode == "LIVE" and previous_visible_at is None:
+        return (), (), "INCOMPLETE_DATA: 上次摘要没有可核实的发行收据"
+    issuance = max(
+        previous.as_of,
+        (previous.outlook.issued_at if previous.outlook else None) or previous.as_of,
+        previous_visible_at or previous.as_of,
+    )
     future_source = current_source
     classical = current.engine_version.endswith("/classical_v1")
-    if classical and current.mode == "LIVE":
+    if current.mode == "LIVE":
         market_cutoff = min(current.as_of, current_source.as_of)
         limit = dict(
             end=current.last_bar_end_at,
@@ -1729,7 +1764,9 @@ def _triggered_conditions(
         future_source,
         previous.market_asof,
         horizon,
-        outcome_as_of=current.market_asof,
+        outcome_as_of=current.as_of,
+        require_actual_receipt=current.mode == "LIVE",
+        received_by=current.evidence_as_of,
         issuance_factors=tuple(
             point
             for point in previous_source.factors
@@ -1741,6 +1778,44 @@ def _triggered_conditions(
         bar.session_date: bar
         for bar in (future_source.raw_bars if classical else future_source.bars)
     }
+    daily = future_source.daily_context if weekly else future_source.bars
+    raw_daily = future_source.raw_daily_context if weekly else future_source.raw_bars
+    daily_pairs = {bar.session_date: (bar, raw) for bar, raw in zip(daily, raw_daily, strict=True)}
+    period_sessions: dict[date, list[date]] = {day: [] for day in window.dates}
+    if weekly:
+        by_week = {day.isocalendar()[:2]: day for day in window.dates}
+        for day in future_source.sessions:
+            if key := by_week.get(day.isocalendar()[:2]):
+                period_sessions[key].append(day)
+    else:
+        period_sessions = {day: [day] for day in window.dates}
+    wanted = [day for period in period_sessions.values() for day in period]
+    session_map = {}
+    if wanted:
+        try:
+            calendar = load_calendar(future_source.instrument, min(wanted), max(wanted))
+            session_map = {row.date: row for row in calendar.sessions}
+        except DataError:
+            pass
+
+    def timing(day):
+        members = period_sessions[day]
+        if not members or any(
+            session not in session_map
+            or session not in daily_pairs
+            or not covers_daily_session(
+                *daily_pairs[session],
+                future_source,
+                session,
+                session_map[session].open_at,
+                session_map[session].close_at,
+            )
+            for session in members
+        ):
+            return None
+        return session_map[members[0]].open_at, session_map[members[-1]].close_at
+
+    times = {day: timing(day) for day in window.dates}
     triggered: list[LevelCondition] = []
     events: list[dict] = []
     card = previous.cards[0]
@@ -1751,18 +1826,26 @@ def _triggered_conditions(
     ):
         return (), (), "PRICE_BASIS_UNVERIFIED: 条件价格坐标与原摘要不一致"
     for condition in card.conditions:
-        active = max(previous.as_of, condition.active_from)
+        active = max(issuance, condition.active_from)
         if active > current.as_of:
             continue
         missing = False
-        for day, bar in zip(window.dates, window.bars, strict=True):
+        for index, (day, bar) in enumerate(zip(window.dates, window.bars, strict=True)):
             if day < active.astimezone(zone).date():
                 continue
             source_bar = source_bars.get(day)
-            if bar is None or source_bar is None or bar.usable_at > current.as_of:
+            period = times[day]
+            if period is not None and period[1] < active:
+                continue
+            if (
+                bar is None
+                or source_bar is None
+                or period is None
+                or (condition.side != "CLOSE" and index in window.unverified_range_indices)
+            ):
                 missing = True
                 continue
-            trigger_at = bar.end_at if condition.side == "CLOSE" else bar.start_at
+            trigger_at = period[1] if condition.side == "CLOSE" else period[0]
             if trigger_at < active or not condition_hit(condition, bar):
                 continue
             status = "OBSERVED_AFTER_GAP" if missing else "TRIGGERED"
@@ -1784,13 +1867,23 @@ def _triggered_conditions(
                     "bar_id": source_bar.bar_id,
                 }
             )
-            if not missing and condition.kind == "INVALIDATION" and card.target_zones:
+            if (
+                not missing
+                and condition.kind == "INVALIDATION"
+                and card.target_zones
+                and index not in window.unverified_range_indices
+                and active <= period[0]
+            ):
                 first_target = card.target_zones[0]
                 previous_hit = any(
                     earlier is not None
-                    and active <= earlier.start_at
+                    and times[earlier_day] is not None
+                    and active <= times[earlier_day][0]
+                    and earlier_index not in window.unverified_range_indices
                     and target_hit(first_target, card.next_leg_bias, earlier)
-                    for earlier_day, earlier in zip(window.dates, window.bars, strict=True)
+                    for earlier_index, (earlier_day, earlier) in enumerate(
+                        zip(window.dates, window.bars, strict=True)
+                    )
                     if earlier_day < day
                 )
                 if not previous_hit and target_hit(first_target, card.next_leg_bias, bar):
@@ -1832,6 +1925,7 @@ def compare_decisions(
     current_result: AnalysisResult | None = None,
     previous_source: MarketDataBundle | None = None,
     current_source: MarketDataBundle | None = None,
+    previous_visible_at: datetime | None = None,
 ) -> DecisionComparison:
     """Compare two published decisions without reading or rewriting either report."""
     if previous is None:
@@ -1902,6 +1996,7 @@ def compare_decisions(
         current_source,
         scope_comparable=scope_change is None,
         revision_comparable=revision_state != "NOT_COMPARABLE",
+        previous_visible_at=previous_visible_at,
     )
     if trigger_issue:
         reason += f"。{trigger_issue}"
@@ -1947,6 +2042,14 @@ def attach_previous(
     current_source: MarketDataBundle | None = None,
     previous_result: AnalysisResult | None = None,
 ) -> BriefRun:
+    previous_visible_at = None
+    if previous is not None and previous_path is not None and previous.mode == "LIVE":
+        from elliottwaver.visualization.brief_formatter import read_issuance
+
+        try:
+            previous_visible_at = read_issuance(Path(previous_path), previous)
+        except (OSError, KeyError, ValueError):
+            pass
     comparison = compare_decisions(
         previous,
         run.brief,
@@ -1954,6 +2057,7 @@ def attach_previous(
         current_result=run.result,
         previous_source=previous_source,
         current_source=current_source,
+        previous_visible_at=previous_visible_at,
     )
     if (
         previous is not None

@@ -14,6 +14,7 @@ from elliottwaver.data.periods import (
     available_pairs,
     background_bundle,
     bar_available,
+    coherent_bar_prices,
     intraday_windows,
 )
 from elliottwaver.errors import DataError
@@ -281,6 +282,15 @@ def _check_track(
                 stopped = True
                 break
             bar, raw = item
+            if not coherent_bar_prices(bar, raw, plan.adjustment):
+                return IntradayTrack(
+                    status="PRICE_BASIS_UNVERIFIED",
+                    **{
+                        key: value
+                        for key, value in base.items()
+                        if key not in {"price_basis", "basis_sessions", "basis_observable_at"}
+                    },
+                )
             if bar.range_source != "OHLC" or raw.range_source != "OHLC":
                 quality = WICK_UNVERIFIED
                 stopped = True

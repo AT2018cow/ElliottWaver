@@ -16,7 +16,7 @@ from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.evaluation.outcomes import period_dates
 from elliottwaver.schemas.market import AnalysisRequest
 from elliottwaver.service import AnalysisService, engine_rules_version
-from elliottwaver.util import atomic_write, canonical_json
+from elliottwaver.util import atomic_write, canonical_json, digest
 
 
 def _cases(protocol: dict, limit: int):
@@ -85,6 +85,7 @@ def benchmark(protocol_path: Path, config_path: Path, *, limit: int, rounds: int
     truncated = 0
     verified = 0
     brief_requests = 0
+    completed = 0
     for _ in range(rounds):
         for request, bundle in cases:
             started = time.perf_counter()
@@ -96,14 +97,25 @@ def benchmark(protocol_path: Path, config_path: Path, *, limit: int, rounds: int
             if result.status not in {"STALE_DATA", "INSUFFICIENT_DATA"}:
                 analyzable.add((request.symbol, request.as_of))
             comparison = run.brief.window_comparison
-            truncated += any(
+            analyses = (result, run.result, run.weekly_result, run.alternate_result)
+            limited = any(
                 analysis is not None and analysis.diagnostics.search_truncated
-                for analysis in (run.result, run.weekly_result, run.alternate_result)
+                for analysis in analyses
             ) or bool(comparison and comparison.search_limits)
+            truncated += limited
+            completed += (
+                not limited
+                and bool(run.brief.cards)
+                and run.brief.status in {"OK", "UNCLEAR"}
+                and all(
+                    a is None or a.status in {"OK", "UNCLEAR"} and bool(a.scenarios)
+                    for a in analyses[:3]
+                )
+            )
             verified += bool(run.brief.cards and run.brief.cards[0].subwave_status == "VERIFIED")
             brief_requests += 1
     return {
-        "schema_version": "1.1",
+        "schema_version": "1.2",
         "protocol": str(protocol_path),
         "config": str(config_path),
         "engine_profile": settings.analysis.engine_profile,
@@ -111,6 +123,8 @@ def benchmark(protocol_path: Path, config_path: Path, *, limit: int, rounds: int
         "config_hash": settings.computation_hash,
         "decisions": len(cases),
         "analyzable_decisions": len(analyzable),
+        "completed_runs": completed,
+        "case_digest": digest([(req.model_dump(), bundle.snapshot_id) for req, bundle in cases]),
         "rounds": rounds,
         "truncated_rate": truncated / brief_requests,
         "verified_primary_rate": verified / brief_requests,
@@ -118,6 +132,27 @@ def benchmark(protocol_path: Path, config_path: Path, *, limit: int, rounds: int
         "brief": _summary(brief_ms),
         "p95_ms_per_decision": _summary(brief_ms)["p95_ms"],
     }
+
+
+def comparison_gate(result: dict, baseline: dict) -> tuple[str, float | None]:
+    if (
+        min(result["decisions"], baseline["decisions"]) < 30
+        or min(result["rounds"], baseline["rounds"]) < 3
+    ):
+        return "INSUFFICIENT_SAMPLE", None
+    if (
+        result["case_digest"] != baseline["case_digest"]
+        or result["rounds"] != baseline["rounds"]
+        or any(
+            row["completed_runs"] != row["decisions"] * row["rounds"] for row in (result, baseline)
+        )
+    ):
+        return "INCOMPLETE_WORKLOAD", None
+    current, prior = (row["brief"]["p95_ms"] for row in (result, baseline))
+    if not (math.isfinite(current) and math.isfinite(prior) and 0 < current and 0 < prior):
+        return "INCOMPLETE_WORKLOAD", None
+    ratio = current / prior
+    return ("PASS" if ratio <= 2 else "FAIL"), ratio
 
 
 def main() -> int:
@@ -134,17 +169,8 @@ def main() -> int:
         baseline = benchmark(
             args.protocol, args.baseline_config, limit=args.limit, rounds=args.rounds
         )
-        ratio = result["brief"]["p95_ms"] / baseline["brief"]["p95_ms"]
         result["baseline"] = baseline
-        result["brief_p95_ratio"] = ratio
-        sufficient = min(result["analyzable_decisions"], baseline["analyzable_decisions"]) >= 30
-        result["default_gate_2x"] = (
-            "PASS"
-            if sufficient and args.rounds >= 3 and ratio <= 2
-            else "FAIL"
-            if sufficient and args.rounds >= 3
-            else "INSUFFICIENT_SAMPLE"
-        )
+        result["default_gate_2x"], result["brief_p95_ratio"] = comparison_gate(result, baseline)
     atomic_write(args.output, canonical_json(result) + "\n")
     print(canonical_json(result))
     return 0

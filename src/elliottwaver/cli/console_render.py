@@ -224,6 +224,9 @@ def _summary_lines(
                     yield (
                         f"  触发条件 {condition_price_text(plan.trigger)}{distance_text} · 最迟 {deadline}"
                     )
+                    if plan.activation_receipt_deadline is not None:
+                        receipt = market_time_text(plan.activation_receipt_deadline, brief.symbol)
+                        yield f"  最后一场日栏收件截止 {receipt}"
                     if automatic and plan.periods[0].start_at > brief.as_of:
                         yield f"  {plan.periods[0].end_session} 起观察"
                     cap = f"{plan.max_entry_index_price:.{digits}f}"

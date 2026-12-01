@@ -1,0 +1,44 @@
+{
+  "baseline": "ba9d0ae",
+  "mode": "local, serial offline, no live certification",
+  "memory_max_bytes": 2415919104,
+  "memory_swap_max_bytes": 0,
+  "timeout_seconds": 220,
+  "groups": {
+    "data": {
+      "passed": 167,
+      "exit": 0,
+      "scope_peak_bytes": 180584448,
+      "task_log_sha256": "307ee23126d919f9423e12e8f2fdf0bf0d59e1bbb271d3f06ee94783a45f143b",
+      "local_log": "/tmp/elliottwaver-audit-ba9d0ae/p1/data-scope-ciUNV3/task.log"
+    },
+    "plans": {
+      "passed": 77,
+      "exit": 0,
+      "scope_peak_bytes": 254840832,
+      "task_log_sha256": "89c03e4e16575eaf94cd225588cc59588128babc2f8abfe5430d3b24a1460401",
+      "local_log": "/tmp/elliottwaver-audit-ba9d0ae/p1/plans-scope-gSgkTA/task.log"
+    },
+    "boundaries": {
+      "passed": 19,
+      "exit": 0,
+      "scope_peak_bytes": 112504832,
+      "task_log_sha256": "03fcc8ae3bdc2d51da1ac9cdf3e4d35f7b6be4a491729243696141d949cd742d",
+      "local_log": "/tmp/elliottwaver-audit-ba9d0ae/p1/boundaries-scope-hOfRUq/task.log"
+    },
+    "frozen-control": {
+      "passed": null,
+      "exit": 0,
+      "scope_peak_bytes": 120012800,
+      "task_log_sha256": "f87e34b2b4da9f8fd6879e5e3586d1ded36109bea9e4068e89f8a627720c993e",
+      "local_log": "/tmp/elliottwaver-audit-ba9d0ae/p1/frozen-control-scope-DSSYuN/task.log"
+    },
+    "evaluation-final": {
+      "passed": 74,
+      "exit": 0,
+      "scope_peak_bytes": 191021056,
+      "task_log_sha256": "7a1257b8927cbd8bd6564183e1f82c1a536f995d2725098eff8da0e846ffce23",
+      "local_log": "/tmp/elliottwaver-audit-ba9d0ae/p1/evaluation-final-scope-KO5A2N/task.log"
+    }
+  }
+}

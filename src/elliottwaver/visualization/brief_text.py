@@ -2275,6 +2275,10 @@ def guidance_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
                 f"最迟触发 {market_time_text(plan.activation_deadline, brief.symbol)} · "
                 + (f"持有到期 {obs.due_session}" if obs.due_session else "触发会话计为持有第 1 日")
             )
+            if plan.activation_receipt_deadline is not None:
+                nominal = market_time_text(plan.activation_nominal_available_at, brief.symbol)
+                receipt = market_time_text(plan.activation_receipt_deadline, brief.symbol)
+                lines.append(f"最后一场日栏名义可用 {nominal} · 收件截止 {receipt}")
             lines.append(
                 "失效 "
                 + "、".join(

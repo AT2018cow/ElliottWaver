@@ -6,13 +6,42 @@ from pathlib import Path
 
 from elliottwaver.errors import InputError
 from elliottwaver.schemas.brief import Brief
-from elliottwaver.visualization.brief_formatter import read_brief_report, read_issuance
+from elliottwaver.schemas.wave import AnalysisResult
+from elliottwaver.util import digest
+from elliottwaver.visualization.brief_formatter import (
+    read_brief_report_components,
+    read_issuance,
+)
 
 
 @dataclass(frozen=True)
 class LiveReport:
     brief: Brief
     readable_at: datetime
+    analysis: AnalysisResult
+    weekly_analysis: AnalysisResult | None
+
+
+def matches_issued_analysis(current: AnalysisResult, archived: AnalysisResult) -> bool:
+    """Compare against an analysis already authenticated by its archive."""
+    if current.mode != archived.mode:
+        return False
+    if current.result_digest == archived.result_digest:
+        return True
+    payload = current.model_dump(
+        mode="json", exclude={"run_id", "result_digest", "analyzed_at", "mode"}
+    )
+    if archived.last_bar_end_at is None:
+        # Earlier catalogs did not bind this additive field.
+        payload.pop("last_bar_end_at", None)
+    if current.engine_version != archived.engine_version:
+        # This is receipt verification, not model compatibility. Permit the
+        # known predecessor only if every business field still hashes identically.
+        predecessor = current.engine_version.replace("/projection-v6/", "/projection-v5/", 1)
+        if predecessor != archived.engine_version:
+            return False
+        payload["engine_version"] = predecessor
+    return digest(payload) == archived.result_digest
 
 
 def holdout_plan(protocol: dict) -> dict:
@@ -46,7 +75,7 @@ def live_reports(
         if any(part.startswith(".") for part in body.relative_to(root).parts[:-1]):
             continue
         found = True
-        brief, result = read_brief_report(body.parent)
+        brief, result, weekly = read_brief_report_components(body.parent)
         if brief.mode != "LIVE" or result.mode != "LIVE" or brief.retrospective:
             continue
         readable_at = read_issuance(body.parent, brief)
@@ -59,7 +88,7 @@ def live_reports(
         if previous is not None and previous.brief.brief_digest != brief.brief_digest:
             raise InputError(f"Multiple live decisions for {key}; select the issued reports")
         if previous is None or readable_at < previous.readable_at:
-            receipts[key] = LiveReport(brief, readable_at)
+            receipts[key] = LiveReport(brief, readable_at, result, weekly)
     if not receipts and (found or not allow_empty):
         raise InputError(f"No verified live decision reports in {root}")
     return receipts

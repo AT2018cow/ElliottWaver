@@ -108,9 +108,14 @@ def _verified_worker_identity(task: dict, config, wheel_path: str | None) -> dic
             raise ValueError("replay analysis engine differs from the sealed profile")
     identities = {"engine_version": engine, "computation_hash": config.computation_hash}
     if expected_policy := task.get("expect_report_policy_hash"):
-        from elliottwaver.util import digest
+        if wheel_path:
+            from elliottwaver.util import digest
 
-        policy_hash = digest(config.index_guidance.model_dump(mode="json"))
+            policy_hash = digest(config.index_guidance.model_dump(mode="json"))
+        else:
+            from elliottwaver.evaluation.theory_seal import report_policy_hash
+
+            policy_hash = report_policy_hash(config)
         if policy_hash != expected_policy:
             raise ValueError("worker report policy differs from the registered benchmark")
         identities["report_policy_hash"] = policy_hash

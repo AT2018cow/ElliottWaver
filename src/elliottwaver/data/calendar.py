@@ -25,6 +25,7 @@ class Session:
 class TradingCalendar:
     sessions: tuple[Session, ...]
     version: str
+    verified_through: date = date.max
 
     @property
     def dates(self) -> tuple[date, ...]:
@@ -37,7 +38,9 @@ class TradingCalendar:
         return result
 
 
-def load_calendar(instrument: Instrument, start: date, end: date) -> TradingCalendar:
+def load_calendar(
+    instrument: Instrument, start: date, end: date, *, clip_to_coverage: bool = False
+) -> TradingCalendar:
     try:
         import exchange_calendars as xcals
         import pandas as pd
@@ -50,9 +53,11 @@ def load_calendar(instrument: Instrument, start: date, end: date) -> TradingCale
             # Providers already return a padded calendar. Resampling such an
             # input near the last known year must not invalidate covered days.
             through = XSHGExchangeCalendar.bound_max().date()
-            if end > through:
+            if end > through and (not clip_to_coverage or start > through):
                 raise ValueError("requested date exceeds the published XSHG holiday calendar")
+            end = min(end, through)
             extended_end = min(extended_end, through)
+        verified_through = min(end + timedelta(days=14), extended_end)
         calendar = xcals.get_calendar(
             "XNYS" if instrument.market == "US" else "XSHG",
             start=(
@@ -85,7 +90,7 @@ def load_calendar(instrument: Instrument, start: date, end: date) -> TradingCale
         if not sessions:
             raise ValueError("calendar returned no sessions")
         identity = f"exchange-calendars/{version('exchange-calendars')}/{digest(sessions_payload(sessions))[:16]}"
-        return TradingCalendar(sessions, identity)
+        return TradingCalendar(sessions, identity, verified_through)
     except (ImportError, ValueError, KeyError, OverflowError) as exc:
         raise DataError(
             "CALENDAR_UNAVAILABLE: install exchange-calendars and verify its date coverage"

@@ -31,7 +31,13 @@ class TheoryCandidateSeal(Contract):
 
 def report_policy_hash(settings: Settings) -> str:
     # The analysis config hash does not capture the index plan section used by build_brief.
-    return digest(settings.index_guidance.model_dump(mode="json"))
+    return digest(
+        [
+            "theory-report-policy-v2",
+            settings.index_guidance.model_dump(mode="json"),
+            settings.index_guidance_policy_hash,
+        ]
+    )
 
 
 def make_candidate_seal(grid_digest: str, settings: Settings) -> TheoryCandidateSeal:

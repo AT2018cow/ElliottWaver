@@ -370,7 +370,11 @@ def test_live_daily_history_only_replays_the_prepared_receipt_prefix(issued_path
         )
         assert (hit.bar_id in {b.bar_id for b in current.prepared.raw_bars}) == (receipt == release)
         comparison = compare_decisions(
-            previous, current.brief, previous_source=run.source, current_source=latest
+            previous,
+            current.brief,
+            previous_source=run.source,
+            current_source=latest,
+            previous_visible_at=previous.as_of,
         )
         (event,) = tuple(row for row in comparison.events if row.get("kind") == "INVALIDATION")
         if receipt == market_cutoff:

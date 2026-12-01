@@ -237,14 +237,14 @@ def test_history_previous_finds_config_change(bundle, tmp_path):
     base = _run(bundle)
 
     def publish_variant(brief, name):
-        brief = brief.model_copy(update={"mode": "FROZEN_DATA_REPLAY"})
+        brief = brief.model_copy(update={"mode": "FROZEN_DATA_REPLAY", "issuance_required": None})
         digest_value = digest(
             brief.model_dump(mode="json", exclude={"brief_digest", "generated_at"})
         )
         variant_brief = brief.model_copy(update={"brief_digest": digest_value})
         variant = BriefRun(
             brief=variant_brief,
-            result=base.result,
+            result=base.result.model_copy(update={"mode": "FROZEN_DATA_REPLAY"}),
             prepared=base.prepared,
             source=base.source,
         )

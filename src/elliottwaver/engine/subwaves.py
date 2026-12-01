@@ -81,6 +81,7 @@ def _try_scale(
     refine: Callable[[_LegCertification], _LegCertification] | None = None,
 ) -> _LegCertification:
     tried = False
+    shallower = None
     for name in allowed:
         template = _BY_NAME[name]
         needed = template.complete_points - 2
@@ -99,14 +100,20 @@ def _try_scale(
                     pattern=name,
                     point_count=len(points),
                     scale=scale,
-                    depth=depth,
+                    depth=1,
                     reason=f"{name} 子结构通过硬规则",
                 )
                 match = _LegCertification(evidence, points, name, scale, rules)
                 if refine is not None:
                     match = refine(match)
-                if match.evidence.status == "VERIFIED":
+                if match.evidence.status == "VERIFIED" and match.evidence.depth >= depth:
                     return match
+                if match.evidence.status == "VERIFIED" and (
+                    shallower is None or match.evidence.depth > shallower.evidence.depth
+                ):
+                    shallower = match
+    if shallower is not None:
+        return shallower
     if tried:
         return _LegCertification(
             SubwaveLegEvidence(
@@ -114,7 +121,7 @@ def _try_scale(
                 status="UNVERIFIED",
                 point_count=len(inner) + 2,
                 scale=scale,
-                depth=depth,
+                depth=0,
                 reason="存在更细拐点，但没有允许的子模板通过硬规则",
             )
         )
@@ -124,7 +131,7 @@ def _try_scale(
             status="UNAVAILABLE",
             point_count=len(inner) + 2,
             scale=scale,
-            depth=depth,
+            depth=0,
             reason="更细尺度没有足够的交替拐点",
         )
     )
@@ -147,18 +154,18 @@ def _certify_leg(
             [point for point in zigzag.confirmed if left.index < point.index < right.index]
         )
         result = _try_scale(leg, left, right, inner, direction, allowed, bars, scale, depth, refine)
-        if (
-            best is None
-            or _STATUS_RANK[result.evidence.status] > _STATUS_RANK[best.evidence.status]
+        if best is None or (_STATUS_RANK[result.evidence.status], result.evidence.depth) > (
+            _STATUS_RANK[best.evidence.status],
+            best.evidence.depth,
         ):
             best = result
-        if result.evidence.status == "VERIFIED":
+        if result.evidence.status == "VERIFIED" and result.evidence.depth >= depth:
             break
     return best or _LegCertification(
         SubwaveLegEvidence(
             leg=leg,
             status="UNAVAILABLE",
-            depth=depth,
+            depth=0,
             reason="没有可用的更细尺度数据",
         )
     )
@@ -166,7 +173,8 @@ def _certify_leg(
 
 def _overall(evidence: Sequence[SubwaveLegEvidence], depth: int) -> SubwaveCertification:
     statuses = [item.status for item in evidence]
-    if statuses and all(status == "VERIFIED" for status in statuses):
+    proven = min((item.depth for item in evidence), default=0)
+    if statuses and all(status == "VERIFIED" for status in statuses) and proven >= depth:
         status: SubwaveStatus = "VERIFIED"
     elif any(status == "UNVERIFIED" for status in statuses):
         status = "UNVERIFIED"
@@ -174,9 +182,9 @@ def _overall(evidence: Sequence[SubwaveLegEvidence], depth: int) -> SubwaveCerti
         status = "UNVERIFIED"
     else:
         status = "UNAVAILABLE"
-    verified = sum(status == "VERIFIED" for status in statuses)
+    verified = sum(item.status == "VERIFIED" and item.depth >= depth for item in evidence)
     fit = None if status == "UNAVAILABLE" else verified / len(statuses)
-    return SubwaveCertification(status, fit, tuple(evidence), depth)
+    return SubwaveCertification(status, fit, tuple(evidence), proven)
 
 
 def is_completed_contracting_triangle(candidate: Candidate) -> bool:
@@ -252,7 +260,7 @@ def certify_subwaves(
         if key in cache:
             return cache[key]
         if level <= 0 or not available:
-            result = SubwaveCertification("UNAVAILABLE", None, (), level)
+            result = SubwaveCertification("UNAVAILABLE", None, ())
             cache[key] = result
             return result
         labels = current.template.labels
@@ -280,13 +288,14 @@ def certify_subwaves(
             )
             remaining = [(scale, zigzag) for scale, zigzag in available if scale < leg.scale]
             nested = run(child, remaining, level - 1)
-            if nested.status == "UNAVAILABLE":
-                return leg
             reason = "；深度2子结构通过" if nested.status == "VERIFIED" else "；深度2子结构未通过"
             return replace(
                 leg,
                 evidence=leg.evidence.model_copy(
-                    update={"status": nested.status, "reason": leg.evidence.reason + reason}
+                    update={
+                        "depth": 1 + (nested.depth if nested.status == "VERIFIED" else 0),
+                        "reason": leg.evidence.reason + reason,
+                    }
                 ),
             )
 
@@ -306,19 +315,33 @@ def certify_subwaves(
                             leg=leg,
                             status="UNAVAILABLE",
                             point_count=2,
-                            depth=level,
+                            depth=0,
                             reason=unavailable_reason,
                         )
                     )
                 )
                 continue
             direction = 1 if right.price > left.price else -1
-            legs.append(_certify_leg(leg, left, right, direction, allowed, available, bars, level))
-        resolved = [deepen(leg) for leg in legs] if level > 1 else legs
+            legs.append(
+                _certify_leg(
+                    leg,
+                    left,
+                    right,
+                    direction,
+                    allowed,
+                    available,
+                    bars,
+                    level,
+                    refine=deepen if level > 1 else None,
+                )
+            )
+        resolved = legs
         result = _overall([leg.evidence for leg in resolved], level)
         if classic_triangles and is_completed_contracting_triangle(current):
             policy = classify_triangle_legs(result.evidence)
-            if not policy["classic"] and all(leg.evidence.status == "VERIFIED" for leg in legs):
+            if (not policy["classic"] or result.depth < level) and all(
+                leg.evidence.status == "VERIFIED" for leg in legs
+            ):
                 # The quota depends on template names. One verified match per
                 # template suffices, even when the match comes from a finer scale.
                 options: list[list[SubwaveLegEvidence]] = []
@@ -347,15 +370,22 @@ def certify_subwaves(
                         break
                     options.append(choices)
                 if len(options) == len(legs):
+                    best = result if policy["classic"] else None
                     for evidence in product(*options):
                         if classify_triangle_legs(evidence)["classic"]:
-                            result = _overall(evidence, level)
-                            break
-                if (
-                    result.status == "VERIFIED"
-                    and not classify_triangle_legs(result.evidence)["classic"]
-                ):
-                    result = replace(result, status="UNVERIFIED", fit=0.0)
+                            attempt = _overall(evidence, level)
+                            if attempt.status == "VERIFIED":
+                                best = attempt
+                                break
+                            if best is None or (attempt.depth, attempt.fit or 0) > (
+                                best.depth,
+                                best.fit or 0,
+                            ):
+                                best = attempt
+                    if best is not None:
+                        result = best
+                if not classify_triangle_legs(result.evidence)["classic"]:
+                    result = replace(result, status="UNVERIFIED", fit=0.0, depth=0)
         cache[key] = result
         return result
 

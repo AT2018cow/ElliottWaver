@@ -818,6 +818,9 @@ class WaveStructure(Contract):
     verified_depth: int = Field(0, ge=0, le=2)
     nodes: tuple[StructureNode, ...]
     reasons: tuple[str, ...] = ()
+    depth_contract: Literal["linked-legs-v1"] | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     leading_wave2_evidence: LeadingWave2Evidence | None = Field(
         None, exclude_if=lambda value: value is None
     )
@@ -831,6 +834,55 @@ class WaveStructure(Contract):
         if (pair := self.leading_wave2_evidence) is not None:
             for tree in (pair.wave1, pair.wave2):
                 yield from tree.all_proof_nodes()
+
+    def witnessed_depth(self) -> int:
+        """Derive the common depth from connected, independently witnessed child legs."""
+        lookup = {node.node_id: node for node in self.nodes}
+        if len(lookup) != len(self.nodes) or self.root_id not in lookup:
+            return -1
+        visiting = set()
+        depths = {}
+
+        def visit(node):
+            if node.node_id in visiting:
+                raise ValueError("Cyclic wave subdivision")
+            if node.node_id in depths:
+                return depths[node.node_id]
+            visiting.add(node.node_id)
+            edges = {}
+            for leg in node.child_links:
+                if leg.status != "VERIFIED" or leg.child_node_id is None:
+                    continue
+                child = lookup.get(leg.child_node_id)
+                if child is None or child is node or len(child.points) < 2:
+                    raise ValueError("Verified wave leg must identify a valid child")
+                key = leg.left_id, leg.right_id
+                if (
+                    key in edges
+                    or key != (child.points[0].point_id, child.points[-1].point_id)
+                    or child.pattern_type not in leg.allowed_templates
+                    or child.status in {"REJECTED", "UNRESOLVED"}
+                ):
+                    raise ValueError("Verified wave leg has incompatible evidence")
+                edges[key] = 1 + visit(child)
+            depth = min(
+                (edges.get((a.point_id, b.point_id), 0) for a, b in pairwise(node.points)),
+                default=0,
+            )
+            visiting.remove(node.node_id)
+            depths[node.node_id] = depth
+            if node.verified_depth > depth:
+                raise ValueError("Verified depth exceeds linked child evidence")
+            return depth
+
+        try:
+            root = lookup[self.root_id]
+            depth = visit(root)
+            if self.verified_depth != root.verified_depth or self.status != root.status:
+                return -1
+            return depth
+        except ValueError:
+            return -1
 
     def proof_clock_within(self, market_at: datetime, cutoff: datetime, *, live: bool) -> bool:
         return all(
@@ -1171,6 +1223,16 @@ class WaveStructure(Contract):
             raise ValueError("leading wave-2 evidence must use the same proved impulse prefix")
         if self.version != "classical_structure_v1":
             return self
+        if (
+            self.depth_contract
+            or (
+                self.verified_depth > 0
+                and any(
+                    leg.wave_function is not None for node in self.nodes for leg in node.child_links
+                )
+            )
+        ) and self.witnessed_depth() < self.verified_depth:
+            raise ValueError("Verified wave depth does not match linked leg evidence")
         by_id = {node.node_id: node for node in self.nodes}
         for node in self.nodes:
             for rule in node.rules:
@@ -2764,6 +2826,7 @@ class AnalysisResult(Contract):
     as_of: AwareDatetime
     evidence_as_of: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     market_asof: date
+    last_bar_end_at: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     analyzed_at: AwareDatetime
     timeframe: Timeframe = "1d"
     mode: str

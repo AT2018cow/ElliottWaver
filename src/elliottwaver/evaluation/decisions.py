@@ -33,12 +33,19 @@ from elliottwaver.evaluation.features import (
     intraday_outlook_features,
     outlook_features,
 )
-from elliottwaver.evaluation.forward import live_receipt_key, live_reports
+from elliottwaver.evaluation.forward import (
+    LiveReport,
+    live_receipt_key,
+    live_reports,
+    matches_issued_analysis,
+)
 from elliottwaver.evaluation.outcomes import (
+    OutcomeWindow,
     close_band,
     evaluate_outlook_event,
     first_touch,
     intraday_outlook_window,
+    live_legacy_window,
     outcome_window,
     outlook_window,
     period_dates,
@@ -65,6 +72,45 @@ EVENT_SUCCESS = {
     if spec.scope == "CARD"
 }
 INTRADAY_EVENT_IDS = {event for pair in INTRADAY_EVENTS.values() for event in pair}
+_FORWARD_STATUS = "SEALED_FORWARD_HOLDOUT"
+_RECEIPT_EVIDENCE = "VERIFIED_ISSUANCE_RECEIPTS"
+_FROZEN_EVIDENCE = "FROZEN_DATA_REPLAY"
+_FROZEN_DIAGNOSTIC = "FROZEN_DIAGNOSTIC"
+
+
+def _evaluation_plan(protocol: dict, *, frozen_diagnostic: bool) -> tuple[dict, str]:
+    """Separate the requested forward grid from its effective evaluation mode."""
+    sealed = protocol.get("data_status") == _FORWARD_STATUS
+    if frozen_diagnostic:
+        if not sealed:
+            raise InputError("Frozen diagnostic requires a sealed forward holdout protocol")
+        return {**protocol, "data_status": _FROZEN_DIAGNOSTIC}, _FROZEN_DIAGNOSTIC
+    if protocol.get("data_status") == _FROZEN_DIAGNOSTIC:
+        raise InputError("Use the original sealed protocol with --frozen-diagnostic")
+    return protocol, _RECEIPT_EVIDENCE if sealed else _FROZEN_EVIDENCE
+
+
+def _receipt_count(rows) -> int:
+    count = 0
+    for row in rows:
+        if row.get("mode") != "LIVE":
+            if row.get("analyzable") or row.get("issued_brief_digest"):
+                raise InputError("Forward evaluation contains a decision without a live receipt")
+            continue
+        if not all(
+            row.get(key)
+            for key in (
+                "decision_id",
+                "issued_brief_digest",
+                "issued_source_snapshot_id",
+                "issued_readable_at",
+            )
+        ):
+            raise InputError("Forward evaluation contains an incomplete issuance receipt")
+        count += 1
+    if not count:
+        raise InputError("Forward evaluation has no matched live decision receipts")
+    return count
 
 
 def _parse_cutoff(value: str | None) -> date | datetime | None:
@@ -72,7 +118,10 @@ def _parse_cutoff(value: str | None) -> date | datetime | None:
         return None
     text = str(value)
     if "T" in text:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+        cutoff = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if cutoff.utcoffset() is None:
+            raise InputError("Exact outcome_as_of must include a timezone")
+        return cutoff
     return date.fromisoformat(text)
 
 
@@ -350,8 +399,19 @@ def _window_source_hash(window, outcome, *, close_horizon: int | None = None) ->
     )
 
 
-def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_scale=1.0):
+def _event_rows(
+    protocol,
+    decision,
+    source,
+    prepared,
+    qualified,
+    atr,
+    *,
+    price_scale=1.0,
+    issued: LiveReport | None = None,
+):
     rows = []
+    legacy_windows: dict[int, OutcomeWindow] = {}
     feature_version = str(protocol.get("feature_version", FEATURE_VERSION))
     outlook = decision.get("outlook") or {}
     frozen_periods = tuple(
@@ -400,16 +460,28 @@ def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_s
                     outcome_as_of=cutoff,
                     price_scale=price_scale,
                     audit_conditions=audit_conditions,
-                    require_actual_receipt=audit_conditions and decision.get("mode") == "LIVE",
+                    require_actual_receipt=(audit_conditions or cutoff is not None)
+                    and decision.get("mode") == "LIVE",
                 )
+        elif decision.get("mode") == "LIVE":
+            if horizon not in legacy_windows:
+                legacy_windows[horizon] = live_legacy_window(
+                    source,
+                    prepared.bars[-1].session_date,
+                    horizon,
+                    readable_at=issued.readable_at if issued is not None else None,
+                    issuance_dates=issued.brief.outcome_dates if issued is not None else (),
+                    issuance_factors=prepared.factors,
+                    outcome_as_of=cutoff,
+                    price_scale=price_scale,
+                )
+            window = legacy_windows[horizon]
         else:
             window = outcome_window(
                 source,
                 prepared.bars[-1].session_date,
                 horizon,
-                outcome_as_of=cutoff
-                if isinstance(cutoff, date) and not isinstance(cutoff, datetime)
-                else None,
+                outcome_as_of=cutoff,
             )
         current = prepared.bars[-1].close
         is_close = event_id.startswith("CLOSE_BAND_")
@@ -420,20 +492,17 @@ def _event_rows(protocol, decision, source, prepared, qualified, atr, *, price_s
             if window.period_ends and len(window.period_ends) == horizon
             else None
         )
-        if frozen_event:
-            due_bar = (
-                window.close_bar(horizon)
-                if is_close
-                else (window.bars[horizon - 1] if due_date is not None else None)
-            )
-        else:
-            due_bar = (
-                next((bar for bar in source.bars if bar.session_date == due_date), None)
-                if due_date is not None
-                else None
-            )
+        due_bar = (
+            window.close_bar(horizon)
+            if is_close
+            else (window.bars[horizon - 1] if due_date is not None else None)
+        )
         label_available_at = due_bar.usable_at.isoformat() if due_bar is not None else None
-        if intraday or (spec.outlook and has_condition_audit):
+        if (
+            intraday
+            or (spec.outlook and has_condition_audit)
+            or (decision.get("mode") == "LIVE" and not frozen_event)
+        ):
             # A typed window is mature only once its entire prefix is observable.
             label_available_at = (
                 max(bar.usable_at for bar in window.bars).isoformat()
@@ -703,11 +772,19 @@ def evaluate_protocol(
     model: Path | None = None,
     model_approved_at: str | None = None,
     issued_reports: Path | None = None,
+    frozen_diagnostic: bool = False,
 ) -> dict:
-    protocol = _load_protocol(protocol_path)
+    protocol, evidence_mode = _evaluation_plan(
+        _load_protocol(protocol_path), frozen_diagnostic=frozen_diagnostic
+    )
+    if evidence_mode == _RECEIPT_EVIDENCE and issued_reports is None:
+        raise InputError(
+            "Sealed forward holdout requires --live-reports; "
+            "use --frozen-diagnostic for replay without receipts"
+        )
+    if issued_reports is not None and evidence_mode != _RECEIPT_EVIDENCE:
+        raise InputError("Live reports require a sealed forward holdout, not a frozen diagnostic")
     receipts = live_reports(issued_reports) if issued_reports is not None else None
-    if receipts is not None and protocol.get("data_status") != "SEALED_FORWARD_HOLDOUT":
-        raise InputError("Live reports require a sealed forward holdout protocol")
     protocol_hash = hashlib.sha256(protocol_path.read_bytes()).hexdigest()
     source_sha256 = package_source_digest()
     protocol_identity = protocol.get("protocol_id") or protocol_hash
@@ -761,6 +838,7 @@ def evaluate_protocol(
         previous_pivots: list[dict] | None = None
         previous_decision: dict | None = None
         previous_run: BriefRun | None = None
+        previous_visible_at: datetime | None = None
         for decision_day, decision_bar in _decision_bars(bundle, protocol["grid"], timeframe):
             available_at = (
                 max(decision_bar.usable_at, raw_signal[decision_bar.start_at].usable_at)
@@ -883,19 +961,34 @@ def evaluate_protocol(
                     raise DataError(
                         "SIGNAL_INTERVAL_UNAVAILABLE: analysis did not use the registered bar"
                     )
-                if receipt is not None and (
-                    run.result.result_digest != receipt.result_digest
-                    or run.brief.outlook != receipt.outlook
-                    or run.brief.window_comparison != receipt.window_comparison
-                    or run.brief.wave_relations != receipt.wave_relations
-                    or run.brief.weekly != receipt.weekly
-                    or run.brief.cross_timeframe != receipt.cross_timeframe
-                    or receipt.feed != bundle.provenance.feed
-                    or receipt.adjustment != bundle.provenance.adjustment
-                ):
-                    raise InputError(
-                        f"Live decision differs from evaluation inputs for {symbol} on {decision_day}"
-                    )
+                if issued is not None:
+                    weekly = run.brief.weekly
+                    if (
+                        weekly is not None
+                        and issued.weekly_analysis is not None
+                        and run.weekly_result is not None
+                        and matches_issued_analysis(run.weekly_result, issued.weekly_analysis)
+                    ):
+                        weekly = weekly.model_copy(
+                            update={"result_digest": issued.weekly_analysis.result_digest}
+                        )
+                    if (
+                        not matches_issued_analysis(run.result, issued.analysis)
+                        or (
+                            run.result.result_digest != receipt.result_digest
+                            and run.result.last_bar_end_at != receipt.last_bar_end_at
+                        )
+                        or run.brief.outlook != receipt.outlook
+                        or run.brief.window_comparison != receipt.window_comparison
+                        or run.brief.wave_relations != receipt.wave_relations
+                        or weekly != receipt.weekly
+                        or run.brief.cross_timeframe != receipt.cross_timeframe
+                        or receipt.feed != bundle.provenance.feed
+                        or receipt.adjustment != bundle.provenance.adjustment
+                    ):
+                        raise InputError(
+                            f"Live decision differs from evaluation inputs for {symbol} on {decision_day}"
+                        )
                 prepared, result, weekly = run.prepared, run.result, run.weekly_result
                 analyzable = result.status not in {"INSUFFICIENT_DATA", "STALE_DATA"}
                 indicators = calculate(prepared.bars)
@@ -985,6 +1078,7 @@ def evaluate_protocol(
                         current_result=result,
                         previous_source=previous_run.source,
                         current_source=run.source,
+                        previous_visible_at=previous_visible_at,
                     )
                     if previous_run is not None
                     else None
@@ -1106,8 +1200,11 @@ def evaluate_protocol(
                         else None,
                         issued_brief_digest=receipt.brief_digest,
                         issued_source_snapshot_id=receipt.source_snapshot_id,
-                        result_digest=result.result_digest,
+                        issued_readable_at=issued.readable_at.isoformat(),
+                        result_digest=receipt.result_digest,
                     )
+                    if result.result_digest != receipt.result_digest:
+                        decision["recomputed_result_digest"] = result.result_digest
                 if analyzable and result.status != "SEARCH_LIMITED":
                     price_scale = 1.0
                     if receipt is not None and receipt.adjustment == "provider_all":
@@ -1124,12 +1221,14 @@ def evaluate_protocol(
                             run.qualified,
                             float(indicators.atr[-1]),
                             price_scale=price_scale,
+                            issued=issued,
                         )
                     )
                 decisions.append(decision)
                 previous_pivots = pivots
                 previous_decision = decision
                 previous_run = run
+                previous_visible_at = issued.readable_at if issued is not None else None
             except DataError as exc:
                 decisions.append(
                     {
@@ -1150,6 +1249,7 @@ def evaluate_protocol(
         output_dir,
         settings,
         source_sha256=source_sha256,
+        evidence_mode=evidence_mode,
     )
 
 
@@ -1163,7 +1263,9 @@ def _write_artifacts(
     *,
     source_sha256: str,
     merged_from: list[str] | None = None,
+    evidence_mode: str = _FROZEN_EVIDENCE,
 ) -> dict:
+    receipt_count = _receipt_count(decisions) if evidence_mode == _RECEIPT_EVIDENCE else 0
     output_dir.mkdir(parents=True, exist_ok=True)
     with (output_dir / "decisions.jsonl").open("w") as stream:
         for row in decisions:
@@ -1174,6 +1276,10 @@ def _write_artifacts(
         output_dir / "events.parquet",
     )
     summary = _summary(decisions, events)
+    evidence = {"mode": evidence_mode, "matched_receipts": receipt_count}
+    if evidence_mode == _FROZEN_DIAGNOSTIC:
+        evidence["requested_data_status"] = _FORWARD_STATUS
+    summary["evidence"] = evidence
     atomic_write(output_dir / "summary.json", canonical_json(summary) + "\n")
     files = ["decisions.jsonl", "events.parquet", "summary.json"]
     manifest = {
@@ -1181,6 +1287,7 @@ def _write_artifacts(
         "feature_version": str(protocol.get("feature_version", FEATURE_VERSION)),
         "protocol": protocol,
         "protocol_sha256": protocol_hash,
+        "evidence": evidence,
         "source_sha256": source_sha256,
         "engine_version": engine_rules_version(settings),
         "engine_profile": settings.analysis.engine_profile,
@@ -1214,20 +1321,60 @@ def read_evaluation_manifest(directory: Path) -> dict:
     for name, expected in manifest["files"].items():
         if hashlib.sha256((directory / name).read_bytes()).hexdigest() != expected:
             raise InputError(f"Evaluation checksum mismatch: {directory / name}")
+    evidence = manifest.get("evidence")
+    summary_evidence = json.loads((directory / "summary.json").read_text()).get("evidence")
+    if evidence != summary_evidence:
+        raise InputError("Evaluation evidence classification differs from the recorded summary")
+    status = protocol.get("data_status")
+    if evidence is None:
+        if status == _FROZEN_DIAGNOSTIC:
+            raise InputError("Frozen diagnostic is missing its evidence classification")
+        # The legacy flag alone never establishes that actual receipts were matched.
+        manifest["evidence"] = {
+            "mode": "UNATTESTED_LEGACY_FORWARD" if status == _FORWARD_STATUS else _FROZEN_EVIDENCE,
+            "matched_receipts": 0,
+        }
+    elif not isinstance(evidence, dict):
+        raise InputError("Invalid evaluation evidence classification")
+    elif status == _FORWARD_STATUS:
+        with (directory / "decisions.jsonl").open() as stream:
+            count = _receipt_count(json.loads(line) for line in stream)
+        if evidence != {"mode": _RECEIPT_EVIDENCE, "matched_receipts": count}:
+            raise InputError("Forward evidence does not match its receipt-backed decisions")
+    elif status == _FROZEN_DIAGNOSTIC:
+        if evidence != {
+            "mode": _FROZEN_DIAGNOSTIC,
+            "matched_receipts": 0,
+            "requested_data_status": _FORWARD_STATUS,
+        }:
+            raise InputError("Invalid frozen diagnostic evidence")
+    elif evidence != {"mode": _FROZEN_EVIDENCE, "matched_receipts": 0}:
+        raise InputError("Invalid frozen evaluation evidence")
     return manifest
 
 
-def merge_evaluations(protocol_path: Path, input_dirs: list[Path], output_dir: Path) -> dict:
+def merge_evaluations(
+    protocol_path: Path,
+    input_dirs: list[Path],
+    output_dir: Path,
+    *,
+    frozen_diagnostic: bool = False,
+) -> dict:
     """Merge per-sample evaluation outputs into one protocol-consistent result."""
-    protocol = _load_protocol(protocol_path)
+    protocol, evidence_mode = _evaluation_plan(
+        _load_protocol(protocol_path), frozen_diagnostic=frozen_diagnostic
+    )
     protocol_hash = hashlib.sha256(protocol_path.read_bytes()).hexdigest()
     settings = Settings(**protocol.get("settings", {}))
-    decisions: dict[tuple, dict] = {}
+    cutoff = _parse_cutoff(protocol["grid"].get("outcome_as_of"))
+    decisions: dict[str | tuple, dict] = {}
     events: dict[tuple, dict] = {}
     seen_samples = set()
     source_sha256 = None
     for directory in input_dirs:
         manifest = read_evaluation_manifest(directory)
+        if manifest["evidence"]["mode"] != evidence_mode:
+            raise InputError(f"Incompatible evaluation evidence mode: {directory}")
         identity = manifest.get("source_sha256")
         if not isinstance(identity, str) or not re.fullmatch(r"[a-f0-9]{64}", identity):
             raise InputError(f"Missing or invalid generating source fingerprint: {directory}")
@@ -1259,8 +1406,24 @@ def merge_evaluations(protocol_path: Path, input_dirs: list[Path], output_dir: P
                     row.get("source_snapshot_id"),
                     row["status"],
                 )
+                if key in decisions and canonical_json(decisions[key]) != canonical_json(row):
+                    raise InputError(f"Conflicting evaluation decision {key!r} in {directory}")
                 decisions[key] = row
         for row in pq.read_table(events_path).to_pylist():
+            if cutoff is not None and row.get("label_available_at"):
+                ready = datetime.fromisoformat(row["label_available_at"])
+                if isinstance(cutoff, datetime):
+                    within_cutoff = ready <= cutoff
+                else:
+                    decision = decisions[row["decision_id"]]
+                    zone = ZoneInfo(
+                        "America/New_York" if decision["market"] == "US" else "Asia/Shanghai"
+                    )
+                    within_cutoff = ready.astimezone(zone).date() <= cutoff
+                if not within_cutoff:
+                    raise InputError(
+                        f"Evaluation label timestamp is after outcome_as_of in {directory}; rerun it"
+                    )
             key = (
                 row.get("decision_id"),
                 row.get("event_id"),
@@ -1268,6 +1431,8 @@ def merge_evaluations(protocol_path: Path, input_dirs: list[Path], output_dir: P
                 row.get("symbol"),
                 row.get("as_of"),
             )
+            if key in events and canonical_json(events[key]) != canonical_json(row):
+                raise InputError(f"Conflicting evaluation event {key!r} in {directory}")
             events[key] = row
     if source_sha256 is None or seen_samples != {digest(sample) for sample in protocol["samples"]}:
         raise InputError("Merged evaluation does not cover the protocol sample")
@@ -1298,4 +1463,5 @@ def merge_evaluations(protocol_path: Path, input_dirs: list[Path], output_dir: P
         settings,
         source_sha256=source_sha256,
         merged_from=[str(directory) for directory in input_dirs],
+        evidence_mode=evidence_mode,
     )

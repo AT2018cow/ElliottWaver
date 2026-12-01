@@ -1,6 +1,6 @@
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +12,7 @@ from elliottwaver.brief import build_brief
 from elliottwaver.cli.main import app
 from elliottwaver.config import IndexGuidanceConfig, Settings
 from elliottwaver.data.demo import demo_bundle
+from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.engine.rules import RUNNING_FLAT_PROOF
 from elliottwaver.evaluation.index_plans import (
@@ -180,6 +181,35 @@ def subsequent(origin, plan, quotes, *, dates=None, as_of=None):
     )
 
 
+def test_daily_no_adjustment_trigger_must_match_the_raw_witness(origin):
+    plan = projected(origin).index_guidance.tracks[0].plan
+    source = subsequent(origin, plan, [(97, 103, 101)])
+    hit = source.bars[-1]
+    miss = Bar.model_validate(hit.model_dump() | {"open": 98, "close": 99, "high": 99.5})
+    for analysis, raw, expected in (
+        (hit, hit, "TRIGGERED"),
+        (miss, miss, "NEAR"),
+        (hit, miss, "WAITING"),
+    ):
+        paired = MarketDataBundle.model_validate(
+            source.model_dump()
+            | {
+                "bars": (*source.bars[:-1], analysis),
+                "raw_bars": (*source.raw_bars[:-1], raw),
+            }
+        )
+        observation, changes = observe_plan(plan, paired)
+        assert observation.state == expected
+        if analysis is not raw:
+            assert (observation.quality, observation.reason) == (
+                "DATA_PENDING",
+                "PRICE_BASIS_UNVERIFIED",
+            )
+            assert not changes and observation.activation_bar_id is None
+        elif expected == "TRIGGERED":
+            assert observation.activation_bar_id == raw.bar_id
+
+
 def test_old_frozen_plan_is_not_displayed_as_current_structure_confirmation(origin):
     issued = projected(origin)
     reading = BriefReading(
@@ -284,6 +314,116 @@ def test_missing_session_blocks_future_hits_and_late_last_close_cannot_activate(
     delayed = (*last.bars[:-1], last.bars[-1].model_copy(update={"available_at": delayed_at}))
     last = last.model_copy(update={"bars": delayed, "raw_bars": delayed, "as_of": delayed_at})
     assert observe_plan(plan, last)[0].reason == "ACTIVATION_DEADLINE"
+
+
+@pytest.mark.parametrize("mode", ["LIVE", "FROZEN_DATA_REPLAY"])
+def test_native_daily_close_can_trigger_in_final_session_at_its_frozen_receipt_deadline(
+    origin, mode
+):
+    from elliottwaver.data.calendar import bar_window, load_calendar
+
+    prepared = origin.prepared
+    native = prepared.model_copy(
+        update={
+            "provenance": prepared.provenance.model_copy(
+                update={"provider": "yahoo_index", "feed": "yahoo-index"}
+            )
+        }
+    )
+    native_origin = replace(
+        origin,
+        prepared=native,
+        brief=origin.brief.model_copy(update={"feed": "yahoo-index", "mode": mode}),
+    )
+    track = projected(
+        native_origin, IndexGuidanceConfig(activation_sessions=1)
+    ).index_guidance.tracks[0]
+    plan = track.plan
+    period = plan.periods[0]
+    calendar = load_calendar(native.instrument, period.end_session, period.end_session)
+    opened, closed, usable = bar_window(calendar.session(period.end_session), "US", 20)
+    assert plan.activation_deadline == period.end_at < usable
+    late = usable + timedelta(minutes=5)
+
+    source = subsequent(native_origin, plan, [(97, 103, 101)])
+    seed = source.bars[-1]
+    raw = Bar.model_validate(
+        seed.model_dump()
+        | {
+            "start_at": opened,
+            "end_at": closed,
+            "available_at": usable,
+            "observed_at": late,
+        }
+    )
+    adjusted = raw.model_copy(update={"observed_at": usable})
+    source = source.model_copy(
+        update={
+            "bars": (*source.bars[:-1], adjusted),
+            "raw_bars": (*source.raw_bars[:-1], raw),
+            "as_of": late,
+        }
+    )
+    obs, transitions = observe_plan(plan, source)
+    assert obs.state == "TRIGGERED"
+    assert plan.activation_receipt_deadline == late
+    assert obs.activation_at == (late if mode == "LIVE" else usable)
+    assert transitions[-1].effective_at == period.end_at
+    assert settle_index_track(track, source)["observation"]["activation_bar_id"] == raw.bar_id
+
+    skipped = source.model_copy(update={"as_of": usable - timedelta(microseconds=1)})
+    assert observe_plan(plan, skipped)[0].quality == "DATA_PENDING"
+    after = late + timedelta(microseconds=1)
+    delayed = raw.model_copy(
+        update={
+            "observed_at": after,
+            **({"available_at": after} if mode == "FROZEN_DATA_REPLAY" else {}),
+        }
+    )
+    source = source.model_copy(
+        update={"raw_bars": (*source.raw_bars[:-1], delayed), "as_of": after}
+    )
+    expired, _ = observe_plan(plan, source)
+    assert expired.state == "EXPIRED" and expired.activation_at is None
+
+    legacy = type(plan).model_validate(
+        plan.model_dump(
+            exclude={
+                "activation_nominal_available_at",
+                "activation_receipt_deadline",
+            }
+        )
+    )
+    assert "activation_receipt_deadline" not in legacy.model_dump(mode="json")
+    assert observe_plan(legacy, source)[0].state == "EXPIRED"
+
+
+@pytest.mark.parametrize(
+    "symbol,feed,issued,market_close,nominal",
+    [
+        ("SPX", "yahoo-index", "2025-11-27T22:00Z", "2025-11-28T18:00Z", "2025-11-29T05:20Z"),
+        ("000300.SH", "sina-index", "2025-12-01T00:00Z", "2025-12-01T07:00Z", "2025-12-01T07:20Z"),
+    ],
+)
+def test_new_plan_freezes_native_daily_clock_independent_of_exchange_close(
+    origin, symbol, feed, issued, market_close, nominal
+):
+    parsed = datetime.fromisoformat
+    native = origin.prepared.model_copy(update={"instrument": route_symbol(symbol)})
+    brief = origin.brief.model_copy(
+        update={
+            "symbol": symbol,
+            "feed": feed,
+            "as_of": parsed(issued),
+            "outlook": origin.brief.outlook.model_copy(update={"issued_at": parsed(issued)}),
+        }
+    )
+    run = replace(origin, prepared=native, brief=brief)
+    policy = IndexGuidanceConfig(activation_sessions=1, daily_receipt_grace_minutes=7)
+    plan = projected(run, policy).index_guidance.tracks[0].plan
+    assert plan.activation_deadline == parsed(market_close)
+    assert plan.activation_nominal_available_at == parsed(nominal)
+    assert plan.daily_activation_cutoff == parsed(nominal) + timedelta(minutes=7)
 
 
 def test_target_distance_signed_and_competing_event_math():

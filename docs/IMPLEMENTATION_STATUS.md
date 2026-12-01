@@ -42,7 +42,7 @@
 
 ## 验证结果
 
-### 单指数简报与预算对照（0.9.3 候选，未发布）
+### 单指数简报与预算对照（0.9.3 复审前候选，未发布）
 
 源码加入首屏等价折叠和单设置预算对照。首屏保留不同的已确认拐点见证，并优先展示反向备选和已记录的缺证原因。冻结对照明确区分复跑失败、未比较名次和展示投射，不把这些情况算作合格池方向变化。日常入口不自动重复运行搜索，默认搜索设置、预案政策和旧档读回口径不变。
 
@@ -50,11 +50,15 @@
 
 首屏后续增加可核观察条件、情景分组、日周已证父腿解读，以及日线终端的离线预算参考。缓存不改写发行或归档，日用不重跑搜索，不计算综合置信度。缺父位证明时不作日周仲裁。 [边界与缓存用法](reviews/2026-11-29-v092-search-budget-followup.md#预算参考接入日常首屏)
 
-0.9.3 候选以当前源码和测试输入指纹运行了完整的 `not network` 套件，1,797 项全部通过。仓库外安装的本地候选 wheel 报告 `0.9.3`，包内源码与账本指纹一致，依赖检查通过。科创 50、科创 100 的旧实时简报与发行回执均可读取，归档文件不变，冻结预算旁注仍与本次简报分开。 [本地全量账本](../reports/search-usability/v093-candidate-v1/offline-ledger/summary.json) · [安装包复验](../reports/search-usability/v093-candidate-v1/wheel-readback.json)
+复审前的 0.9.3 候选按当时源码和测试输入指纹运行了完整的 `not network` 套件，1,797 项全部通过。仓库外安装的本地候选 wheel 报告 `0.9.3`，包内源码与当时账本指纹一致，依赖检查通过。科创 50、科创 100 的旧实时简报与发行回执均可读取，归档文件不变，冻结预算旁注仍与本次简报分开。 [该候选的全量与安装包验收](reviews/search-usability-implementation.md#093-候选最终验收)
 
-同一候选的中美十个代表冻结格均已复核，其中六格导出并读回简报。仓库外安装包另通过八格单代码仿真和九份简报读回。仍如实报搜索受限、方向未明确及行情缺栏。 [逐项最终验收](reviews/search-usability-implementation.md#093-候选最终验收)
+该历史候选的中美十个代表冻结格均已复核，其中六格导出并读回简报。仓库外安装包另通过八格单代码仿真和九份简报读回。仍如实报搜索受限、方向未明确及行情缺栏。 [该候选的逐项验收](reviews/search-usability-implementation.md#093-候选最终验收)
 
 11 月 30 日三轮定时采集均未通过。北京时间 18:47 的同日补采为科创 50、科创 100 取得合格的双源当日收据，四份原始快照均已读回。此结果只证明补采时的可用性，不证明更早到栏或真实自动回退。默认配置和本地配置均未启用备用源，版本尚未发布。 [双源实收记录](reviews/search-usability-implementation.md#2026-11-30-同日双源补采与-su-v7)
+
+### 0.9.3 候选的全代码复审修复（未发布）
+
+固定基线七批审查及复验已归档。最后十项覆盖周线 LIVE 核销与交易所年末边界、参照和前一判断的发行收据、指数预案政策与完整会话、三角形深度与模型版本、独立前缀以及回放发布。最后十项的 378 项关联离线回归与提交前补跑的 198 项共计 **576 项不同用例通过**。不包含复审前的 1,797 项全量验收。尚未按最终源码重跑全量、验收正式发布工件，或验证本轮自然 LIVE 行情。 [固定基线审查](reviews/ba9d0ae-full-audit/README.md) · [最后十项修复及提交前回执](reviews/ba9d0ae-full-audit/P123-followup-repair.md)
 
 ### 单指数搜索与报告改进（0.9.2）
 
@@ -197,7 +201,7 @@ pip check                             No broken requirements found
 
 完成态目标扩展、第五浪评分修正与 `EXCLUDED_STRUCTURE` 可见性变更不包含按证券代码分支的逻辑。DeepSeek 初版的九组证据保留在 [validation_20261117_ext5.json](validation_20261117_ext5.json)。其中部分样本的业务内容未变，但由于引擎版本参与摘要，所有样本都生成了新的结果 ID；业务内容一致不能等同于结果身份一致。
 
-第五浪扩展的历史证据见 [validation_20261117_ext5_fixed.json](validation_20261117_ext5_fixed.json) 和 [复验记录](reviews/2026-11-17-deepseek-ext5-fixed.md)。评分默认 `ew_score_v2`，可用 `ew_score_v1` 选择旧公式。共享引擎代码标识为 `ew-rules-v5/zigzag-v1/score-v2/subwave-v6/projection-v5/report-v4/search-v2/0.1.0`。增强引擎在此基础上加入 `hierarchical-rules-v3`，版本参与结果和报告身份。 [规则修复复验](reviews/2026-11-20-elliott-rule-conformance.md#修复复验) · [精确边界和多浪级复验](reviews/2026-11-21-wave-engine-followup-repair.md)
+第五浪扩展的历史证据见 [validation_20261117_ext5_fixed.json](validation_20261117_ext5_fixed.json) 和 [复验记录](reviews/2026-11-17-deepseek-ext5-fixed.md)。评分默认 `ew_score_v2`，可用 `ew_score_v1` 选择旧公式。上面的历史验收使用 `projection-v5`。当前候选的共享引擎标识为 `ew-rules-v5/zigzag-v1/score-v2/subwave-v6/projection-v6/report-v4/search-v2/0.1.0`。增强引擎在此基础上加入 `hierarchical-rules-v3`，版本参与结果、报告和运行时模型兼容性。 [规则修复复验](reviews/2026-11-20-elliott-rule-conformance.md#修复复验) · [精确边界和多浪级复验](reviews/2026-11-21-wave-engine-followup-repair.md)
 
 ### 真实路径发现并修正的边界
 
@@ -235,4 +239,4 @@ pip check                             No broken requirements found
   --output reports/snapshot-validation.json
 ```
 
-此命令要求对应本地快照仍在；新下载的行情即使价格相同，也可能因下载时间、修订及因子版本产生新 ID，应使用新命令返回的 ID。脚本保存源代码指纹、配置、输入与结果摘要。原始数据、代码规则、统计结果和实际交易验证属于不同证据层次，本次未进行交易收益验证。
+此命令要求对应本地快照仍在。新下载的行情即使价格相同，也可能因下载时间、修订及因子版本产生新 ID，应使用新命令返回的 ID。脚本保存源代码指纹、配置、输入与结果摘要。`prefix_parity` 用最后三个 K 线格中满足历史长度和可用时间要求的格，逐格将回放输出与独立截断输入的重算结果对照，检查实际最后一根 K 线和业务摘要。不匹配即失败，没有可检查的格时报 `NOT_EXERCISED`。这是冻结输入的因果性检查，不证明历史现场已收到数据，也不验证交易收益。

@@ -6,8 +6,14 @@ import pytest
 
 from elliottwaver.brief import build_brief
 from elliottwaver.config import Settings
+from elliottwaver.data.calendar import load_calendar
 from elliottwaver.data.snapshots import SnapshotStore
-from elliottwaver.evaluation.decisions import evaluate_protocol, read_evaluation_manifest
+from elliottwaver.errors import InputError
+from elliottwaver.evaluation.decisions import (
+    evaluate_protocol,
+    merge_evaluations,
+    read_evaluation_manifest,
+)
 from elliottwaver.evaluation.features import (
     FEATURE_VERSION,
     OUTLOOK_FEATURES,
@@ -179,19 +185,89 @@ def test_freeze_writes_a_digest_identified_candidate(tmp_path, monkeypatch):
     assert candidate["candidate_id"] == candidate_id
 
 
+@pytest.mark.parametrize("legacy_digest", ("CURRENT", "MISSING_END", "PREVIOUS_ENGINE"))
 def test_forward_score_requires_a_presealed_plan_and_matching_live_receipts(
-    bundle, tmp_path, monkeypatch
+    bundle, tmp_path, monkeypatch, legacy_digest
 ):
+    # The synthetic archive was built later than its market dates. A positive
+    # forward case needs explicit simulated receipts inside its actual cutoff.
+    calendar = load_calendar(
+        bundle.instrument, bundle.bars[0].session_date, bundle.bars[-1].session_date
+    )
+    sessions = {
+        session.date: session
+        for session in calendar.sessions
+        if bundle.bars[0].session_date <= session.date <= bundle.bars[-1].session_date
+    }
+    on_time = tuple(
+        bar.model_copy(
+            update={
+                "start_at": sessions[bar.session_date].open_at,
+                "end_at": sessions[bar.session_date].close_at,
+                "available_at": sessions[bar.session_date].close_at,
+                "observed_at": sessions[bar.session_date].close_at,
+            }
+        )
+        for bar in bundle.bars
+        if bar.session_date in sessions
+    )
+    bundle = bundle.model_copy(
+        update={"bars": on_time, "raw_bars": on_time, "sessions": tuple(sessions)}
+    )
     store = SnapshotStore(tmp_path / "cache")
-    market_bar = bundle.bars[-20]
+    market_bar = next(bar for bar in bundle.bars if bar.session_date.isoformat() == "2025-01-03")
     issued_at = market_bar.usable_at + timedelta(minutes=30)
     request = AnalysisRequest(symbol="AAPL", as_of=issued_at, mode="LIVE")
     issued_source = prepare_bundle(request, bundle)
     store.save(issued_source)
     run = build_brief(request, issued_source, Settings(), outlook_issued_at=issued_at)
-    record = run.brief.model_copy(update={"generated_at": issued_at + timedelta(minutes=1)})
     from dataclasses import replace
 
+    def historical_digest(result):
+        old = result.model_copy(
+            update={"last_bar_end_at": None}
+            if legacy_digest == "MISSING_END"
+            else {
+                "engine_version": result.engine_version.replace(
+                    "/projection-v6/", "/projection-v5/"
+                )
+            }
+        )
+        old_hash = digest(
+            old.model_dump(mode="json", exclude={"run_id", "result_digest", "analyzed_at", "mode"})
+        )
+        return old.model_copy(update={"result_digest": old_hash})
+
+    def with_analysis(run, main, weekly, *, old_schema):
+        brief = run.brief.model_copy(
+            update={
+                "issuance_required": None if old_schema else run.brief.issuance_required,
+                "result_digest": main.result_digest,
+                "weekly": run.brief.weekly.model_copy(
+                    update={"result_digest": weekly.result_digest}
+                )
+                if weekly is not None
+                else run.brief.weekly,
+            }
+        )
+        brief = brief.model_copy(
+            update={
+                "brief_digest": digest(
+                    brief.model_dump(mode="json", exclude={"brief_digest", "generated_at"})
+                )
+            }
+        )
+        return replace(run, brief=brief, result=main, weekly_result=weekly)
+
+    recomputed_digest = run.result.result_digest
+    if legacy_digest != "CURRENT":
+        run = with_analysis(
+            run,
+            historical_digest(run.result),
+            historical_digest(run.weekly_result) if run.weekly_result else None,
+            old_schema=legacy_digest == "MISSING_END",
+        )
+    record = run.brief.model_copy(update={"generated_at": issued_at + timedelta(minutes=1)})
     reports = tmp_path / "reports"
     publish_brief(
         replace(run, brief=record), reports, formats=(), clock=lambda: record.generated_at
@@ -221,11 +297,81 @@ def test_forward_score_requires_a_presealed_plan_and_matching_live_receipts(
     }
     path = tmp_path / "protocol.json"
     path.write_text(json.dumps(protocol))
+    if legacy_digest != "CURRENT":
+        altered = run.result.model_copy(update={"warnings": (*run.result.warnings, "DIFFERENT")})
+        altered_run = with_analysis(
+            run,
+            historical_digest(altered),
+            run.weekly_result,
+            old_schema=legacy_digest == "MISSING_END",
+        )
+        changed_root = tmp_path / "changed"
+        publish_brief(
+            replace(
+                altered_run,
+                brief=altered_run.brief.model_copy(update={"generated_at": record.generated_at}),
+            ),
+            changed_root,
+            formats=(),
+            clock=lambda: record.generated_at,
+        )
+        with pytest.raises(InputError, match="Live decision differs"):
+            evaluate_protocol(path, tmp_path / "mismatch", issued_reports=changed_root)
     live = tmp_path / "live"
     replay = tmp_path / "replay"
+    with pytest.raises(InputError, match="requires --live-reports"):
+        evaluate_protocol(path, live)
+    with pytest.raises(InputError, match="No verified live decision reports"):
+        evaluate_protocol(path, live, issued_reports=tmp_path / "missing-receipts")
+    with pytest.raises(InputError, match="not a frozen diagnostic"):
+        evaluate_protocol(path, replay, issued_reports=reports, frozen_diagnostic=True)
+    assert not live.exists() and not replay.exists()
     evaluate_protocol(path, live, issued_reports=reports)
-    evaluate_protocol(path, replay)
+    (evaluated,) = [
+        json.loads(line) for line in (live / "decisions.jsonl").read_text().splitlines()
+    ]
+    assert evaluated["result_digest"] == record.result_digest
+    assert evaluated.get("recomputed_result_digest") == (
+        recomputed_digest if legacy_digest != "CURRENT" else None
+    )
+    diagnostic = evaluate_protocol(path, replay, frozen_diagnostic=True)
     manifest = read_evaluation_manifest(live)
+    assert manifest["evidence"] == {"mode": "VERIFIED_ISSUANCE_RECEIPTS", "matched_receipts": 1}
+    diagnostic_manifest = read_evaluation_manifest(replay)
+    assert diagnostic_manifest["protocol"]["data_status"] == "FROZEN_DIAGNOSTIC"
+    assert diagnostic_manifest["protocol_sha256"] == manifest["protocol_sha256"]
+    assert (
+        diagnostic_manifest["evidence"]
+        == diagnostic["evidence"]
+        == {
+            "mode": "FROZEN_DIAGNOSTIC",
+            "matched_receipts": 0,
+            "requested_data_status": "SEALED_FORWARD_HOLDOUT",
+        }
+    )
+    for dirs, is_diagnostic in (([live, replay], False), ([replay, live], True)):
+        with pytest.raises(InputError, match="Incompatible evaluation evidence mode"):
+            merge_evaluations(path, dirs, tmp_path / "mixed", frozen_diagnostic=is_diagnostic)
+    merged = tmp_path / "merge-diagnostic"
+    assert (
+        merge_evaluations(path, [replay, replay], merged, frozen_diagnostic=True)["evidence"]
+        == (diagnostic["evidence"])
+    )
+    # A legacy artifact remains readable, but a sealed protocol flag is not evidence.
+    from shutil import copytree
+
+    old = copytree(replay, tmp_path / "old-sealed-diagnostic")
+    old_manifest = json.loads((old / "manifest.json").read_text())
+    old_summary = json.loads((old / "summary.json").read_text())
+    old_manifest.pop("evidence")
+    old_manifest["protocol"]["data_status"] = "SEALED_FORWARD_HOLDOUT"
+    old_summary.pop("evidence")
+    (old / "summary.json").write_text(canonical_json(old_summary))
+    old_manifest["files"]["summary.json"] = hashlib.sha256(
+        (old / "summary.json").read_bytes()
+    ).hexdigest()
+    (old / "manifest.json").write_text(canonical_json(old_manifest))
+    assert read_evaluation_manifest(old)["evidence"]["mode"] == "UNATTESTED_LEGACY_FORWARD"
     development_end = decision_day - timedelta(days=8)
     candidate = {
         "schema_version": "1.1",
@@ -247,8 +393,12 @@ def test_forward_score_requires_a_presealed_plan_and_matching_live_receipts(
     model_path = tmp_path / "candidate.json"
     model_path.write_text(json.dumps(candidate))
     output = tmp_path / "forward-score"
-    with pytest.raises(ValueError, match="requires a seal and verified live reports"):
+    with pytest.raises(ValueError, match="not an independent sealed holdout"):
         train_forecasts.score(model_path, replay, output)
+    with pytest.raises(ValueError, match="no verified issuance evidence"):
+        train_forecasts.score(model_path, old, output)
+    with pytest.raises(ValueError, match="requires a seal and verified live reports"):
+        train_forecasts.score(model_path, live, output)
 
     class SealClock(datetime):
         @classmethod
@@ -258,7 +408,7 @@ def test_forward_score_requires_a_presealed_plan_and_matching_live_receipts(
     monkeypatch.setattr(train_forecasts, "datetime", SealClock)
     seal = tmp_path / "seal.json"
     train_forecasts.seal(model_path, path, seal)
-    with pytest.raises(ValueError, match="matching live report"):
+    with pytest.raises(ValueError, match="not an independent sealed holdout"):
         train_forecasts.score(model_path, replay, output, seal_path=seal, issued_reports=reports)
     summary = train_forecasts.score(
         model_path, live, output, seal_path=seal, issued_reports=reports

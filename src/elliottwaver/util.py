@@ -52,7 +52,7 @@ def package_source_digest() -> str:
 
 
 def support_test_inputs_digest(root: Path | None = None) -> str | None:
-    """Fingerprint repository fixtures, test helpers, scripts and pytest configuration."""
+    """Fingerprint fixtures, test helpers, scripts, protocols and pytest configuration."""
     root = root or Path(__file__).resolve().parents[2]
     tests = root / "tests"
     config = root / "pyproject.toml"
@@ -62,8 +62,9 @@ def support_test_inputs_digest(root: Path | None = None) -> str | None:
         config,
         *(path for path in root.glob("config*.yaml") if path.name != "config.local.yaml"),
     ]
-    for directory in (tests, root / "scripts"):
-        if not directory.is_dir():
+    protocols = root / "docs" / "protocols"
+    for directory in (tests, root / "scripts", protocols):
+        if not directory.is_dir() and directory != protocols:
             return None
         files.extend(
             path

@@ -16,6 +16,7 @@ from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.outcomes import outcome_window
 from elliottwaver.label_models import (
+    aligned_review_pairs,
     load_label_model,
     predict_label_probabilities,
     validate_label_identities,
@@ -647,9 +648,7 @@ def _score_split(rows: list[dict], patterns: list[str], protocol_version: str) -
     valid_by_case = {
         case_id: case_rows for case_id, case_rows in valid_by_case.items() if case_rows
     }
-    double_by_case = {
-        case_id: case_rows for case_id, case_rows in valid_by_case.items() if len(case_rows) == 2
-    }
+    double_by_case, same_reviewers = aligned_review_pairs(valid_by_case)
     valid_rows = [row for case_rows in valid_by_case.values() for row in case_rows]
     abstain_count = sum(1 for row in rows if row["abstain"])
     empty_selection = sum(1 for row in valid_rows if not row["selected_patterns"])
@@ -681,7 +680,7 @@ def _score_split(rows: list[dict], patterns: list[str], protocol_version: str) -
             for case_rows in valid_by_case.values()
             if any(pattern in row["selected_patterns"] for row in case_rows)
         )
-        kappa = _kappa(left, right)
+        kappa = _kappa(left, right) if same_reviewers else None
         results[pattern] = {
             "label": LABEL_KIND,
             "cases": len(double_by_case),
@@ -694,8 +693,8 @@ def _score_split(rows: list[dict], patterns: list[str], protocol_version: str) -
             "double_negative": double_negative,
             "discordant_count": len(discordant),
             "discordant_cases": discordant,
-            "positive_rate_left": sum(left) / len(left) if left else None,
-            "positive_rate_right": sum(right) / len(right) if right else None,
+            "positive_rate_left": sum(left) / len(left) if same_reviewers else None,
+            "positive_rate_right": sum(right) / len(right) if same_reviewers else None,
             "annotation_positive_rate": positives / len(valid_rows) if valid_rows else None,
             "case_positive_rate": (case_positive / len(valid_by_case) if valid_by_case else None),
             "raw_agreement": (
@@ -711,11 +710,7 @@ def _score_split(rows: list[dict], patterns: list[str], protocol_version: str) -
         case_id: [row for row in case_rows if row["direction"] in {"UP", "DOWN"}]
         for case_id, case_rows in by_case.items()
     }
-    double_direction = {
-        case_id: case_rows
-        for case_id, case_rows in direction_by_case.items()
-        if len(case_rows) == 2
-    }
+    double_direction, same_direction_reviewers = aligned_review_pairs(direction_by_case)
     direction_left: list[bool] = []
     direction_right: list[bool] = []
     up_up = 0
@@ -732,7 +727,7 @@ def _score_split(rows: list[dict], patterns: list[str], protocol_version: str) -
             down_down += 1
         else:
             direction_discordant.append(case_id)
-    direction_kappa = _kappa(direction_left, direction_right)
+    direction_kappa = _kappa(direction_left, direction_right) if same_direction_reviewers else None
     directions = {
         "counts": dict(Counter(row["direction"] for row in rows)),
         "double_valid_cases": len(double_direction),

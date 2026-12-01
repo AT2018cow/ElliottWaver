@@ -6,13 +6,18 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from itertools import pairwise
 from math import isclose
 
 from elliottwaver.data.calendar import load_calendar
-from elliottwaver.data.periods import has_unverified_ranges, intraday_windows
+from elliottwaver.data.periods import (
+    has_unverified_ranges,
+    intraday_windows,
+    sina_auction_empty,
+    uses_sparse_sina_auction,
+)
 from elliottwaver.data.quality import missing_intervals
 from elliottwaver.engine.degree import relative_degree_witness
 from elliottwaver.engine.hierarchical import (
@@ -244,12 +249,24 @@ def _daily_endpoints(parent: MarketDataBundle, child: MarketDataBundle, *, class
 
 def _intraday_rows(parent: MarketDataBundle, child: MarketDataBundle):
     starts = tuple(bar.start_at for bar in child.bars)
+    sparse = uses_sparse_sina_auction(child.instrument, child.timeframe, child.provenance.feed)
 
     def period_rows(index: int) -> tuple[int, ...]:
         bar = parent.bars[index]
         start = bisect_left(starts, bar.start_at)
         end = bisect_left(starts, bar.end_at)
         rows = child.bars[start:end]
+        if sparse:
+            one = timedelta(minutes=1)
+            duration = (bar.end_at - bar.start_at) // one
+            expected = tuple(
+                (opened, opened + one)
+                for offset in range(duration)
+                if not sina_auction_empty(opened := bar.start_at + offset * one)
+            )
+            if not expected or tuple((b.start_at, b.end_at) for b in rows) != expected:
+                return ()
+            return tuple(range(start, end))
         if (
             not rows
             or rows[0].start_at != bar.start_at

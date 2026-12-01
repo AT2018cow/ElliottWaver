@@ -388,5 +388,5 @@ def test_normal_brief_keeps_its_primary_w1_and_adds_the_proved_leading_alternati
         BriefCard.model_validate(data)
     data = card.model_dump(mode="json")
     data["structure"]["leading_wave2_evidence"]["wave2"]["nodes"][0]["child_links"].pop()
-    with pytest.raises(ValidationError, match="same proved impulse prefix"):
+    with pytest.raises(ValidationError, match="Verified wave depth does not match linked leg"):
         BriefCard.model_validate(data)

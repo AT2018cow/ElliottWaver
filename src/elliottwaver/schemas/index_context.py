@@ -414,6 +414,9 @@ class IndexContext(Contract):
     dataset_status: str | None = None
     trend: IndexTrend | None = None
     reference: IndexReference | None = None
+    reference_evidence_as_of: AwareDatetime | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     breadth: IndexBreadth | None = None
     events: tuple[EventWindow, ...] = ()
     intraday: IndexIntraday | None = None

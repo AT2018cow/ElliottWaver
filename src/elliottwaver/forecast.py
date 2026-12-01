@@ -45,7 +45,10 @@ def _horizon_unit(event_id: str) -> str:
 
 
 def _finite(values) -> bool:
-    return all(math.isfinite(float(value)) for value in values)
+    try:
+        return all(type(value) in (int, float) and math.isfinite(value) for value in values)
+    except OverflowError:
+        return False
 
 
 def _validate_bins(support, classes, event_id, *, release=None) -> None:
@@ -111,11 +114,11 @@ def validate_model(model: dict, *, operational: bool = False) -> dict:
         elif scope.get("outlook_slot") not in {"PRIMARY", "ALTERNATE_1", "ALTERNATE_2"}:
             raise ValueError("MODEL_INVALID: new outlook model requires a card outlook_slot")
     release = model.get("release")
+    if operational and model.get("operational_allowed") is False:
+        raise ValueError("MODEL_INVALID: retrospective score is not operational")
     if operational and any(
         entry.get("status") == "APPROVED" for entry in models.values() if isinstance(entry, dict)
     ):
-        if model.get("operational_allowed") is False:
-            raise ValueError("MODEL_INVALID: retrospective score is not operational")
         scope = model.get("scope") or {}
         if (
             model.get("feature_version") not in SUPPORTED_FEATURE_VERSIONS

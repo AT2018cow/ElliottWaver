@@ -7,7 +7,12 @@ from zoneinfo import ZoneInfo
 
 from elliottwaver.data.adjustment import adjust_from_issuance, adjust_to_basis
 from elliottwaver.data.calendar import load_calendar
-from elliottwaver.data.periods import intraday_windows
+from elliottwaver.data.periods import (
+    available_pairs,
+    bar_available,
+    covers_daily_session,
+    intraday_windows,
+)
 from elliottwaver.data.resample import weekly_bars
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import EventSpec, condition_hit
@@ -123,7 +128,9 @@ def outcome_window(
     horizon: int,
     *,
     issuance_factors: tuple[FactorPoint, ...] | None = None,
-    outcome_as_of: date | None = None,
+    outcome_as_of: date | datetime | None = None,
+    require_actual_receipt: bool = False,
+    received_by: datetime | None = None,
     issuance_dates: tuple[date, ...] = (),
     price_scale: float = 1.0,
 ) -> OutcomeWindow:
@@ -134,19 +141,54 @@ def outcome_window(
         if proposed[: len(issuance_dates)] != issuance_dates:
             raise DataError("SETTLEMENT_CALENDAR_MISMATCH")
         dates = proposed
-    observed = (
-        bundle.raw_daily_context[-1].session_date
-        if weekly and bundle.raw_daily_context
-        else bundle.bars[-1].session_date
-    )
+    bars, raw = bundle.bars, bundle.raw_bars
+    daily, raw_daily = bundle.daily_context, bundle.raw_daily_context
     if outcome_as_of is not None:
-        observed = min(observed, outcome_as_of)
+        through = None
+        if isinstance(outcome_as_of, datetime):
+            cutoff = outcome_as_of
+        else:
+            through = outcome_as_of
+            cutoff = datetime.combine(through, time.max, ZoneInfo(bundle.instrument.timezone))
+
+        def visible(analysis, original):
+            pairs = available_pairs(
+                analysis,
+                original,
+                min(cutoff, bundle.as_of),
+                through=through,
+                observed_by=(received_by or cutoff) if require_actual_receipt else None,
+            )
+            scoped = []
+            for bar, raw_bar in pairs:
+                ready = bar_available(bar, raw_bar, require_actual_receipt)
+                scoped.append(
+                    tuple(
+                        row.model_copy(update={"available_at": ready})
+                        if ready > row.usable_at
+                        else row
+                        for row in (bar, raw_bar)
+                    )
+                )
+            return tuple(scoped)
+
+        pairs = visible(bars, raw)
+        bars, raw = zip(*pairs, strict=True) if pairs else ((), ())
+        if weekly and raw_daily:
+            context = visible(daily, raw_daily)
+            daily, raw_daily = zip(*context, strict=True) if context else ((), ())
+            # A weekly high/low is not observable through an incomplete set of daily bars.
+            complete = {bar.session_date for bar in weekly_bars(raw_daily, bundle.sessions)}
+            bars = tuple(bar for bar in bars if bar.session_date in complete)
+            raw = tuple(bar for bar in raw if bar.session_date in complete)
+    observed_series = raw_daily if weekly and raw_daily else bars
+    observed = observed_series[-1].session_date if observed_series else decision
     if not dates:
         return OutcomeWindow((), (), observed)
 
-    daily = ()
+    raw_for_range = raw
     if bundle.provenance.adjustment == "basis_date_qfq":
-        raw = bundle.raw_daily_context if weekly else bundle.raw_bars
+        raw = raw_daily if weekly else raw
         future = tuple(
             bar for bar in raw if decision < bar.session_date <= min(dates[-1], observed)
         )
@@ -159,10 +201,8 @@ def outcome_window(
             adjusted = ()
         bars = weekly_bars(adjusted, bundle.sessions) if weekly else adjusted
         daily = adjusted if weekly else ()
-    else:
-        bars = bundle.bars
         if weekly:
-            daily = bundle.daily_context
+            raw_for_range = weekly_bars(future, bundle.sessions)
 
     def relevant(series):
         by_date = {}
@@ -185,11 +225,18 @@ def outcome_window(
 
     by_date = relevant(bars)
     closing = relevant(daily)
+    raw_ranges = {bar.session_date: bar.range_source for bar in raw_for_range}
     return OutcomeWindow(
         dates,
         tuple(by_date.get(day) for day in dates),
         observed,
         tuple(closing.get(day) or by_date.get(day) for day in dates) if weekly else (),
+        unverified_range_indices=frozenset(
+            i
+            for i, day in enumerate(dates)
+            if (bar := by_date.get(day)) is not None
+            and (bar.range_source != "OHLC" or raw_ranges.get(day) != "OHLC")
+        ),
     )
 
 
@@ -223,14 +270,15 @@ def outlook_window(
     analyzed_daily = bundle.daily_context if weekly else bundle.bars
     raw_daily = bundle.raw_daily_context if weekly else bundle.raw_bars
     daily = raw_daily if qfq else analyzed_daily
+    paired_clock = audit_conditions or require_actual_receipt or outcome_as_of is not None
     daily_pairs = (
         {bar.session_date: (bar, raw) for bar, raw in zip(analyzed_daily, raw_daily, strict=True)}
-        if audit_conditions or require_actual_receipt
+        if paired_clock
         else {}
     )
 
     def available(bar: Bar, pair: tuple[Bar, Bar] | None = None) -> datetime | None:
-        if not (audit_conditions or require_actual_receipt):
+        if not paired_clock:
             return bar.usable_at if bar.is_final and bar.usable_at <= cutoff else None
         pair = pair or daily_pairs.get(bar.session_date)
         if pair is None or not all(row.is_final for row in pair):
@@ -254,10 +302,30 @@ def outlook_window(
     )
     observed = max(observed_dates, default=decision)
     expected = {day for period in selected for day in period.sessions}
+    coverage = {p.end_session: (p.start_at, p.end_at) for p in selected} if not weekly else {}
+    if weekly and expected:
+        try:
+            calendar = load_calendar(bundle.instrument, min(expected), max(expected))
+        except DataError:
+            pass
+        else:
+            coverage = {
+                session.date: (session.open_at, session.close_at)
+                for session in calendar.sessions
+                if session.date in expected
+            }
+    physical_pairs = {
+        bar.session_date: (bar, raw)
+        for bar, raw in zip(analyzed_daily, raw_daily, strict=True)
+        if bar.session_date in expected
+    }
     eligible = tuple(
         bar.model_copy(update={"available_at": ready}) if ready > bar.usable_at else bar
         for bar in daily
-        if bar.session_date in expected and (ready := available(bar)) is not None
+        if (bounds := coverage.get(bar.session_date)) is not None
+        and (pair := physical_pairs.get(bar.session_date)) is not None
+        and covers_daily_session(*pair, bundle, bar.session_date, *bounds)
+        and (ready := available(bar)) is not None
     )
     if qfq and eligible:
         factors = bundle.factors
@@ -353,6 +421,93 @@ def outlook_window(
         else frozenset(),
         source_bar_ids=tuple(source_ids) if audit_conditions else (),
         unverified_range_indices=frozenset(unverified_ranges),
+    )
+
+
+def live_legacy_window(
+    bundle: MarketDataBundle,
+    decision: date,
+    horizon: int,
+    *,
+    readable_at: datetime | None,
+    issuance_dates: tuple[date, ...] = (),
+    outcome_as_of: date | datetime | None = None,
+    issuance_factors: tuple[FactorPoint, ...] | None = None,
+    price_scale: float = 1.0,
+) -> OutcomeWindow:
+    """Keep the issued event schedule, but require LIVE evidence for its full sessions."""
+    dates = issuance_dates[:horizon]
+    if bundle.timeframe not in {"1d", "1w"} or readable_at is None:
+        return OutcomeWindow(dates, (None,) * len(dates), decision)
+    weekly = bundle.timeframe == "1w"
+    try:
+        calendar = load_calendar(
+            bundle.instrument,
+            decision,
+            dates[-1]
+            if len(dates) == horizon
+            else max(
+                dates[-1] if dates else decision,
+                decision + timedelta(days=horizon * (9 if weekly else 3)),
+            ),
+            clip_to_coverage=True,
+        )
+    except DataError:
+        return OutcomeWindow(
+            dates, (None,) * len(dates), decision, calendar_mismatches=frozenset(dates)
+        )
+    following = tuple(session for session in calendar.sessions if session.date > decision)
+    if weekly:
+        grouped = {}
+        for session in following:
+            week = session.date.isocalendar()[:2]
+            friday = session.date + timedelta(days=4 - session.date.weekday())
+            if week != decision.isocalendar()[:2] and friday <= calendar.verified_through:
+                grouped.setdefault(week, []).append(session)
+        members = tuple(grouped.values())[:horizon]
+    else:
+        members = tuple((session,) for session in following[:horizon])
+    official = {
+        group[-1].date: OutlookPeriod(
+            start_at=group[0].open_at,
+            end_at=group[-1].close_at,
+            end_session=group[-1].date,
+            sessions=tuple(session.date for session in group),
+        )
+        for group in members
+    }
+    ordered = tuple(official)
+    dates = (*dates, *ordered[len(dates) :])
+    mismatches = frozenset(
+        day for index, day in enumerate(dates) if index >= len(ordered) or ordered[index] != day
+    )
+    elapsed = frozenset(
+        day for day in dates if day in official and official[day].start_at < readable_at
+    )
+    # Do not shift an issued legacy horizon when publication missed its start.
+    selected = tuple(official[day] for day in dates if day not in mismatches) if not elapsed else ()
+    checked = outlook_window(
+        bundle,
+        decision,
+        selected,
+        horizon,
+        issuance_factors=issuance_factors,
+        outcome_as_of=outcome_as_of,
+        require_actual_receipt=True,
+        audit_conditions=True,
+        price_scale=price_scale,
+    )
+    by_day = dict(zip(checked.dates, checked.bars, strict=True))
+    unverified = {checked.dates[index] for index in checked.unverified_range_indices}
+    return OutcomeWindow(
+        dates=dates,
+        bars=tuple(by_day.get(day) for day in dates),
+        observed_through=max(checked.observed_through, *elapsed)
+        if elapsed
+        else checked.observed_through,
+        calendar_mismatches=mismatches | checked.calendar_mismatches,
+        price_basis_unverified=checked.price_basis_unverified,
+        unverified_range_indices=frozenset(i for i, day in enumerate(dates) if day in unverified),
     )
 
 
@@ -517,9 +672,16 @@ def first_touch(
     confirmations = [c for c in scenario.conditions if c.kind == "CONFIRMATION"]
     if not invalidations or not (confirmations if confirmation else scenario.target_zones):
         return Outcome("UNDEFINED_EVENT")
-    for day, bar in zip(window.dates[:horizon], window.bars[:horizon], strict=True):
+    for index, (day, bar) in enumerate(
+        zip(window.dates[:horizon], window.bars[:horizon], strict=True)
+    ):
         if bar is None:
             return window.missing(day)
+        uses_wicks = not confirmation or any(
+            c.side != "CLOSE" for c in (*invalidations, *confirmations)
+        )
+        if uses_wicks and not _verified_range(window, index, bar):
+            return Outcome("INCOMPLETE_DATA", day)
         invalidated = any(condition_hit(condition, bar) for condition in invalidations)
         if confirmation:
             hit = any(condition_hit(condition, bar) for condition in confirmations)

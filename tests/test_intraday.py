@@ -17,8 +17,9 @@ from elliottwaver.config import Settings
 from elliottwaver.data.adjustment import adjust_to_basis
 from elliottwaver.data.calendar import bar_window, load_calendar
 from elliottwaver.data.demo import demo_bundle
-from elliottwaver.data.periods import intraday_windows, resample_bundle
+from elliottwaver.data.periods import available_pairs, intraday_windows, resample_bundle
 from elliottwaver.data.quality import missing_sessions
+from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.engine.hierarchical import IntervalMatch
 from elliottwaver.engine.intraday_link import link_intraday_timeframes
@@ -504,6 +505,70 @@ def test_intraday_replay_uses_only_bars_available_at_each_prefix():
         assert result.timeframe == "5m"
         assert result.as_of in usable
     assert results[0].as_of < results[-1].as_of
+
+
+def test_derived_daily_bar_preserves_both_clocks_on_a_short_session():
+    day = date(2024, 7, 3)
+    instrument = route_symbol("AAPL")
+    market = load_calendar(instrument, day, day).session(day)
+    windows = tuple(intraday_windows(market, 60))
+    early = market.close_at + timedelta(minutes=2)
+    raw_usable = market.close_at + timedelta(minutes=5)
+    late = market.close_at + timedelta(minutes=8)
+    adjusted = tuple(
+        Bar(
+            start_at=start,
+            end_at=end,
+            session_date=day,
+            open=100,
+            high=101,
+            low=99,
+            close=100,
+            volume=1,
+            available_at=end,
+            observed_at=early,
+        )
+        for start, end in windows
+    )
+    raw = (
+        *adjusted[:-1],
+        adjusted[-1].model_copy(update={"available_at": raw_usable, "observed_at": late}),
+    )
+    base = demo_bundle("AAPL", timeframe="60m")
+    bundle = base.model_copy(
+        update={
+            "bars": adjusted,
+            "raw_bars": raw,
+            "sessions": (day,),
+            "as_of": late,
+            "expected_bar_starts": tuple(s for s, _ in windows),
+        }
+    )
+    daily = resample_bundle(bundle, "1d")
+    assert daily.bars[0].observed_at == early
+    assert daily.raw_bars[0].usable_at == raw_usable
+    assert daily.raw_bars[0].observed_at == late
+    assert not available_pairs(daily.bars, daily.raw_bars, late, observed_by=raw_usable)
+    assert len(available_pairs(daily.bars, daily.raw_bars, late, observed_by=late)) == 1
+    with pytest.raises(DataError, match="no 1d bars"):
+        resample_bundle(bundle, "1d", as_of=early)
+
+
+def test_replay_pins_two_simultaneously_usable_slots_to_separate_prefixes():
+    bundle = demo_bundle("AAPL", timeframe="15m")
+    penultimate, last = bundle.bars[-2:]
+    raw = (
+        *bundle.raw_bars[:-2],
+        bundle.raw_bars[-2].model_copy(update={"available_at": last.usable_at}),
+        bundle.raw_bars[-1],
+    )
+    bundle = bundle.model_copy(update={"raw_bars": raw})
+    day = last.session_date
+    results = list(replay(bundle, AnalysisService(), start=day, end=day))
+    assert results[-2].as_of == results[-1].as_of == last.usable_at
+    assert results[-2].input_snapshot_id != results[-1].input_snapshot_id
+    assert results[-2].latest_raw_close == penultimate.close
+    assert results[-1].latest_raw_close == last.close
 
 
 def _condition(kind, side, op, price):

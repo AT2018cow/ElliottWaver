@@ -54,26 +54,43 @@ def select_anchor_details(
             earliest,
             next((i for i, b in enumerate(bars) if b.session_date >= request.start), len(bars) - 1),
         )
+    background_raw = ()
     if bundle.timeframe == "1d":
         background = weekly_bars(bars, bundle.sessions)
+        background_raw = weekly_bars(bundle.raw_bars, bundle.sessions)
     elif bundle.timeframe == "1w":
         background = weekly_bars(bundle.daily_context, bundle.sessions, monthly=True)
+        background_raw = weekly_bars(bundle.raw_daily_context, bundle.sessions, monthly=True)
     elif bundle.timeframe.endswith("m"):
         background = bundle.auxiliary or bundle.daily_context
+        background_raw = bundle.auxiliary or bundle.raw_daily_context
     else:
         background = bundle.daily_context
+        background_raw = bundle.raw_daily_context
     from elliottwaver.timeframes import BACKGROUND_TIMEFRAMES
 
     background_label = BACKGROUND_TIMEFRAMES.get(
         bundle.timeframe, {"1w": "1mo"}.get(bundle.timeframe, "1d")
     )
     eligible: dict[str, list[BriefAnchor]] = {"LOW": [], "HIGH": []}
+    live = request.evidence_as_of is not None
+    if live:
+        from elliottwaver.data.periods import available_pairs
+
+        pairs = available_pairs(
+            background, background_raw, request.as_of, observed_by=request.evidence_as_of
+        )
+        background, background_raw = zip(*pairs, strict=True) if pairs else ((), ())
     if len(background) >= 15:
         zz = extract(
-            background, calculate(background).atr, config.macro_scale, bundle.instrument.tick_size
+            background,
+            calculate(background).atr,
+            config.macro_scale,
+            bundle.instrument.tick_size,
+            receipt_bars=background_raw if live else None,
         )
         for pivot in zz.confirmed:
-            if pivot.confirmed_at is None or pivot.confirmed_at > request.as_of:
+            if pivot.confirmed_at is None or pivot.confirmed_at > request.knowledge_cutoff:
                 continue
             week = background[pivot.index]
             group = [b for b in bars if b.start_at < week.end_at and b.end_at > week.start_at]

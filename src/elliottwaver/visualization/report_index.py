@@ -1,7 +1,6 @@
 """Stable browser entry points for immutable report directories."""
 
 import fcntl
-import hashlib
 import html
 import json
 from dataclasses import dataclass
@@ -157,9 +156,22 @@ def _verified_link(entry: ReportLink, symbol: str) -> bool:
             and brief.last_bar_end_at == entry.bar_end
             and brief.as_of == entry.as_of
         )
+    from elliottwaver.visualization.report_formatter import read_analysis_archive
+
     try:
-        return hashlib.sha256(entry.file.read_bytes()).hexdigest() == entry.checksum
-    except OSError:
+        result, bar_end = read_analysis_archive(entry.file.parent)
+        return (
+            result.instrument.canonical_symbol == symbol
+            and result.result_digest == entry.business_id
+            and result.mode == entry.mode
+            and result.timeframe == entry.timeframe
+            and result.feed == entry.feed
+            and result.status == entry.status
+            and result.market_asof == entry.market_asof
+            and result.as_of == entry.as_of
+            and bar_end == entry.bar_end
+        )
+    except DataError:
         return False
 
 

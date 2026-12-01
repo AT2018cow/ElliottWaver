@@ -27,6 +27,7 @@ from elliottwaver.evaluation.outcomes import (
     evaluate_outlook_event,
     first_touch,
     intraday_outlook_window,
+    live_legacy_window,
     outcome_window,
     outlook_window,
 )
@@ -194,7 +195,14 @@ class SettlementStore:
             }
             if "evidence" not in revision_columns:
                 db.execute("ALTER TABLE settlement_revisions ADD COLUMN evidence TEXT")
-            for column in ("bar_id", "trigger_start_at", "trigger_end_at", "condition_audit"):
+            for column in (
+                "bar_id",
+                "trigger_start_at",
+                "trigger_end_at",
+                "condition_audit",
+                "source_fetched_at",
+                "source_as_of",
+            ):
                 if column not in revision_columns:
                     db.execute(f"ALTER TABLE settlement_revisions ADD COLUMN {column} TEXT")
             db.execute(
@@ -364,6 +372,29 @@ class SettlementStore:
                     return False
                 if latest["status"] == "SETTLED" and observation["status"] != "SETTLED":
                     return False
+                if latest["settlement_snapshot_id"] != observation["settlement_snapshot_id"]:
+                    old_version = (latest["source_fetched_at"], latest["source_as_of"])
+                    new_version = (observation["source_fetched_at"], observation["source_as_of"])
+                    if all(old_version):
+                        if new_version < old_version or (
+                            new_version == old_version
+                            and not (
+                                latest["status"] != "SETTLED" and observation["status"] == "SETTLED"
+                            )
+                        ):
+                            return False
+                    else:
+                        # Legacy ledgers lack version clocks. Recover them from
+                        # the immutable input, or reject an unprovable replacement.
+                        try:
+                            old = SnapshotStore(self.root).load(latest["settlement_snapshot_id"])
+                        except DataError:
+                            return False
+                        if new_version <= (
+                            old.provenance.fetched_at.astimezone(UTC).isoformat(),
+                            old.as_of.astimezone(UTC).isoformat(),
+                        ):
+                            return False
                 if latest["condition_audit"] and observation["condition_audit"]:
 
                     def last_observed(audit):
@@ -393,8 +424,9 @@ class SettlementStore:
                 (brief_digest, event_id, scope, revision, status, outcome, session,
                  value, settlement_snapshot_id, settlement_input_snapshot_id,
                  price_coordinate_id, evidence, source_hash, settled_at, is_initial,
-                 supersedes_revision, bar_id, trigger_start_at, trigger_end_at, condition_audit)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 supersedes_revision, bar_id, trigger_start_at, trigger_end_at, condition_audit,
+                 source_fetched_at, source_as_of)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     *key,
@@ -415,6 +447,8 @@ class SettlementStore:
                     observation["trigger_start_at"],
                     observation["trigger_end_at"],
                     observation["condition_audit"],
+                    observation["source_fetched_at"],
+                    observation["source_as_of"],
                 ),
             )
             db.execute(
@@ -432,6 +466,7 @@ class SettlementStore:
         self, brief: Brief, report_path: Path, source_bundle: MarketDataBundle
     ) -> list[dict]:
         brief, result = read_brief_report(Path(report_path), expected_digest=brief.brief_digest)
+        readable_at = read_issuance(Path(report_path), brief) if brief.mode == "LIVE" else None
         if (
             source_bundle.instrument.canonical_symbol != brief.symbol
             or source_bundle.provenance.feed != brief.feed
@@ -439,6 +474,8 @@ class SettlementStore:
         ):
             raise DataError("SETTLEMENT_SOURCE_MISMATCH")
         settlement_snapshot_id = source_bundle.snapshot_id
+        source_as_of = source_bundle.as_of.astimezone(UTC).isoformat()
+        source_fetched_at = source_bundle.provenance.fetched_at.astimezone(UTC).isoformat()
         if brief.timeframe == "1w" and source_bundle.timeframe == "1d":
             source_bundle = as_weekly(source_bundle)
         if source_bundle.timeframe != brief.timeframe:
@@ -500,6 +537,7 @@ class SettlementStore:
         outlook = brief.outlook
         cases = {case.scenario_id: case for case in outlook.cases} if outlook else {}
         received_by = datetime.now(UTC)
+        legacy_windows: dict[int, OutcomeWindow] = {}
         for event_id, scope, horizon, _unit in event_specs(brief):
             outlook_event = event_id.startswith(("ADVANCE_FIRST_", "OUTLOOK_TARGET_FIRST_"))
             case = cases.get(scope) if outlook_event else None
@@ -547,6 +585,19 @@ class SettlementStore:
                             require_actual_receipt=require_receipt,
                             audit_conditions=typed,
                         )
+                elif brief.mode == "LIVE":
+                    if horizon not in legacy_windows:
+                        legacy_windows[horizon] = live_legacy_window(
+                            source_bundle,
+                            brief.market_asof,
+                            horizon,
+                            readable_at=readable_at,
+                            issuance_factors=issuance_factors,
+                            issuance_dates=brief.outcome_dates,
+                            outcome_as_of=received_by,
+                            price_scale=price_scale,
+                        )
+                    window = legacy_windows[horizon]
                 else:
                     window = outcome_window(
                         source_bundle,
@@ -594,6 +645,8 @@ class SettlementStore:
                 "session": outcome.session.isoformat() if outcome.session else None,
                 "value": outcome.value,
                 "settlement_snapshot_id": settlement_snapshot_id,
+                "source_as_of": source_as_of,
+                "source_fetched_at": source_fetched_at,
                 "settlement_input_snapshot_id": source_bundle.snapshot_id,
                 "price_coordinate_id": brief.price_coordinate_id,
                 "evidence": (canonical_json(list(outcome.evidence)) if outcome.evidence else None),

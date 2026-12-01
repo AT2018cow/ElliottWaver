@@ -1,13 +1,15 @@
 """Markdown and atomic report publication from the canonical JSON result."""
 
+import fcntl
 import hashlib
 import json
 import os
 import shutil
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
-from elliottwaver.errors import ExportError
+from elliottwaver.errors import DataError, ExportError
 from elliottwaver.schemas.market import MarketDataBundle
 from elliottwaver.schemas.wave import AnalysisResult
 from elliottwaver.util import atomic_write, canonical_json, digest
@@ -236,6 +238,107 @@ def markdown_report(result: AnalysisResult) -> str:
     return "\n".join(lines)
 
 
+def read_analysis_archive(directory: Path) -> tuple[AnalysisResult, datetime]:
+    """Validate the catalog against the archived business result before using it."""
+    try:
+        manifest = json.loads((directory / "manifest.json").read_bytes())
+        files = manifest["files"]
+        allowed = {"analysis.json", "report.md", "chart.html", "chart.png"}
+        if (
+            manifest["schema_version"] != "1.0"
+            or not {"analysis.json"} <= set(files) <= allowed
+            or {path.name for path in directory.iterdir()} != {*files, "manifest.json"}
+        ):
+            raise ValueError("analysis archive inventory mismatch")
+        payload = {}
+        for filename, checksum in files.items():
+            content = (directory / filename).read_bytes()
+            if hashlib.sha256(content).hexdigest() != checksum:
+                raise ValueError("analysis archive checksum mismatch")
+            if filename == "analysis.json":
+                payload = json.loads(content)
+        result = AnalysisResult.model_validate(payload)
+        actual = digest(
+            {
+                key: value
+                for key, value in payload.items()
+                if key not in {"run_id", "result_digest", "analyzed_at", "mode"}
+            }
+        )
+        info = manifest["catalog"]
+        bar_end = datetime.fromisoformat(info["bar_end"])
+        expected_end = result.last_bar_end_at or (
+            result.observation_scope.end_at if result.observation_scope else None
+        )
+        if (
+            actual != result.result_digest
+            or actual != manifest["result_digest"]
+            or manifest["input_snapshot_id"] != result.input_snapshot_id
+            or bar_end.utcoffset() is None
+            or bar_end > result.as_of
+            or (expected_end is not None and bar_end != expected_end)
+            or canonical_json(info)
+            != canonical_json(
+                catalog_metadata(
+                    timeframe=result.timeframe,
+                    feed=result.feed,
+                    mode=result.mode,
+                    status=result.status,
+                    market_asof=result.market_asof,
+                    bar_end=bar_end,
+                    as_of=result.as_of,
+                )
+            )
+        ):
+            raise ValueError("analysis catalog or result identity mismatch")
+        return result, bar_end
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise DataError(f"ANALYSIS_REPORT_INVALID: {exc}") from exc
+
+
+def _update_analysis_pointer(
+    parent: Path, destination: Path, result: AnalysisResult, bar_end: datetime
+) -> None:
+    suffix = "" if result.mode == "LIVE" else f"_{result.mode.lower()}"
+    pointer = (
+        parent / f"latest_{result.timeframe}_{result.config_hash[:12]}_{result.feed}{suffix}.json"
+    )
+    with (parent / ".latest.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            old = json.loads(pointer.read_bytes())
+            if not isinstance(old["path"], str) or Path(old["path"]).name != old["path"]:
+                raise ValueError("invalid previous pointer path")
+            prior, prior_end = read_analysis_archive(parent / old["path"])
+            if (
+                old["result_digest"] == prior.result_digest
+                and prior.mode == result.mode
+                and prior.instrument.canonical_symbol == result.instrument.canonical_symbol
+                and prior.timeframe == result.timeframe
+                and prior.feed == result.feed
+                and prior.config_hash == result.config_hash
+                and (prior_end, prior.as_of, prior.evidence_as_of or prior.as_of)
+                >= (bar_end, result.as_of, result.evidence_as_of or result.as_of)
+            ):
+                return
+        except (OSError, KeyError, TypeError, ValueError, DataError):
+            pass
+        atomic_write(
+            pointer,
+            canonical_json(
+                {
+                    "schema_version": "1.1",
+                    "market_asof": result.market_asof,
+                    "bar_end": bar_end,
+                    "as_of": result.as_of,
+                    "mode": result.mode,
+                    "result_digest": result.result_digest,
+                    "path": destination.name,
+                }
+            ),
+        )
+
+
 def publish_report(
     result: AnalysisResult,
     bundle: MarketDataBundle,
@@ -308,37 +411,16 @@ def publish_report(
                     or hashlib.sha256((destination / filename).read_bytes()).hexdigest() != checksum
                 ):
                     raise ExportError("Existing report failed integrity verification")
-            recorded = AnalysisResult.model_validate_json(
-                (destination / "analysis.json").read_text()
-            )
-            actual_digest = digest(
-                recorded.model_dump(
-                    mode="json", exclude={"run_id", "result_digest", "analyzed_at", "mode"}
-                )
-            )
-            if actual_digest != result.result_digest or recorded.mode != result.mode:
+            recorded, _ = read_analysis_archive(destination)
+            if recorded.result_digest != result.result_digest or recorded.mode != result.mode:
                 raise ExportError(
                     "Existing report contents do not match its declared result identity"
                 )
         else:
             os.replace(staging, destination)
         if result.status in {"OK", "UNCLEAR", "SEARCH_LIMITED"}:
-            pointer = (
-                parent / f"latest_{result.timeframe}_{result.config_hash[:12]}_{result.feed}.json"
-            )
-            previous = json.loads(pointer.read_text()) if pointer.exists() else {}
-            if previous.get("market_asof", "") <= str(result.market_asof):
-                atomic_write(
-                    pointer,
-                    canonical_json(
-                        {
-                            "schema_version": "1.0",
-                            "market_asof": result.market_asof,
-                            "result_digest": result.result_digest,
-                            "path": str(destination.relative_to(parent)),
-                        }
-                    ),
-                )
+            checked, bar_end = read_analysis_archive(destination)
+            _update_analysis_pointer(parent, destination, checked, bar_end)
         return destination
     except ExportError:
         raise

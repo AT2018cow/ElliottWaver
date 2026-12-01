@@ -19,6 +19,37 @@ def bar_available(bar: Bar, raw: Bar, live: bool) -> datetime:
     return max(nominal, raw.observed_at, bar.observed_at) if live else nominal
 
 
+def coherent_bar_prices(bar: Bar, raw: Bar, adjustment: str) -> bool:
+    """A series declaring no price adjustment must agree with its raw witness."""
+    return adjustment not in {"none", "synthetic_no_actions"} or (
+        bar.open,
+        bar.high,
+        bar.low,
+        bar.close,
+    ) == (raw.open, raw.high, raw.low, raw.close)
+
+
+def covers_daily_session(
+    bar: Bar,
+    raw: Bar,
+    bundle: MarketDataBundle,
+    session_date: date,
+    opened: datetime,
+    closed: datetime,
+) -> bool:
+    windows = {(opened, closed)}
+    if bundle.instrument.market == "US" and (
+        bundle.provenance.provider in {"alpaca", "synthetic_demo", "synthetic_fixture"}
+        or bundle.provenance.feed in {"yahoo", "yahoo-index", "massive-index"}
+    ):
+        native_start, native_end, _ = bar_window(Session(session_date, opened, closed), "US", 0)
+        windows.add((native_start, native_end))
+    return all(
+        row.is_final and row.session_date == session_date and (row.start_at, row.end_at) in windows
+        for row in (bar, raw)
+    )
+
+
 def has_unverified_ranges(bundle: MarketDataBundle, as_of: datetime, *, live: bool) -> bool:
     return any(
         (bar.range_source != "OHLC" or raw.range_source != "OHLC")
@@ -300,64 +331,46 @@ def resample_bundle(
             raise DataError("Daily background requires intraday source bars")
         bars = []
         raw = []
+        by_session = {}
+        for pair in available_pairs(bundle.bars, bundle.raw_bars, cutoff):
+            by_session.setdefault(pair[0].session_date, []).append(pair)
+
+        def daily_row(group, session):
+            return Bar(
+                start_at=session.open_at,
+                end_at=session.close_at,
+                available_at=max(bar.usable_at for bar in group),
+                observed_at=max(bar.observed_at for bar in group),
+                session_date=session.date,
+                open=group[0].open,
+                close=group[-1].close,
+                high=max(bar.high for bar in group),
+                low=min(bar.low for bar in group),
+                range_source=aggregate_range_source(group),
+                volume=sum(bar.volume for bar in group)
+                if all(bar.volume is not None for bar in group)
+                else None,
+                amount=sum(bar.amount for bar in group)
+                if all(bar.amount is not None for bar in group)
+                else None,
+                source_revision=digest([bar.bar_id for bar in group]),
+            )
+
         for session in calendar.sessions:
             windows = tuple(
                 intraday_windows(session, source_duration, auction_sparse=auction_sparse)
             )
-            group = [
-                bar
-                for bar in bundle.bars
-                if bar.session_date == session.date and bar.usable_at <= cutoff
-            ]
-            raw_group = [
-                bar
-                for bar in bundle.raw_bars
-                if bar.session_date == session.date and bar.usable_at <= cutoff
-            ]
-            if not windows or [bar.start_at for bar in group] != [opened for opened, _ in windows]:
+            pairs = by_session.get(session.date)
+            if not windows or not pairs:
                 continue
-            if [bar.start_at for bar in raw_group] != [bar.start_at for bar in group]:
+            group, raw_group = zip(*pairs, strict=True)
+            if any(
+                tuple((bar.start_at, bar.end_at) for bar in side) != windows
+                for side in (group, raw_group)
+            ):
                 continue
-            bars.append(
-                Bar(
-                    start_at=session.open_at,
-                    end_at=session.close_at,
-                    available_at=max(bar.usable_at for bar in group),
-                    observed_at=max(bar.observed_at for bar in group),
-                    session_date=session.date,
-                    open=group[0].open,
-                    close=group[-1].close,
-                    high=max(bar.high for bar in group),
-                    low=min(bar.low for bar in group),
-                    range_source=aggregate_range_source(group),
-                    volume=sum(bar.volume for bar in group)
-                    if all(bar.volume is not None for bar in group)
-                    else None,
-                    amount=sum(bar.amount for bar in group)
-                    if all(bar.amount is not None for bar in group)
-                    else None,
-                    source_revision=digest([bar.bar_id for bar in group]),
-                )
-            )
-            raw.append(
-                Bar(
-                    **{
-                        **bars[-1].model_dump(),
-                        "open": raw_group[0].open,
-                        "high": max(bar.high for bar in raw_group),
-                        "low": min(bar.low for bar in raw_group),
-                        "range_source": aggregate_range_source(raw_group),
-                        "close": raw_group[-1].close,
-                        "volume": sum(bar.volume for bar in raw_group)
-                        if all(bar.volume is not None for bar in raw_group)
-                        else None,
-                        "amount": sum(bar.amount for bar in raw_group)
-                        if all(bar.amount is not None for bar in raw_group)
-                        else None,
-                        "source_revision": digest([bar.bar_id for bar in raw_group]),
-                    }
-                )
-            )
+            bars.append(daily_row(group, session))
+            raw.append(daily_row(raw_group, session))
         expected = ()
         aggregation = f"{source_timeframe}->1d"
     else:

@@ -32,6 +32,8 @@ T0 的[条款协议](elliott-wave-clauses-v1.yaml)按台账分组，每个断言
 
 成对回放的两版各用独立进程和同一原始信号栏。周线同时核对最后一个日栏的原始 ID 和整个合成周栏的 ID，日线、周线、盘中分开汇总。基线核对 v0.8.0 wheel 摘要、配置和规则版本，候选核对源码和报告政策。每格写入结果，可用 `--resume` 接续并复算汇总。日用历史复验用 `--candidate-only`，逐个传事先登记的 `--slot`，不需旧 wheel，仍遵守同样的留出封存及报告读回；不能用 `--analysis-only` 替代。`--preset historical` 是全量网格研究，不是每次修复的门槛。
 
+普通 `--resume` 只接续未完成的原始格。要重试已记录失败的某格，保留原命令和输出路径，加上 `--resume --retry-slot SLOT_KEY`。多个格逐一传 `--retry-slot`。如需不同的诊断时限，另传 `--retry-timeout-seconds`，不要修改原 `--timeout-seconds`。原始结果和时限不会被覆盖，诊断尝试另记 ID、原收据摘要和限额。被中断或结果未写入的尝试保持未完成。重试成功计入诊断恢复覆盖，不计入原 P95 性能样本。
+
 有限域搜索的工程对照可以用 [verify_wave_theory_search_cache.py](../../scripts/verify_wave_theory_search_cache.py) 对已登记的非留出日线格顺序运行有、无区间留存的分析。桥接域由 `--bridge` 固定并随结果保存。两边必须都搜完指定域且完整业务结果一致才能对该域签收。达到保留上限的对照仍归档，但不能用来证明穷尽。这个命令不运行旧版、不决定日用签收。[X02 验收与结果](../reviews/2026-11-27-wave-theory-implementation.md#x02-有限域枚举与长窗缓存)
 
 旧性能专项 `--preset performance` 仍按 v1 做冷启动和三轮预热后测量。超时、输入不匹配、搜索受限、证据降级和缺次不计为有效配对，原因与完整分母照常保留。`p95_gate` 只描述该专项，`release_gate: NOT_EVALUATED` 表示命令没有签收日用版。完成诊断但旧倍率未达标时，默认仍正常退出。要复现旧基准的失败退出码，显式加 `--require-legacy-p95`。日用绝对耗时由实际单代码入口测量，不从该对照反推。
@@ -218,7 +220,7 @@ done
 
 ## 单指数 ETF 执行研究
 
-[单指数 ETF 影子协议模板](single-index-etf-shadow-template-v1.json) 可用于检查字段和命令。示例只有两个发行时隙，参数与费用用于演示；正式研究须在首格前填好完整交易日历、实际来源、规则与比较门槛。一个协议只研究同一主指数及一只映射 ETF。
+[单指数 ETF 影子协议 v1 示例](single-index-etf-shadow-template-v1.json) 保留作历史字段参考，不能直接用于新封存。示例只有两个发行时隙，参数与费用用于演示。新协议应另存文件，在首格前填好实际日历、来源、规则和比较门槛，并按下文重新生成两个指纹。一个协议只研究同一主指数及一只映射 ETF。
 
 历史协议使用 `mode: FROZEN`，增加 `index_snapshot_id` 及 ETF 文件的 `tool_archive_sha256`。保留该研究用到的每份简报目录、每份简报对应的输入快照及拟核销的日线快照。只做指数点数核销时省略工具文件及其摘要。网格按时间标注 `DEVELOPMENT`、`CALIBRATION`、`HOLDOUT`。用 `--execution-split` 分开开发、校准和独立留出；先确定候选规则及门槛，再运行留出。观察或标签期限跨分割线的行保留在分母档案并标为剔除。
 
@@ -229,6 +231,30 @@ done
 ```
 
 前向协议在第一发行格之前封存，保存原始 `seal.json`。从待发行配置取得分析摘要 `analysis_config_hash` 与日线指导摘要 `guidance_policy_hash`，分别对应匹配简报的 `config_hash` 和 `index_guidance.policy_hash`。盘中研究另登记 `intraday_feed` 与当时冻结的 `intraday_policy`。使用跨源触发时，保留原始父预案、15m 输入和两会话原始价格核对；评分会重验所引用的触发 bar。配置不一致的日线报告在发行网格中显示 `POLICY_MISMATCH`。指数发行用正常的 `brief` 实时入口归档。保留报告可读回执、每次的输入快照、完整日线及可用的盘中追踪报告。工具档记下每次开盘盘口、可见数量、原始 OHLC、各自接收时间及公司行为。按预登记的截止完成采集后再运行评分。改费用、配置、门槛、源码或指定依赖版本后需要新协议版本及其回执。
+
+新协议使用待发行配置的 `Settings.index_guidance_policy_hash`。日线指导策略 v2 同时绑定 `index_guidance.daily_receipt_grace_minutes` 和 `data.delayed_access_buffer_minutes`。以下命令以 SPX 和 `config.yaml` 为例，按日常 LIVE 入口解析生效规则，只输出两个指纹，不拉行情。使用与正式发行相同的标的、配置和环境设置。为保持指纹一致，把分析覆盖项写入配置，例如子浪深度，不在发行时再用命令行临时改动。
+
+```bash
+.venv/bin/python - SPX config.yaml <<'PY'
+import json
+import sys
+from pathlib import Path
+
+from elliottwaver.cli.daily import daily_index_rules, with_index_feed_defaults
+from elliottwaver.config import load_settings
+from elliottwaver.data.router import route_symbol
+
+instrument = route_symbol(sys.argv[1])
+configured = with_index_feed_defaults(load_settings(Path(sys.argv[2])), instrument)
+effective, _ = daily_index_rules(configured, instrument)
+print(json.dumps({
+    "analysis_config_hash": effective.computation_hash,
+    "guidance_policy_hash": effective.index_guidance_policy_hash,
+}, indent=2))
+PY
+```
+
+把输出填入新协议，再执行封存。改变任一收件设置应另建协议，已封存协议和旧发行不改写。价格比较组 `GEOMETRY` 与完整预案一样要求覆盖整个交易会话的日栏。部分日栏即使在截止前收到且价格超过阈值，也不产生几何入场。
 
 ```bash
 .venv/bin/python scripts/evaluate_briefs.py --protocol PROTOCOL.json \
@@ -258,7 +284,7 @@ ETF 输入是 1.0 版 `ToolArchive` JSON。顶层包含 `mapping`、`cutoff`、`
   --holdout HISTORICAL_EVAL --output-dir HISTORICAL_SCORE
 ```
 
-历史留出用 `HISTORICAL_HOLDOUT` 和独立日期。正式前向在新决策前先封存 `AWAITING_FORWARD_SNAPSHOT`，归档预定时段的实时简报、可核验发行回执和原输入快照。到期取得实际行情后，将同一协议改为 `SEALED_FORWARD_HOLDOUT` 并填入快照 ID。评分分别使用快照的行情覆盖截止和协议允许的实际接收截止。带时区的截止按时刻比较，纯日期按各市场当地交易日比较。评分验证候选、封存协议、生成源码、原卡片、回执时间和标签启用时点。最后一条留出标签可用后才可批准。可在封存协议预填 `model_expires_at`，实时简报会在实际发布时复查模型是否仍有效。
+历史留出用 `HISTORICAL_HOLDOUT` 和独立日期。正式前向在新决策前先封存 `AWAITING_FORWARD_SNAPSHOT`，归档预定时段的实时简报、可核验发行回执和原输入快照。到期取得实际行情后，将同一协议改为 `SEALED_FORWARD_HOLDOUT` 并填入快照 ID。评估必须传 `--live-reports` 并实际匹配发行回执。只检查冻结行情时可改用互斥的 `--frozen-diagnostic`，生成不可用于前向评分的 `FROZEN_DIAGNOSTIC` 产物。它不能与正式前向分片混合。评分分别使用快照的行情覆盖截止和协议允许的实际接收截止。带时区的截止按时刻比较，纯日期按各市场当地交易日比较。评分验证候选、封存协议、生成源码、原卡片、回执时间和标签启用时点。最后一条留出标签可用后才可批准。可在封存协议预填 `model_expires_at`，实时简报会在实际发布时复查模型是否仍有效。
 
 ```bash
 .venv/bin/python -m scripts.train_forecasts seal --candidate CANDIDATE.json \

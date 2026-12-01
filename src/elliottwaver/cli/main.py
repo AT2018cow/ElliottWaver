@@ -243,7 +243,7 @@ def run_analyze(
     service = AnalysisService(settings)
     if not snapshot:
         bundle = fetch_bundle(request, settings, refresh=refresh)
-        request = service.with_receipt_cutoff(request, datetime.now(UTC))
+        request = service.with_receipt_cutoff(request, datetime.now(UTC), bundle=bundle)
     bundle = prepare_bundle(request, bundle)
     store.save(bundle)
     result = service.analyze_bundle(request, bundle)
@@ -369,7 +369,9 @@ def _run_brief_core(
     )
     if source is None:
         source = fetch_bundle(request, settings, refresh=refresh)
-        request = AnalysisService(settings).with_receipt_cutoff(request, datetime.now(UTC))
+        request = AnalysisService(settings).with_receipt_cutoff(
+            request, datetime.now(UTC), bundle=source
+        )
     model_cutoff = cutoff
     if end:
         decision_bundle = prepare_bundle(request, source)
@@ -445,6 +447,7 @@ def _run_brief_core(
                 engine_rules_version(settings),
                 settings.computation_hash,
                 settings.index_guidance,
+                run.brief.index_guidance.policy_hash if run.brief.index_guidance else None,
                 brief_options,
                 context.identity if context is not None else None,
                 output_root.resolve(),
@@ -1372,7 +1375,7 @@ def run_fetch(
         start=_day(start),
         end=_day(end),
         feed=feed,
-        mode="FROZEN_DATA_REPLAY" if as_of else "LIVE",
+        mode="FROZEN_DATA_REPLAY" if as_of or end else "LIVE",
         timeframe=timeframe or settings.analysis.timeframe,
     )
     bundle = fetch_bundle(request, settings, refresh=refresh)
@@ -1450,9 +1453,11 @@ def run_replay(
     settings = load_settings(Path(config) if config else None)
     bundle = SnapshotStore(settings.cache.directory).load(snapshot)
     destination = Path(output)
-    # Stream into a temporary artifact; a failed replay never replaces a complete file.
+    # Stream into a temporary artifact before switching the selected generation.
     import os
     import tempfile
+
+    from elliottwaver.evaluation.replay_artifact import publish_replay_artifact
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".replay-", dir=destination.parent)
@@ -1473,31 +1478,33 @@ def run_replay(
             os.fsync(stream.fileno())
         if count == 0:
             raise InputError("No eligible sessions in the replay interval")
-        os.replace(name, destination)
-        import hashlib
-
-        atomic_write(
-            Path(str(destination) + ".manifest.json"),
-            canonical_json(
-                {
-                    "schema_version": "1.0",
-                    "mode": "FROZEN_DATA_REPLAY",
-                    "source_snapshot_id": bundle.snapshot_id,
-                    "engine_version": engine_rules_version(settings),
-                    "config_hash": settings.computation_hash,
-                    "start": start,
-                    "end": end,
-                    "step": step,
-                    "allow_gaps": allow_gaps,
-                    "reports": count,
-                    "sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
-                }
-            ),
+        publication_status = publish_replay_artifact(
+            destination,
+            Path(name),
+            {
+                "schema_version": "1.0",
+                "mode": "FROZEN_DATA_REPLAY",
+                "source_snapshot_id": bundle.snapshot_id,
+                "engine_version": engine_rules_version(settings),
+                "config_hash": settings.computation_hash,
+                "start": start,
+                "end": end,
+                "step": step,
+                "allow_gaps": allow_gaps,
+                "reports": count,
+            },
         )
     finally:
         Path(name).unlink(missing_ok=True)
     print(
-        canonical_json({"mode": "FROZEN_DATA_REPLAY", "reports": count, "output": str(destination)})
+        canonical_json(
+            {
+                "mode": "FROZEN_DATA_REPLAY",
+                "reports": count,
+                "output": str(destination),
+                "publication_status": publication_status,
+            }
+        )
     )
 
 

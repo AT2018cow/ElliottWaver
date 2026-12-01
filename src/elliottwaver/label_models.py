@@ -268,16 +268,37 @@ def case_target(case: dict, template: str) -> float | None:
     return float(sum(template in row["selected_patterns"] for row in valid) / len(valid))
 
 
+def aligned_review_pairs(
+    cases: dict[str, list[dict]],
+) -> tuple[dict[str, tuple[dict, dict]], bool]:
+    """Cohen's kappa requires the same two reviewer identities across paired cases."""
+    aligned = {}
+    reviewers = set()
+    for case_id, rows in sorted(cases.items()):
+        if len(rows) != 2:
+            continue
+        left, right = sorted(rows, key=lambda row: row.get("annotator_id", ""))
+        pair = left.get("annotator_id"), right.get("annotator_id")
+        if not all(pair) or pair[0] == pair[1]:
+            continue
+        aligned[case_id] = (left, right)
+        reviewers.add(pair)
+    return aligned, len(reviewers) == 1
+
+
 def _label_gate(train_cases: list[dict], template: str, release: dict) -> dict:
     left: list[bool] = []
     right: list[bool] = []
     double_positive = 0
     double_negative = 0
     discordant: list[str] = []
-    for case in train_cases:
-        valid = [row for row in case["labels"] if not row["abstain"]]
-        if len(valid) != 2:
-            continue
+    aligned, same_reviewers = aligned_review_pairs(
+        {
+            case["case_id"]: [row for row in case["labels"] if not row["abstain"]]
+            for case in train_cases
+        }
+    )
+    for case_id, valid in aligned.items():
         first = template in valid[0]["selected_patterns"]
         second = template in valid[1]["selected_patterns"]
         left.append(first)
@@ -287,8 +308,8 @@ def _label_gate(train_cases: list[dict], template: str, release: dict) -> dict:
         elif not first and not second:
             double_negative += 1
         else:
-            discordant.append(case["case_id"])
-    kappa = _kappa(left, right)
+            discordant.append(case_id)
+    kappa = _kappa(left, right) if same_reviewers else None
     reasons = []
     if len(left) < release["min_label_double_cases"]:
         reasons.append(f"double-valid cases {len(left)} < {release['min_label_double_cases']}")

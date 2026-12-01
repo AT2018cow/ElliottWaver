@@ -6,7 +6,7 @@ from importlib.metadata import PackageNotFoundError, version
 from zoneinfo import ZoneInfo
 
 from elliottwaver.config import Settings
-from elliottwaver.data.alpaca_provider import AlpacaProvider
+from elliottwaver.data.alpaca_provider import INTRADAY_PARSER_VERSION, AlpacaProvider
 from elliottwaver.data.baostock_provider import BaoStockProvider
 from elliottwaver.data.calendar import latest_analyzable, load_calendar
 from elliottwaver.data.daily_readiness import DailyBarUnavailable, DailySourceFailed
@@ -100,7 +100,13 @@ def fetch_bundle(
                 else "massive-v1"
             )
         elif instrument.market == "US":
-            parser = YAHOO_PARSER_VERSION if feed == "yahoo" else "alpaca-rest-v1"
+            parser = (
+                YAHOO_PARSER_VERSION
+                if feed == "yahoo"
+                else INTRADAY_PARSER_VERSION
+                if intraday
+                else "alpaca-rest-v1"
+            )
         elif feed in {"tencent-cn-index", "tencent-cn-equity"}:
             parser = TENCENT_PARSER_VERSION
         elif feed == "baostock":

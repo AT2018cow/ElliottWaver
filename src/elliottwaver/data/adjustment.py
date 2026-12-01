@@ -7,6 +7,12 @@ from datetime import date, datetime
 
 from elliottwaver.errors import DataError
 from elliottwaver.schemas.market import Bar, FactorPoint, MarketDataBundle
+from elliottwaver.util import digest
+
+
+def factor_price_digest(factors: Sequence[FactorPoint]) -> str:
+    """Factor receipt revisions change the evidence, not the price coordinate."""
+    return digest(tuple(point.model_copy(update={"known_at": None}) for point in factors))
 
 
 def adjust_to_basis(
@@ -22,13 +28,18 @@ def adjust_to_basis(
         index = bisect_right(dates, day) - 1
         if index < 0:
             raise DataError(f"Missing adjustment evidence before {day}")
-        return factors[index].factor
+        return factors[index]
 
     basis = factor(basis_date or bars[-1].session_date)
     adjusted = []
     for bar in bars:
-        coefficient = factor(bar.session_date) / basis
+        effective = factor(bar.session_date)
+        coefficient = effective.factor / basis.factor
         values = bar.model_dump()
+        # A rebased price depends on both the effective factor and the basis version.
+        values["observed_at"] = max(
+            bar.observed_at, *(point.known_at or bar.observed_at for point in (effective, basis))
+        )
         values.update(
             {field: getattr(bar, field) * coefficient for field in ("open", "high", "low", "close")}
         )

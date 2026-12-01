@@ -1,0 +1,820 @@
+{
+  "baseline": "ba9d0ae9441ee895d988f8147f5af41bd5cf4813",
+  "suite_sha256": "446fdcf96c3f4f84aa587b380d329e7a7c7a83d587b6d049a3942cfadb725e8a",
+  "suite_identity": {
+    "markers": "not network",
+    "package_sha256": "ceaff8487ed456e64739a243b51c80848863718781d130a39f25c4b84c88a356",
+    "pytest_version": "9.1.1",
+    "schema_version": "1.1",
+    "test_inputs_sha256": "df11383cb704d66edb0189e332b4eaa415b9dd7aa607b08c36dc16e87e816845"
+  },
+  "collected": 1797,
+  "test_modules": 116,
+  "checkpoint_note": "Verified terminal attempts only. A later active attempt may have appended additional completed nodes.",
+  "passed_in_terminal_attempts": 1797,
+  "not_passed_in_terminal_attempts": 0,
+  "remaining_when_terminal_attempts_ended": 0,
+  "terminal_attempts": [
+    {
+      "attempt": "attempt-0001",
+      "selected": 180,
+      "recorded": 76,
+      "passed": 76,
+      "not_passed": 0,
+      "batch_sha256": "e0879a964f646841158f99b990f8c22804b4755d71faea4992c3864e7eafb684",
+      "events_sha256": "864d762b0ff0391b1868680ba3306fc78d52bc244a34ff8e7b3d5c37efab4b81",
+      "terminal": {
+        "tool_exit_code": 143,
+        "systemd_unit_result": "oom-kill",
+        "wall_configured_seconds": 300,
+        "oom_journal_reported_at_local": "2026-12-01T01:48:49+08:00",
+        "grace_seconds": 12,
+        "cgroup_peak_final": null,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "journal_sha256": "8c067b5593ad2638e4f09d35c09c61a687d7998f7d678377669f208b0b4d38b1",
+        "live_sample_peak_bytes_at_last_report": 1190612992
+      }
+    },
+    {
+      "attempt": "attempt-0002",
+      "selected": 1,
+      "recorded": 1,
+      "passed": 1,
+      "not_passed": 0,
+      "batch_sha256": "7fda72f2b18777d10fed08c161cb46125a9ed2ce1cd8dc03ceef07c75ebca898",
+      "events_sha256": "75667afd0b134aaf5841783bd719ba7f49d095039c8e31c038e97c91e7b192e9",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 36.58,
+        "cgroup_peak_bytes": 702038016,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "7d2cded7ae7c37299b97982d2e42b58318a077411def3d63576356f2ee386d39",
+        "outcome_log_sha256": "530625b1371e0421bf7662d6e952018c9cc3b9677d973c65784e2c225cd909a1"
+      }
+    },
+    {
+      "attempt": "attempt-0003",
+      "selected": 55,
+      "recorded": 39,
+      "passed": 39,
+      "not_passed": 0,
+      "batch_sha256": "5e8b6f102e2e0f811860b5e1d5b2addcde6010c282034fa3d8f82fcb610e27fd",
+      "events_sha256": "4dd0637ae775f2ef4c777056756a8c3549cc278d796af313c8ba3b5b564004f8",
+      "terminal": {
+        "exit_code": 124,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 222.69,
+        "cgroup_peak_bytes": 842637312,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "ce58a3149985e9dfdeada0113bfd8d312994ba067067d6a6c516239220caa96a",
+        "outcome_log_sha256": "09117cc9487d45ba18ca62d442ca1b39bcf6c3d66aa13e498100b6e85d86fe6a"
+      }
+    },
+    {
+      "attempt": "attempt-0004",
+      "selected": 55,
+      "recorded": 55,
+      "passed": 55,
+      "not_passed": 0,
+      "batch_sha256": "3b9c5002ef2896019a294d447ec65b440f03e2dafdecc078e50bc4b926e656f7",
+      "events_sha256": "756f792fa2d456e34557b79e4d7e24f9645c6e0ce9edd671dd1339cd96c9b1da",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 161.25,
+        "cgroup_peak_bytes": 1293901824,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "016cb1ad8a278a99e893c008897e281347f1e8a8533e5bd615b4e2cbe63f16ba",
+        "outcome_log_sha256": "7364e9d09507e87e901233b66334128f957bb9bc1c3551159f93d16011d7c21e"
+      }
+    },
+    {
+      "attempt": "attempt-0005",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "49ba780c5e6085d9b1a1a29651d5421a5d36dba36203314dd5718c85dc0f2db0",
+      "events_sha256": "57b48845065af0b21cc0f90ccc7ce7134c6c043eaa2424661d895595510cf19e",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 7.51,
+        "cgroup_peak_bytes": 129159168,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "7116b2db87db7e58188d3611864e8372aba98e06aa0b3f7263d48c28dcf08a86",
+        "outcome_log_sha256": "790407c52f648f10e90853d66f14cadfacdc07af8c1165422a3c060bbef4e650"
+      }
+    },
+    {
+      "attempt": "attempt-0006",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "aa2fadc9f9d179a6694c7acc0a90cd1c9ce818e7d2177d523997a29d332e0661",
+      "events_sha256": "7e1f23c50e38bf152f6f1d8563c7b6b97d1e8238e08660e87243a7c32aa36f72",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 54.34,
+        "cgroup_peak_bytes": 410038272,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "55d1fc5a43be533967031c153e4a0859ed191ad2d539547a59177364a4a6589f",
+        "outcome_log_sha256": "3cacb4a9d565a15b4bb74ac24315035b44f5334550ec4abf339ee175201f18d3"
+      }
+    },
+    {
+      "attempt": "attempt-0007",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "84f8047edcf967f8b20fb85b4f5ee68c264791a351d3144de67744d759766c8a",
+      "events_sha256": "69ca4e55d8f66bed2ee7057fc37f18efb2677aa647dd2505bc28a9c79ada6c8d",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 70.55,
+        "cgroup_peak_bytes": 318791680,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "92124b21981fa7cd5da900bf799d1950ea81030d6aa5ea0af588c896da354db8",
+        "outcome_log_sha256": "d29363a7ee4ac4c6531cebc177c70c20cc1cdf7b925088d82fc6fb2c2dd52441"
+      }
+    },
+    {
+      "attempt": "attempt-0008",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "3445bb74bb0b239987711ea434b04ccaa108b89e125c1f21f12555e9f09a3a60",
+      "events_sha256": "d1d953328711cfd67c458132410bd653f263a3d08f2bd95414a554ce9a751abc",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 207.09,
+        "cgroup_peak_bytes": 379936768,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "bfdf2951b6eb2e9386413be19aeb2d14f80c41a68cbcab277956228d38a91948",
+        "outcome_log_sha256": "a1af063a62dea679f4dff554de0ae5eadd5ceac4a52aa90f1e831acf51185e8e"
+      }
+    },
+    {
+      "attempt": "attempt-0009",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "b088ec3ebe761d27eef7ae096d72e604d6fababf64ccddd971b90cb5671292cd",
+      "events_sha256": "1e709b18611cb33f2eeca5a57e195d8a866d484b074a6366f727e07553ee49aa",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 13.01,
+        "cgroup_peak_bytes": 188379136,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "5553e54559d6db7c2b9bd94503ed28079b347f8dc9dc2e242848b5bb6437d8a7",
+        "outcome_log_sha256": "ac86cfd615aaf06d33e209522a5506decd3a48f653debb6158bdc698187ccf6a"
+      }
+    },
+    {
+      "attempt": "attempt-0010",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "3b78bf39f2d4f379f87d0223c3bbec2dc83b80414c5f7b95a2c1e6b3d035fda6",
+      "events_sha256": "48ae26acd4fc49de6c7df9d484265ea45936e8ef8b23fd69eb7baec9169c60a4",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 126.32,
+        "cgroup_peak_bytes": 756060160,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "d7e8d9b5ea22d75d11d8987ce59f5c5eb788951e3f38070785886f22b67dcc93",
+        "outcome_log_sha256": "d254e6f2cd4eefa8c97f5bb522d1a73230c1b3d89cf72d2a58cf95245c319f99"
+      }
+    },
+    {
+      "attempt": "attempt-0011",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "77a78db5f218affed4e91dbe2ae245ffac2cbfeef3d6e82c96ab2599151768a5",
+      "events_sha256": "fd7ff72eeb6f960396dbf70920e3688bc2af0d4ceb31b97d1068416ea89331d0",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 21.99,
+        "cgroup_peak_bytes": 261828608,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "04fd6f28d982df0cce262e556b51a35f77e13d36e84ec65f1fa916ed50021fa4",
+        "outcome_log_sha256": "1ef6c5df6675576942e78c080b718691212bf3f52437c84499bd84cbb1f32265"
+      }
+    },
+    {
+      "attempt": "attempt-0012",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "5eddec9752a4d5676888a84f0e270f6434ccd12d87d5a61fe9069c3efa91597c",
+      "events_sha256": "19112077db668c05c982cf11ea5f41e29bdfb85e69f0492ddcb50010f713018d",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 27.33,
+        "cgroup_peak_bytes": 133734400,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "5b92fb29d2e1a8482db56ed5a312499d62ff97889d45f50465edcb40092a74de",
+        "outcome_log_sha256": "36579a41a01af88c6b1fbc2cb8d9adade76d58998c7080172ff6d16b7728a02b"
+      }
+    },
+    {
+      "attempt": "attempt-0013",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "85771da62da3bfcb8aa9f9686985d7852a0fa3007cd83041dfa3a44592b29bec",
+      "events_sha256": "ffaf31af252e34de5dfa9d326cae5c22365f9f53b2ac0503c48164debbaf7d03",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 43.87,
+        "cgroup_peak_bytes": 145899520,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "250f6c987f4bb395581cc0ece3bfeedc5695151b025f793600614a25052348cd",
+        "outcome_log_sha256": "6d5f3cf0ebf559ffcb5a77e72930a481b800bb7453e169930d8db99321f8e3d2"
+      }
+    },
+    {
+      "attempt": "attempt-0014",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "266e8f377dd36b5ec359e17e97b1e72b801679a8479a44dc98ecdd7779f4bebe",
+      "events_sha256": "2ce03b6f6c9d9ba06148751d4e8b0e196104b017e1d55a63620e8f5292f1de8b",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 20.23,
+        "cgroup_peak_bytes": 139296768,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "33b5b7007bb39e178377f94c066eb504b8bf4eaa74c3c841c2a1bcad5701ebbf",
+        "outcome_log_sha256": "4c8b7484164283923561e85c266fc17c9f5b6decf49432d7e2a4a4edbfd3ebfb"
+      }
+    },
+    {
+      "attempt": "attempt-0015",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "489a79c8f1066e94c8611357e8fcb6f4af65700a8fdb5176c597fbc1f2b36772",
+      "events_sha256": "79d2d013af276b80577e754952607e9de23d6a50ac6bf7c9e24174c9210b6f8e",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 35.45,
+        "cgroup_peak_bytes": 228716544,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "610febc121808ed4498da9164440fec957455f0d1ffca59034991d069df6be1b",
+        "outcome_log_sha256": "7eb8606a2ca40eb32d6778e191c248b04bc6088ee2262c8c52e992b1a8d35628"
+      }
+    },
+    {
+      "attempt": "attempt-0016",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "5181686affc81e0bb4b0943a518e3218c8f3c6292353892d2a171b01a01b0465",
+      "events_sha256": "2d119b26f509fcf175b1c2fc6b6e42f365273bf521fb2b52083e657a4636721c",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 15.45,
+        "cgroup_peak_bytes": 138227712,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "d2bbe1fcb8abc3db27051a3baf1d70b701e92b1963afff427133e3b0c663a160",
+        "outcome_log_sha256": "4ab82f0f77a366a99a6cc0139844e517a61f5b1eac953bd08fa079256dc48b48"
+      }
+    },
+    {
+      "attempt": "attempt-0017",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "116eb5c39e3eb570d682ec94865230ef0a3ab2c4caec714a3e07d2c74585ba4a",
+      "events_sha256": "c42237279f2547caffbeec2bcfe9f53d380c9d9a50acbdbd56ecaafbe5381388",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 24.4,
+        "cgroup_peak_bytes": 142139392,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "5f450baf193605018f2319c93d9e8f9777e2ae603d6d1fc379b8381040e0cee0",
+        "outcome_log_sha256": "37b8ba7c310b8072ae90f1c2a61fd9ca88b20540e9d948687e2a02afb9294259"
+      }
+    },
+    {
+      "attempt": "attempt-0018",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "f4fe9f6f84d46d7f982a6dcd03aa7a44501488214be3c6fc819621eecabdf821",
+      "events_sha256": "9846d045c160311fd35e27cc0b1b02aadd0d187a5a481c6a54598504c536ffb1",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 53.55,
+        "cgroup_peak_bytes": 325435392,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "067f672a08c2bd602a784a4b499ff540f94479816648cd1926ae732b3cabbc42",
+        "outcome_log_sha256": "8618eb2107fe44fc943bf0341c1075410388608304a3b0f2764ad7a6eec0fe88"
+      }
+    },
+    {
+      "attempt": "attempt-0019",
+      "selected": 80,
+      "recorded": 14,
+      "passed": 14,
+      "not_passed": 0,
+      "batch_sha256": "d4f406d6d60e83b1e2449872fe33848490f3a68364cebe5657689104f17bd7b7",
+      "events_sha256": "7323f5b627ad87580d6e9187d71ec9bd4c0c23102df9a66fa543ce283dd90e70",
+      "terminal": {
+        "exit_code": 124,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 230.03,
+        "cgroup_peak_bytes": 1031254016,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "d10222de14fccae08ac727ac47e9e88b72527e3030f52e56a225737ca1da9c86",
+        "outcome_log_sha256": "d0ec3cfae9e98e1eafb2300cca28d6235c483433135c5dff3bbc7cc27c62e59b"
+      }
+    },
+    {
+      "attempt": "attempt-0020",
+      "selected": 80,
+      "recorded": 12,
+      "passed": 12,
+      "not_passed": 0,
+      "batch_sha256": "88eff600fac904aafcf4eb349a78b27892b1b72607eafafbbe7848725a8628d8",
+      "events_sha256": "297d6c7b52f7bfb0af37b81863c754489f767940d69bcb2eb0a598ffb5cadb87",
+      "terminal": {
+        "exit_code": 124,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 226.35,
+        "cgroup_peak_bytes": 854491136,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "55c080ca4c8abd6da87e6499f53716b175574b560f61c7b92e78a10a40ab833f",
+        "outcome_log_sha256": "cea883cf47e5c1566ccbe9eeecb112bfef2f28392aee356545d06c9feb233845"
+      }
+    },
+    {
+      "attempt": "attempt-0021",
+      "selected": 80,
+      "recorded": 6,
+      "passed": 6,
+      "not_passed": 0,
+      "batch_sha256": "581d3e2685dbfbcd465fa88f88b07674516f2eac59b4b17c2fb8f29d6d2f276b",
+      "events_sha256": "ad28ceb37efdbc7d1f68ab236162bea0698f53b5ac956884238396a1947a2921",
+      "terminal": {
+        "exit_code": 124,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 227.66,
+        "cgroup_peak_bytes": 1223000064,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "b613008cbf04a755205053a5ce2de10617e18ab4f7478b71f71823e8bfd863b3",
+        "outcome_log_sha256": "36e5bccf678f6ac39aebe03638bc852cb7ece008ed6e631583172412841813b5"
+      }
+    },
+    {
+      "attempt": "attempt-0022",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "c52b92fbc0530722d5df12cb24bb7f5d042fb5b82e47a113dc2ea33248d0f44b",
+      "events_sha256": "9b832a2d0adb448c67208e33cf782461099d4a5f92397ca4281af77211558b45",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 139.7,
+        "cgroup_peak_bytes": 611868672,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "b4521e0a6186b9ee9a5c7b0ea3e8f531486522acf6f2c0201fb9e7f217eafa44",
+        "outcome_log_sha256": "3884cfb74b386ba77c8b348d510b5e18f3d298d4d600be9c20369c14777ae5df"
+      }
+    },
+    {
+      "attempt": "attempt-0023",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "bb340c3ad8731850fc1a38c8262016549449d8c76af07735ca91a52f0a94b074",
+      "events_sha256": "40f0044b99cd535409d693dca0688fec6f7991d61dc124d28b965ea5fe6c30b6",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 31.63,
+        "cgroup_peak_bytes": 274616320,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "4888d01ffd9409e8fb28e9709db91cfd1cf3fad7b242e93dcb01c56eb1add0b2",
+        "outcome_log_sha256": "fa3ebce32c063586673da2667534032cc1d1fec636918b61c2884950397ab160"
+      }
+    },
+    {
+      "attempt": "attempt-0024",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "404eee5208dd99f261eb72ccd7caf4d224df242af55c371db78cd8e1b34b38f7",
+      "events_sha256": "0e676be7efd4e6c1feb3691593f0fc0ae542932a6084acb66fb6acbda2ea655b",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 25.37,
+        "cgroup_peak_bytes": 288391168,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "89c85399ac079714dd96d2cd565b8f93b4e46f594bf9bcee2be8a2b2bb4dae25",
+        "outcome_log_sha256": "e795d781d4a62aeece52de758134873c219badb516a370988fd26c8c29a8dc41"
+      }
+    },
+    {
+      "attempt": "attempt-0025",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "dbdba133ef9cd5e909e71b510b0a11524a9b4e0d63ed9d151a6b1f335a701990",
+      "events_sha256": "3328e94e002e14f0aea4b2029d9d63b9062546ff77a495696b1485a417e3029f",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 13.68,
+        "cgroup_peak_bytes": 257306624,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "9b3e957608d64e072ef4ce6fe386113eb3ce9cb707d989422a6a7349eeaeae2e",
+        "outcome_log_sha256": "768e20d941cc379931709dee1d3e2d6263070cc8a6f21e4c2e8335ae59349128"
+      }
+    },
+    {
+      "attempt": "attempt-0026",
+      "selected": 80,
+      "recorded": 80,
+      "passed": 80,
+      "not_passed": 0,
+      "batch_sha256": "fa322e3fa5b0857b9b6d068d62ee658f4466539bf246f001c75291646deb6215",
+      "events_sha256": "ad16a29ca269efa15fd47e8b5c1f63cfebd073de0453302b4c10b3b7639ae097",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 21.95,
+        "cgroup_peak_bytes": 235556864,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "f33de473f002f5430bb1fe3986f0bd8fad76919dcc0b1a71a04a65a0623cd8b0",
+        "outcome_log_sha256": "84fff9a34301d499b936a91343d678ed70e01a7de68a7afafc4918479dfbde83"
+      }
+    },
+    {
+      "attempt": "attempt-0027",
+      "selected": 74,
+      "recorded": 74,
+      "passed": 74,
+      "not_passed": 0,
+      "batch_sha256": "8a337f2b64a48c8bc3179eda9d8e2a4b79c141a00488f7a0a43b1cd8ca8b2657",
+      "events_sha256": "bbd9f731ebc2e35439964571c9d0ef8acf1ca59c5af0566ab0a298dda6fad165",
+      "terminal": {
+        "exit_code": 0,
+        "wall_configured_seconds": 220,
+        "elapsed_seconds": 7.47,
+        "cgroup_peak_bytes": 198414336,
+        "memory_max_bytes": 2415919104,
+        "memory_swap_max_bytes": 0,
+        "cgroup_swap_peak_bytes": 0,
+        "oom_events": 0,
+        "memory_events": {
+          "low": 0,
+          "high": 0,
+          "max": 0,
+          "oom": 0,
+          "oom_kill": 0,
+          "oom_group_kill": 0,
+          "sock_throttled": 0
+        },
+        "trace_sha256": "47ad7d0f9b474cec22043ff15cdd62316e8d805372204b431b12e2f6f2f8fff1",
+        "outcome_log_sha256": "c2194f47e77d391ea91cbb39ba2fe9f34602b1b937c06ca3848c304a6374c22d"
+      }
+    }
+  ]
+}

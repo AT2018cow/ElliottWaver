@@ -9,9 +9,14 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from elliottwaver.config import IndexGuidanceConfig
-from elliottwaver.data.calendar import load_calendar
-from elliottwaver.data.periods import available_pairs, bar_available
+from elliottwaver.config import DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES, IndexGuidanceConfig
+from elliottwaver.data.calendar import Session, bar_window, load_calendar
+from elliottwaver.data.periods import (
+    available_pairs,
+    bar_available,
+    coherent_bar_prices,
+    covers_daily_session,
+)
 from elliottwaver.engine.rules import (
     COMPOUND_PROOF,
     RUNNING_FLAT_PROOF,
@@ -159,6 +164,27 @@ def next_index_price(
     )
 
 
+def _initial_next_price(brief, prepared, confirmation, target):
+    receipt = brief.evidence_as_of or brief.as_of
+    prefix = None
+    live = brief.mode == "LIVE"
+    for bar, raw in available_pairs(
+        prepared.bars,
+        prepared.raw_bars,
+        brief.as_of,
+        observed_by=receipt if live else None,
+    ):
+        ready = bar_available(bar, raw, live)
+        prefix = max(prefix, ready) if prefix is not None else ready
+        if prefix > confirmation.confirmed_at and bar.end_at > confirmation.confirmed_at:
+            if not coherent_bar_prices(bar, raw, brief.adjustment):
+                return None
+            return next_index_price(
+                confirmation, bar.model_copy(update={"available_at": prefix}), raw.bar_id, target
+            )
+    return None
+
+
 def _schedule(
     bundle: MarketDataBundle, issued_at: datetime, horizon: int
 ) -> tuple[tuple[OutlookPeriod, ...], str]:
@@ -258,7 +284,9 @@ def build_index_guidance(
     policy: IndexGuidanceConfig,
     *,
     projected_zones: tuple[PriceZone, ...] | None = None,
+    daily_buffer_minutes: int = DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES,
 ) -> IndexGuidance:
+    policy_hash = policy.policy_hash_for(daily_buffer_minutes)
     primary = brief.cards[0] if brief.cards else None
     case = (
         next((item for item in brief.outlook.cases if item.slot == "PRIMARY"), None)
@@ -386,6 +414,16 @@ def build_index_guidance(
             max_age_minutes=policy.intraday_max_age_minutes,
             background_max_age_minutes=policy.background_max_age_minutes,
         )
+        last_activation = periods[policy.activation_sessions - 1]
+        nominal = receipt_deadline = None
+        if brief.feed in {"sina-index", "eastmoney-index", "yahoo-index", "massive-index"}:
+            # Native daily envelopes can extend past the trading session. Keep
+            # the original market deadline for all intraday uses of the plan.
+            session = Session(
+                last_activation.end_session, last_activation.start_at, last_activation.end_at
+            )
+            nominal = bar_window(session, prepared.instrument.market, daily_buffer_minutes)[2]
+            receipt_deadline = nominal + timedelta(minutes=policy.daily_receipt_grace_minutes)
         plan = IndexPlan(
             plan_id=digest(
                 [
@@ -395,13 +433,14 @@ def build_index_guidance(
                     brief.adjustment,
                     brief.price_coordinate_id,
                     horizon,
-                    policy.policy_hash,
+                    policy_hash,
                     primary.structure_key,
                     brief.last_bar_id,
                     periods[0].start_at,
                     brief.as_of,
                     brief.input_snapshot_id,
                     intraday_policy,
+                    *(["daily-close-receipt-v1", nominal, receipt_deadline] if nominal else []),
                     *(
                         (PLAN_BINDING_ID, brief.engine_version, brief.config_hash)
                         if brief.engine_version.endswith("/classical_v1")
@@ -416,7 +455,7 @@ def build_index_guidance(
             holding_sessions=holding,
             structure_key=primary.structure_key,
             scenario_id=primary.scenario_id,
-            policy_hash=policy.policy_hash,
+            policy_hash=policy_hash,
             engine_version=brief.engine_version,
             analysis_config_hash=brief.config_hash,
             decision_at=brief.as_of,
@@ -431,7 +470,9 @@ def build_index_guidance(
             calendar_version=calendar_id,
             periods=periods[:length],
             activation_sessions=policy.activation_sessions,
-            activation_deadline=periods[policy.activation_sessions - 1].end_at,
+            activation_deadline=last_activation.end_at,
+            activation_nominal_available_at=nominal,
+            activation_receipt_deadline=receipt_deadline,
             trigger=trigger,
             invalidations=invalidations,
             stage_exits=stage_exits,
@@ -453,15 +494,7 @@ def build_index_guidance(
                 structure_evidence=count_evidence,
                 observation=PlanObservation(
                     state=state,
-                    next_index_price=next(
-                        (
-                            next_index_price(confirmation, bar, raw.bar_id, targets[0])
-                            for bar, raw in zip(prepared.bars, prepared.raw_bars, strict=True)
-                            if bar.usable_at > confirmation.confirmed_at
-                            and bar.end_at > confirmation.confirmed_at
-                        ),
-                        None,
-                    ),
+                    next_index_price=_initial_next_price(brief, prepared, confirmation, targets[0]),
                 ),
                 transitions=(_initial_transition(plan, state),),
             )
@@ -472,7 +505,7 @@ def build_index_guidance(
         else None
     )
     return IndexGuidance(
-        policy_hash=policy.policy_hash,
+        policy_hash=policy_hash,
         direction=direction,
         structure_key=primary.structure_key if primary else None,
         last_price=brief.latest_price,
@@ -708,6 +741,11 @@ def observe_plan(
             pending = "MISSING_SESSION_BAR"
             break
         bar, raw = pair or (None, None)
+        if pair and not covers_daily_session(
+            *pair, bundle, session, period.start_at, period.end_at
+        ):
+            pending = "MISSING_SESSION_BAR"
+            break
         available = (
             max(prefix_available, bar_available(*pair, live))
             if pair
@@ -719,6 +757,9 @@ def observe_plan(
         if pair and (bar.range_source != "OHLC" or raw.range_source != "OHLC"):
             pending = WICK_UNVERIFIED
             break
+        if pair and not coherent_bar_prices(bar, raw, plan.adjustment):
+            pending = "PRICE_BASIS_UNVERIFIED"
+            break
         prefix_available = available
         status, reason = obs.state, obs.reason
         patch = {
@@ -727,7 +768,7 @@ def observe_plan(
             "through_observed_at": available,
             "through_bar_id": raw.bar_id if raw is not None else None,
         }
-        if pair and (obs.state == "TRIGGERED" or available <= plan.activation_deadline):
+        if pair and (obs.state == "TRIGGERED" or available <= plan.daily_activation_cutoff):
             invalid = any(
                 condition_hit(c, bar) for c in plan.invalidations if available >= c.active_from
             )

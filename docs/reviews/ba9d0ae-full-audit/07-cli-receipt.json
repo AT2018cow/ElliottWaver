@@ -1,0 +1,316 @@
+{
+  "baseline": "ba9d0ae9441ee895d988f8147f5af41bd5cf4813",
+  "mode": "FROZEN_DATA_REPLAY",
+  "finding": "B07-01",
+  "evidence": "Normal installed Typer commands, one physical Linux cgroup at a time.",
+  "first_ndx_harness_attempt": {
+    "status": "STALE_DATA",
+    "audit_wrapper_exit_code": 1,
+    "cause": "Assertion expected INSUFFICIENT_DATA; actual command had returned a structured report. Status comparison was audited on a no-gap SPX control.",
+    "stdout_sha256": "b8389c748bd49e10c36a06190f5937fe888fd60e945f99e969f5155a04ceeb04"
+  },
+  "primary_exact_slot_status": {
+    "ndx-known-gap": "INSUFFICIENT_DATA",
+    "us-intraday": "SEARCH_LIMITED",
+    "cn-weekly": "OK"
+  },
+  "rows": [
+    {
+      "archives": [
+        "NDX/archive/brief/2026-11-05_b47f4e7f9d26146d7c456ed645a9bb9e82d7d0987c7b071fed6387a2dc3ee67f/manifest.json"
+      ],
+      "arguments": [
+        "brief",
+        "NDX",
+        "--offline",
+        "--snapshot",
+        "9804a7a430d732efb2acfd482b2d94179c1056a4e4833a679a0e56402cc81717",
+        "--as-of",
+        "2026-11-05T19:35:00+00:00",
+        "--timeframe",
+        "15m",
+        "--config",
+        "/tmp/elliottwaver-audit-ba9d0ae/b07/run/cli-ndx-known-gap-2/config.yaml",
+        "--output-dir",
+        "/tmp/elliottwaver-audit-ba9d0ae/b07/run/cli-ndx-known-gap-2/reports",
+        "--format",
+        "md",
+        "--json"
+      ],
+      "brief_digest": "bc867601e802ee34985f583f76d7fd27894f8828b6c3ea5c232f9b3f5451f6bd",
+      "cell": "ndx-known-gap",
+      "evidence_as_of": null,
+      "exit_code": 3,
+      "input_snapshot_id": "a8da2dc22f46fb13baa80d3126d0d4e65d930d53aa58b13e69c94a2ce79a7c38",
+      "input_with_exact_slot": {
+        "gaps": 6,
+        "snapshot_id": "4a2794749dffda754d68d9a78733c2e581632dde4cf68eddec938aee924a37d8",
+        "tail": "a4a3502e55b4a3ed0f695194",
+        "warnings": [
+          "YAHOO_UNOFFICIAL_FREE_SOURCE: 免费公开接口，无 SLA",
+          "YAHOO_INDEX_VOLUME_UNAVAILABLE: 指数成交量不作为可比证据",
+          "SOURCE_CACHE_HIT"
+        ]
+      },
+      "input_with_market_cutoff_only": {
+        "gaps": 6,
+        "snapshot_id": "a8da2dc22f46fb13baa80d3126d0d4e65d930d53aa58b13e69c94a2ce79a7c38",
+        "tail": "a4a3502e55b4a3ed0f695194",
+        "warnings": [
+          "YAHOO_UNOFFICIAL_FREE_SOURCE: 免费公开接口，无 SLA",
+          "YAHOO_INDEX_VOLUME_UNAVAILABLE: 指数成交量不作为可比证据",
+          "SOURCE_CACHE_HIT",
+          "STALE_SNAPSHOT"
+        ]
+      },
+      "later_bars_already_complete_but_not_yet_usable": [
+        {
+          "bar_id": "e0d1c787c0660a2e093263ec",
+          "end": "2026-11-05T19:30:00+00:00",
+          "paired_usable_at": "2026-11-05T19:50:00+00:00"
+        }
+      ],
+      "mode": "FROZEN_DATA_REPLAY",
+      "no_issuance_file": true,
+      "result_digest": "e2b2cc43496da9feae4bb7a8e0aeb16c58023a78d6f211f9293d033d246815c7",
+      "status": "STALE_DATA",
+      "status_diagnostics": [
+        "YAHOO_UNOFFICIAL_FREE_SOURCE",
+        "YAHOO_INDEX_VOLUME_UNAVAILABLE",
+        "SOURCE_CACHE_HIT",
+        "STALE_SNAPSHOT",
+        "ANALYSIS_WINDOW_TRUNCATED",
+        "UNKNOWN_SESSION_GAPS",
+        "ZIGZAG_INTRABAR_AMBIGUITY",
+        "STALE_DATA"
+      ],
+      "receipt_digest": "67d270d936e64bb1dca055361303ca204354f029db5092f233ac2594608e5d5c",
+      "stdout_sha256": "9187447d6b92c612ab4a6095fd4c73d376dfe75047c92da8c0636e1f7e7a6d88",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "archive_manifest_sha256": "13ada5c6ffbad7cee7c0eccbba6f25e21626ef79fc3e52aee3797c5ba4384af0",
+      "scope_outcome_sha256": "f818bb182937ee4b6fc15fe8d252abbfd0720df31ac2bef1ec87bb5d6c0e1ffd",
+      "scope_peak_bytes": 166785024,
+      "scope_exit_code": 0,
+      "swap_peak_bytes": 0
+    },
+    {
+      "archives": [
+        "SPX/archive/brief/2026-10-02_2b5630c9769c8c46888f9626ffa96e6b8ab8fc3e635791ffb25e7da62a5fbcd4/manifest.json"
+      ],
+      "arguments": [
+        "brief",
+        "SPX",
+        "--offline",
+        "--snapshot",
+        "c60241486915f386c6095f0ccc475f27fa2fcecd11c50e844c9bfe2e522c6aee",
+        "--as-of",
+        "2026-10-02T20:05:00+00:00",
+        "--timeframe",
+        "15m",
+        "--config",
+        "/tmp/elliottwaver-audit-ba9d0ae/b07/run/cli-us-intraday-1/config.yaml",
+        "--output-dir",
+        "/tmp/elliottwaver-audit-ba9d0ae/b07/run/cli-us-intraday-1/reports",
+        "--format",
+        "md",
+        "--json"
+      ],
+      "brief_digest": "d0ad8a1d83a8fed1f4babd760331bc5e9fae3f5d9f80b40b5ef0b23253a73fcd",
+      "cell": "us-intraday",
+      "evidence_as_of": null,
+      "exit_code": 3,
+      "input_snapshot_id": "d6ab1bb5ebe7d5f4f7284ce5ac6f96f806449ce3331f838514e173f365871eaf",
+      "input_with_exact_slot": {
+        "gaps": 0,
+        "snapshot_id": "8305d721aaa0584ad4d00e5807d66f5631d389f2c2c31d2f5a39b62ce3c67a4b",
+        "tail": "47c73b2c1071830586dfcd6f",
+        "warnings": [
+          "YAHOO_UNOFFICIAL_FREE_SOURCE: 免费公开接口，无 SLA",
+          "YAHOO_INDEX_VOLUME_UNAVAILABLE: 指数成交量不作为可比证据",
+          "SOURCE_CACHE_HIT"
+        ]
+      },
+      "input_with_market_cutoff_only": {
+        "gaps": 0,
+        "snapshot_id": "6bc8a922ade95dbf5fcad824670756e254bc0c3dc52d7d728ac7dcd87af0b741",
+        "tail": "47c73b2c1071830586dfcd6f",
+        "warnings": [
+          "YAHOO_UNOFFICIAL_FREE_SOURCE: 免费公开接口，无 SLA",
+          "YAHOO_INDEX_VOLUME_UNAVAILABLE: 指数成交量不作为可比证据",
+          "SOURCE_CACHE_HIT",
+          "STALE_SNAPSHOT"
+        ]
+      },
+      "later_bars_already_complete_but_not_yet_usable": [
+        {
+          "bar_id": "d7878f5cd234f63e03ee414c",
+          "end": "2026-10-02T20:00:00+00:00",
+          "paired_usable_at": "2026-10-02T20:20:00+00:00"
+        }
+      ],
+      "mode": "FROZEN_DATA_REPLAY",
+      "no_issuance_file": true,
+      "result_digest": "3d1a639efd6c573833125713ddd870a82b8640f505038f5d4b6e443206a089b4",
+      "status": "STALE_DATA",
+      "status_diagnostics": [
+        "YAHOO_UNOFFICIAL_FREE_SOURCE",
+        "YAHOO_INDEX_VOLUME_UNAVAILABLE",
+        "SOURCE_CACHE_HIT",
+        "STALE_SNAPSHOT",
+        "ANALYSIS_WINDOW_TRUNCATED",
+        "ZIGZAG_INTRABAR_AMBIGUITY",
+        "COMPOUND_COMPONENT_EVIDENCE_NOT_READY",
+        "EXCLUDED_STRUCTURE",
+        "EXCLUDED_STRUCTURE",
+        "EXCLUDED_STRUCTURE",
+        "SEARCH_LIMITED",
+        "STALE_DATA"
+      ],
+      "receipt_digest": "58a82112a0b56c720c26cabe2ebafa53a69dd5cbc8a8ca5b8ab4ad8786f3f3cf",
+      "stdout_sha256": "97054df46616e00e7773f74ac295d76224ff32a1b4dc1b80b0588d61db9f24d1",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "archive_manifest_sha256": "4cf97ad1b7fa1e736e3a0c70086cfbd163eb5784188aba67b865c8394524e31b",
+      "scope_outcome_sha256": "e74e1795665c786f355a52b72441f4612a671798f3e92deb001aafea0b62050f",
+      "scope_peak_bytes": 219926528,
+      "scope_exit_code": 0,
+      "swap_peak_bytes": 0
+    },
+    {
+      "archives": [
+        "SPX/archive/brief/2026-10-02_5914ad65c597b1cd6f1ed28c8f239f1adced9f065e583cd4031131200d000693/manifest.json"
+      ],
+      "arguments": [
+        "brief",
+        "SPX",
+        "--offline",
+        "--snapshot",
+        "c60241486915f386c6095f0ccc475f27fa2fcecd11c50e844c9bfe2e522c6aee",
+        "--as-of",
+        "2026-10-02T20:20:00+00:00",
+        "--timeframe",
+        "15m",
+        "--config",
+        "/tmp/elliottwaver-audit-ba9d0ae/b07/run/cli-us-intraday-mature-1/config.yaml",
+        "--output-dir",
+        "/tmp/elliottwaver-audit-ba9d0ae/b07/run/cli-us-intraday-mature-1/reports",
+        "--format",
+        "md",
+        "--json"
+      ],
+      "brief_digest": "663d786f642f73a8b345fb34bec2a247b12bc356a91729eea34fed129a2bd2ef",
+      "cell": "us-intraday-mature",
+      "evidence_as_of": null,
+      "exit_code": 0,
+      "input_snapshot_id": "e170601ce23763c7fc17e0c3a2b88ccf2c799d10767fa9143c32506d4f6d5057",
+      "input_with_exact_slot": {
+        "gaps": 0,
+        "snapshot_id": "8305d721aaa0584ad4d00e5807d66f5631d389f2c2c31d2f5a39b62ce3c67a4b",
+        "tail": "47c73b2c1071830586dfcd6f",
+        "warnings": [
+          "YAHOO_UNOFFICIAL_FREE_SOURCE: 免费公开接口，无 SLA",
+          "YAHOO_INDEX_VOLUME_UNAVAILABLE: 指数成交量不作为可比证据",
+          "SOURCE_CACHE_HIT"
+        ]
+      },
+      "input_with_market_cutoff_only": {
+        "gaps": 0,
+        "snapshot_id": "2438b06cd43e59dc144b76076b9b0a6920f83f3c88498ee6e00c7610ab8e701f",
+        "tail": "d7878f5cd234f63e03ee414c",
+        "warnings": [
+          "YAHOO_UNOFFICIAL_FREE_SOURCE: 免费公开接口，无 SLA",
+          "YAHOO_INDEX_VOLUME_UNAVAILABLE: 指数成交量不作为可比证据",
+          "SOURCE_CACHE_HIT"
+        ]
+      },
+      "later_bars_already_complete_but_not_yet_usable": [
+        {
+          "bar_id": "d7878f5cd234f63e03ee414c",
+          "end": "2026-10-02T20:00:00+00:00",
+          "paired_usable_at": "2026-10-02T20:20:00+00:00"
+        }
+      ],
+      "mode": "FROZEN_DATA_REPLAY",
+      "no_issuance_file": true,
+      "result_digest": "88fafb331747e03effadb1ed096f34b21947a4372bfa31c02f73fa369efee7b3",
+      "status": "SEARCH_LIMITED",
+      "status_diagnostics": [
+        "YAHOO_UNOFFICIAL_FREE_SOURCE",
+        "YAHOO_INDEX_VOLUME_UNAVAILABLE",
+        "SOURCE_CACHE_HIT",
+        "ANALYSIS_WINDOW_TRUNCATED",
+        "ZIGZAG_INTRABAR_AMBIGUITY",
+        "COMPOUND_COMPONENT_EVIDENCE_NOT_READY",
+        "EXCLUDED_STRUCTURE",
+        "EXCLUDED_STRUCTURE",
+        "EXCLUDED_STRUCTURE",
+        "SEARCH_LIMITED"
+      ],
+      "receipt_digest": "bdcb588d1e3a5bb83c4ee59b1fce02b857cd881881ca4a80c5b783d80df2a274",
+      "stdout_sha256": "d2ea26b215399eabfaa3b90954ef9b4b1c23369ae2227054ca3cc800efc5c91d",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "archive_manifest_sha256": "03dca961ce7502b24203e982ead0aa7f05eb519e14463b9d9520ee0bbecbb5a9",
+      "scope_outcome_sha256": "15d54c5858422d84582b74c0f252f55d40ab366d63b04c5b167cc1803d4f73e2",
+      "scope_peak_bytes": 220049408,
+      "scope_exit_code": 0,
+      "swap_peak_bytes": 0
+    },
+    {
+      "archives": [
+        "000688.SH/archive/analysis/2025-10-10_51a47ed22d28b3827fdc5d95eb06d8f49757591517557896310d90d8d6c5a61a/manifest.json"
+      ],
+      "arguments": [
+        "analyze",
+        "000688.SH",
+        "--offline",
+        "--snapshot",
+        "386e1f23af90a90e5d4dfddfc8b496d33f5fe32f876a8d1b495d2775d04d0242",
+        "--as-of",
+        "2025-10-10T07:20:00+00:00",
+        "--timeframe",
+        "1w",
+        "--config",
+        "/tmp/elliottwaver-audit-ba9d0ae/b07/run/cli-cn-weekly-2/config.yaml",
+        "--output-dir",
+        "/tmp/elliottwaver-audit-ba9d0ae/b07/run/cli-cn-weekly-2/reports",
+        "--format",
+        "md",
+        "--json"
+      ],
+      "brief_digest": null,
+      "cell": "cn-weekly",
+      "evidence_as_of": null,
+      "exit_code": 0,
+      "input_snapshot_id": "e063fc4b402ad5e6d71f74a2ad18a83872f2c86dcf5f56dae243e229e664faec",
+      "input_with_exact_slot": {
+        "gaps": 0,
+        "snapshot_id": "e063fc4b402ad5e6d71f74a2ad18a83872f2c86dcf5f56dae243e229e664faec",
+        "tail": "4c085010f8af3f775bffd597",
+        "warnings": [
+          "指数无复权因子；价格为原始点位"
+        ]
+      },
+      "input_with_market_cutoff_only": {
+        "gaps": 0,
+        "snapshot_id": "e063fc4b402ad5e6d71f74a2ad18a83872f2c86dcf5f56dae243e229e664faec",
+        "tail": "4c085010f8af3f775bffd597",
+        "warnings": [
+          "指数无复权因子；价格为原始点位"
+        ]
+      },
+      "later_bars_already_complete_but_not_yet_usable": [],
+      "mode": "FROZEN_DATA_REPLAY",
+      "no_issuance_file": true,
+      "result_digest": "d542ac127d4edb473c8c0ebe2456bbdb52747c2addb872257c593b0a148a11f9",
+      "status": "OK",
+      "status_diagnostics": [],
+      "receipt_digest": "9ff10b6fc0d2b3664c7657171f135fb6bab388224b6e7b1bafd7de4604c7e233",
+      "stdout_sha256": "2b8d9cf8c0c5953e2d6bb73497f664c09a441661f0b13508788ebda178094682",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "archive_manifest_sha256": "a321d513884ab839eb1d27cab761937c7dfd64d7e445cf5ab8c5b50ba2a1ffda",
+      "scope_outcome_sha256": "2bd55ab2a867066b0c46bce7de7084704518469ebf196bd4018de26124d66e1d",
+      "scope_peak_bytes": 137908224,
+      "scope_exit_code": 0,
+      "swap_peak_bytes": 0
+    }
+  ]
+}

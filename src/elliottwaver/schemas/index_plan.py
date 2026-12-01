@@ -1,6 +1,6 @@
 """Frozen single-index guidance and append-only observation contracts."""
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -137,6 +137,12 @@ class IndexPlan(Contract):
     periods: tuple[OutlookPeriod, ...] = Field(min_length=1)
     activation_sessions: int = Field(ge=1)
     activation_deadline: AwareDatetime
+    activation_nominal_available_at: AwareDatetime | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    activation_receipt_deadline: AwareDatetime | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     trigger: LevelCondition
     invalidations: tuple[LevelCondition, ...] = Field(min_length=1)
     stage_exits: tuple[LevelCondition, ...] = ()
@@ -152,6 +158,13 @@ class IndexPlan(Contract):
 
     @model_validator(mode="after")
     def verify_policy(self):
+        nominal, receipt = self.activation_nominal_available_at, self.activation_receipt_deadline
+        if (nominal is None) != (receipt is None) or (
+            nominal is not None and not self.activation_deadline <= nominal <= receipt
+        ):
+            raise ValueError(
+                "daily close receipt deadline must follow its frozen nominal availability"
+            )
         if (
             len(self.periods) < self.activation_sessions + self.holding_sessions - 1
             or self.activation_deadline != self.periods[self.activation_sessions - 1].end_at
@@ -177,6 +190,10 @@ class IndexPlan(Contract):
         ):
             raise ValueError("index plan requires ordered full trading sessions")
         return self
+
+    @property
+    def daily_activation_cutoff(self) -> datetime:
+        return self.activation_receipt_deadline or self.activation_deadline
 
 
 class PlanObservation(Contract):

@@ -1,0 +1,1038 @@
+{
+  "scope": "Immutable baseline config parsing and integrity only. No grid replay or forward maturity.",
+  "records": [
+    {
+      "check": "structured-registration-review",
+      "data_fingerprint": "130ced7e2019891e662d880ba99b64b0081b0347e3f143152df70fb35f57dbc9",
+      "kind": "FROZEN_CANDIDATE",
+      "object_counts": {
+        "baselines": 3,
+        "development_counts": 2,
+        "development_files": 3,
+        "development_splits": 2,
+        "development_validation": 2,
+        "feature_order": 39,
+        "parameters": 5,
+        "release": 10,
+        "scope": 5,
+        "symbols": 7
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/cn-index-target-frozen-2026.json",
+      "result": "REGISTRATION_ONLY"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "64d275148cfef6e1468cbc145a6f5f7ae65892946980ecd089ed6a60f7d0c617",
+      "events": [
+        "TARGET_FIRST_20D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2022-12-31",
+        "outcome_as_of": "2022-12-31",
+        "start": "2021-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/cn-index-target-history-2021-2022.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2022-12-31",
+        "start": "2022-07-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "aa4d22aec3ea4516ddbb83242e024de30feb004f2065a3da68028e854e87ed68",
+      "events": [
+        "TARGET_FIRST_20D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2025-12-31",
+        "outcome_as_of": "2026-11-16",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/cn-index-target-v3-2023-2025.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2025-12-31",
+        "start": "2025-07-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "632e9954a79d1ee9416f332b4d21284e5ee998a04bc1672f396db46ca30cf09c",
+      "events": [
+        "CLOSE_BAND_5D_V1",
+        "CLOSE_BAND_20D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-11-16",
+        "outcome_as_of": "2026-11-16",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/cn-probability-release-2026.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 37
+      },
+      "samples": 37,
+      "test": {
+        "end": "2026-11-16",
+        "start": "2026-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "d5536d393846163d91bf3a2191fb140630e27f9248505400de46c6648e85403e",
+      "events": [
+        "CLOSE_BAND_5D_V1",
+        "CLOSE_BAND_20D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5W_V1",
+        "CLOSE_BAND_20W_V1",
+        "CONFIRM_FIRST_8W_V1",
+        "TARGET_FIRST_8W_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2025-12-31",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/e-expanded-2023-2025.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 16,
+        "1w": 8
+      },
+      "samples": 24,
+      "test": {
+        "end": "2025-12-31",
+        "start": "2025-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "structured-registration-review",
+      "data_fingerprint": "86319d59c385a5ae3d450cf53082d981ac2260d4a187817d56986cba1cb3f19d",
+      "kind": "synoptic_endpoint_examples",
+      "object_counts": {
+        "cases": 22
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/elliott-wave-boundaries-v1.json",
+      "result": "REGISTRATION_ONLY"
+    },
+    {
+      "check": "structured-registration-review",
+      "data_fingerprint": "8e9e102548c7b01f76d41f347f7eeb2eb58b3febf72f64b6806b6c127ea990ba",
+      "kind": null,
+      "object_counts": {
+        "groups": 61,
+        "historical_differences": 4,
+        "sources": 26
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/elliott-wave-clauses-v1.yaml",
+      "result": "REGISTRATION_ONLY"
+    },
+    {
+      "check": "structured-registration-review",
+      "data_fingerprint": "d08878136d3f4ff9de175edfbd27251537241e061a27b4e24bedb7c9a60caa0d",
+      "kind": null,
+      "object_counts": {
+        "cases": 8
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/elliott-wave-day-use-cases-v1.json",
+      "result": "REGISTRATION_ONLY"
+    },
+    {
+      "by_split": {
+        "calibration": 132,
+        "development": 345,
+        "holdout": 292
+      },
+      "by_status": {
+        "GAPPED": 19,
+        "PRESENT": 750
+      },
+      "check": "read_sealed_grid",
+      "data_fingerprint": "a5431d813189175ef0173847296bc579197071a408e596741e90b119189eeb00",
+      "grid_digest": "c0e7be15733fb1b27f905308fb172ce133de2cab14bf051471ce9c3ba05e870f",
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/elliott-wave-history-grid-v1.json",
+      "result": "SEALED_GRID_INTEGRITY_VERIFIED_NOT_REPLAYED",
+      "slots": 769
+    },
+    {
+      "check": "load_theory_grid",
+      "data_fingerprint": "44acf5fe03bc989679fe15861b319225982b122fc258a15bd4612a8201453729",
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/elliott-wave-history-v1.yaml",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_count": 4
+    },
+    {
+      "check": "structured-registration-review",
+      "data_fingerprint": "c02dd16abafdadb3fea63615a1217fd633a4f53989a43e9f345c12dda1812b4a",
+      "kind": null,
+      "object_counts": {
+        "cases": 6,
+        "natural_gap": 8
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/elliott-wave-prefix-cases-v1.json",
+      "result": "REGISTRATION_ONLY"
+    },
+    {
+      "check": "structured-registration-review",
+      "data_fingerprint": "b1d5b8b54faa42f499b8106408121896ff3b5be20846a4ed80995bd26f8d91a1",
+      "kind": null,
+      "object_counts": {
+        "cases": 1
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/elliott-wave-weekly-supplement-v1.json",
+      "result": "REGISTRATION_ONLY"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "1b09beb1ecaabba3d0d1d3ab4f5951ede9fc92afbe5ff40e4e9f3ba309cc8f1b",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-09-30",
+        "outcome_as_of": "2026-09-30",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-dev-cn-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-09-30",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "a1eb6c495e58d78dd55fa2bfa6b151476c186bebaaa74d3d14d9aff6bed96fd5",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-09-30",
+        "outcome_as_of": "2026-09-30",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-dev-us-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-09-30",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "cc474933b2e1e88d0b018b56bdd77c51b233b14e12ae33e76bd6559c5747a3cb",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-dev-cn-advance-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2025-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "da3db58d62245e1c21eb49da2272129c63f955f47f4f80b07b909e34226e8a69",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2024-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-dev-cn-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2026-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "c25f78d4b585355694e5a201021ffe2ef7d89570b2378d6f51bdf4e28dd2cadf",
+      "events": [
+        "CLOSE_BAND_2W_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-dev-cn-weekly-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1w": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2025-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "47a16e9ada3aa2f3512747c869ee0ea99df01dc4622387dbf9abc0ccea89e9eb",
+      "events": [
+        "ADVANCE_FIRST_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-dev-us-advance-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2025-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "86610e770eecb37d2d73361cbb55084addb5daf123cb1c1d1f8696f94f50d7b8",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2024-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-dev-us-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2026-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "0cc52b0bb680e905a5daf93198276867844cea404672b5d60a7955b7e83b9a2b",
+      "events": [
+        "CLOSE_BAND_2W_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-dev-us-weekly-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1w": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2025-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "9295ef276a2118d2b509192735ea7878f0df3b4ce7e21819e76a0c952af42614",
+      "events": [
+        "ADVANCE_FIRST_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-11-18",
+        "outcome_as_of": "2026-11-30",
+        "start": "2026-04-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-holdout-cn-advance-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2026-11-18",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "9dd8b3dca77a6adb638bcb511b770b9204317d0048f9f50a1453f0be90a3d13e",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-11-18",
+        "outcome_as_of": "2026-11-30",
+        "start": "2026-04-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-holdout-cn-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2026-11-18",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "babb51419b14f2533be4202701767b37eef3aa06831ec746e003407c0926e1a2",
+      "events": [
+        "CLOSE_BAND_2W_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-11-18",
+        "outcome_as_of": "2026-11-30",
+        "start": "2026-04-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-holdout-cn-weekly-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1w": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2026-11-18",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "1ac0e56c2003d5d1cba63c5770666274e16ea62d43405186bde0eb741489f13e",
+      "events": [
+        "ADVANCE_FIRST_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-11-18",
+        "outcome_as_of": "2026-11-30",
+        "start": "2026-04-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-holdout-us-advance-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-11-18",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "aca44f920506bb77a714a2747d5897b81c7b2def602aa5128e1b973bf8a7c6c4",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-11-18",
+        "outcome_as_of": "2026-11-30",
+        "start": "2026-04-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-holdout-us-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-11-18",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "de71887d15632cff6b7c913eef49e3b400d70ceff6da93c074050050e42f3449",
+      "events": [
+        "CLOSE_BAND_2W_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-11-18",
+        "outcome_as_of": "2026-11-30",
+        "start": "2026-04-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-holdout-us-weekly-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1w": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-11-18",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "88e0b6327310cf8fbcd372aa40519e568732a6718b2fde6255dbdd3ac3affded",
+      "events": [
+        "ADVANCE_FIRST_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2024-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-review-dev-cn-advance-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2026-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "d4cb8d048ce7a42becf2b35dfd6972498c02610220fedd3ea5bb97057ba3d7d2",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2024-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-review-dev-cn-daily-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2026-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "6c3bed615789d73e09ae04d3d02fcae2d58700bfe559f2cb43b610e442fec21b",
+      "events": [
+        "ADVANCE_FIRST_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2024-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-review-dev-us-advance-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2026-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "13bc9cf41467562c2f7d6ddaddce9e423c956a66f1296e7ceccb8f5f976a3b66",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-03-31",
+        "outcome_as_of": "2026-03-31",
+        "start": "2024-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-review-dev-us-daily-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-03-31",
+        "start": "2026-01-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "d1f76706929182f7ee3714de494e53f52a3f2a71123e5a2f03e881c8dec83e4d",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-11-18",
+        "outcome_as_of": "2026-11-30",
+        "start": "2026-04-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-review-holdout-cn-daily-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 7
+      },
+      "samples": 7,
+      "test": {
+        "end": "2026-11-18",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "15915ada00bbe7693fca99d223c83fb5f58cfbf97a675ba2c41dbd98a3aee05a",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-11-18",
+        "outcome_as_of": "2026-11-30",
+        "start": "2026-04-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-history-review-holdout-us-daily-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-11-18",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "ee90013731e199cc75eb56e740fcef9408f02c618c1fde48c17fb71073f58dab",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-12-31",
+        "outcome_as_of": "2026-12-31",
+        "start": "2026-12-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-holdout-cn-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-12-31",
+        "start": "2026-12-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "b2dbcf35380707012358d8b39b63d8895cbbad293f634952ff1247c20dbdb228",
+      "events": [
+        "ADVANCE_FIRST_5D_V1",
+        "OUTLOOK_TARGET_FIRST_5D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1",
+        "CLOSE_BAND_5D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-12-31",
+        "outcome_as_of": "2026-12-31",
+        "start": "2026-12-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/prediction-outlook-holdout-us-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "test": {
+        "end": "2026-12-31",
+        "start": "2026-12-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "61eaab13590176fd83458eb4fc087a824d3d1383f9abd673ba149716fa369618",
+      "events": [
+        "CLOSE_BAND_5D_V1",
+        "CLOSE_BAND_20D_V1",
+        "CONFIRM_FIRST_20D_V1",
+        "TARGET_FIRST_20D_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-09-30",
+        "outcome_as_of": "2026-09-30",
+        "start": "2023-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/roadmap-repair-2026-heldout-smoke.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 4
+      },
+      "samples": 4,
+      "test": {
+        "end": "2026-09-30",
+        "start": "2026-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "structured-registration-review",
+      "data_fingerprint": "ae7dc5d5181717e59d6c1d1cbefb112acb5e746da6a585efb2e1aa268a33151e",
+      "kind": null,
+      "object_counts": {
+        "cases": 10,
+        "perturbations": 5
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/search-usability-baseline-v1.json",
+      "result": "REGISTRATION_ONLY"
+    },
+    {
+      "check": "Settings",
+      "data_fingerprint": "22f8b5f47b4be7f417cee3576446fa01e688bdd72f4ccfacde946c9d17a6aaf5",
+      "engine": "classical_v1",
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/search-usability-v091.yaml",
+      "result": "ACCEPTED_AT_LOAD_ONLY"
+    },
+    {
+      "check": "index_research._protocol",
+      "data_fingerprint": "0f9a88f0cad2aca1ad6e90912ee417e9ab9983f116586019a4017a1bdf883b34",
+      "first_cutoff": "2027-01-12T05:20:00+00:00",
+      "grid_slots": 2,
+      "mode": "FORWARD",
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/single-index-etf-shadow-template-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "8ae14b8d8f383e0bcb8fbe4219e4951e0cfb6505b13f64b1c75dffc4c5d572c6",
+      "events": [
+        "OUTLOOK_TARGET_FIRST_60M_5B_V1"
+      ],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "EVERY_BAR",
+        "end": "2027-02-26",
+        "outcome_as_of": "2027-03-02T22:00:00Z",
+        "start": "2027-01-11",
+        "step": 1
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/single-index-intraday-holdout-v5-template.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "60m": 1
+      },
+      "samples": 1,
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "326b321ad63e8727ec7f1a80640a1bdda8c02ae68778128049944879bd567bc8",
+      "events": [],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2024-06-30",
+        "outcome_as_of": "2024-06-30",
+        "start": "2024-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/wave-engine-acceptance-v1-advanced.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 6,
+        "1w": 1
+      },
+      "samples": 7,
+      "test": {
+        "end": "2024-06-30",
+        "start": "2024-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "84495fb8656ec2db1cecf04def32637876ca89f15425af2327c62f88c85ad42f",
+      "events": [],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-06-30",
+        "outcome_as_of": "2026-06-30",
+        "start": "2026-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/wave-engine-acceptance-v1-us-advanced.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "19da30780756faa5b9eeff62ac620b94a05d2d98b65c62f76d85712940feb8a6",
+      "events": [],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2026-06-30",
+        "outcome_as_of": "2026-06-30",
+        "start": "2026-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/wave-engine-acceptance-v1-us.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 2
+      },
+      "samples": 2,
+      "timeframe": "automatic"
+    },
+    {
+      "check": "evaluation.decisions._load_protocol",
+      "data_fingerprint": "8efacc4dadcd28452df1fc4758d619dead0e5f3b1ae555a0ab5bab8882ebc002",
+      "events": [],
+      "evidence_declaration": null,
+      "grid": {
+        "cadence": "LAST_SESSION_OF_WEEK",
+        "end": "2024-06-30",
+        "outcome_as_of": "2024-06-30",
+        "start": "2024-01-01"
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/wave-engine-acceptance-v1.json",
+      "result": "ACCEPTED_AT_LOAD_ONLY",
+      "sample_timeframes": {
+        "1d": 6,
+        "1w": 1
+      },
+      "samples": 7,
+      "test": {
+        "end": "2024-06-30",
+        "start": "2024-04-01"
+      },
+      "timeframe": "automatic"
+    },
+    {
+      "check": "structured-registration-review",
+      "data_fingerprint": "a32fdec1081c3a1f4141b54973d69e574c677d66f25988950be8e7ad1980aee5",
+      "kind": null,
+      "object_counts": {
+        "samples": 3
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/wave-engine-synthetic-samples.json",
+      "result": "REGISTRATION_ONLY"
+    },
+    {
+      "check": "structured-registration-review",
+      "data_fingerprint": "f45627fdee350e7b25566124496ffd1af72aadab103b2134a0306c00eb7f467d",
+      "kind": null,
+      "object_counts": {
+        "fixtures": 9
+      },
+      "operational_claim": "NONE_FROM_CONFIG_ONLY",
+      "path": "docs/protocols/wave-engine-variant-fixtures.json",
+      "result": "REGISTRATION_ONLY"
+    }
+  ]
+}

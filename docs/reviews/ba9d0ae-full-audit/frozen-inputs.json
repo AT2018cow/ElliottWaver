@@ -1,0 +1,290 @@
+{
+  "scope": "independent read-only source and prepared-data verification, no engine or issuance",
+  "mode": "FROZEN_DATA_REPLAY",
+  "baseline": "ba9d0ae9441ee895d988f8147f5af41bd5cf4813",
+  "protocol": "docs/protocols/search-usability-baseline-v1.json",
+  "protocol_sha256": "36980f69663ccac826ba868f4706e1de9744754a7ee260aa918c241b59a136a3",
+  "unique_sources": 7,
+  "cells": [
+    {
+      "id": "cn-trend",
+      "source": {
+        "symbol": "000688.SH",
+        "timeframe": "1d",
+        "feed": "sina-index",
+        "adjustment": "none",
+        "root": ".cache/elliottwaver",
+        "snapshot_id": "386e1f23af90a90e5d4dfddfc8b496d33f5fe32f876a8d1b495d2775d04d0242"
+      },
+      "source_manifest_sha256": "818e4796e0da5e55304f050ea3e7b70a4548627720cec99cc496b0f54cddb55f",
+      "source_as_of": "2026-11-24T07:02:29.275338+00:00",
+      "source_fetched_at": "2026-11-24T07:02:11.942869+00:00",
+      "request": {
+        "symbol": "000688.SH",
+        "timeframe": "1d",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2026-05-25T07:20:00Z",
+        "bar_end_at": "2026-05-25T07:00:00Z"
+      },
+      "entrypoint": "brief",
+      "prepared_snapshot_id": "d326dde594628a6999207750e5c83cd28c15367ba262f8da7b43d27aaab3a8dd",
+      "prepared_bars": 1090,
+      "prepared_missing_intervals": 0,
+      "prepared_tail_bar_id": "0f200abc70903b2cee61300c",
+      "prepared_tail_start": "2026-05-25T01:30:00+00:00",
+      "signal_bar_id": "0f200abc70903b2cee61300c"
+    },
+    {
+      "id": "cn-drop",
+      "source": {
+        "symbol": "000688.SH",
+        "timeframe": "1d",
+        "feed": "sina-index",
+        "adjustment": "none",
+        "root": ".cache/elliottwaver",
+        "snapshot_id": "386e1f23af90a90e5d4dfddfc8b496d33f5fe32f876a8d1b495d2775d04d0242"
+      },
+      "source_manifest_sha256": "818e4796e0da5e55304f050ea3e7b70a4548627720cec99cc496b0f54cddb55f",
+      "source_as_of": "2026-11-24T07:02:29.275338+00:00",
+      "source_fetched_at": "2026-11-24T07:02:11.942869+00:00",
+      "request": {
+        "symbol": "000688.SH",
+        "timeframe": "1d",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2025-10-10T07:20:00Z",
+        "bar_end_at": "2025-10-10T07:00:00Z"
+      },
+      "entrypoint": "brief",
+      "prepared_snapshot_id": "d2e96252532fe7025485c6844eb562d23b0cbe1d3c440741903aa87fdf3ccdce",
+      "prepared_bars": 941,
+      "prepared_missing_intervals": 0,
+      "prepared_tail_bar_id": "c8f512584eac0862bc3c6e38",
+      "prepared_tail_start": "2025-10-10T01:30:00+00:00",
+      "signal_bar_id": "c8f512584eac0862bc3c6e38"
+    },
+    {
+      "id": "us-sideways",
+      "source": {
+        "symbol": "SPX",
+        "timeframe": "1d",
+        "feed": "yahoo-index",
+        "adjustment": "none",
+        "root": "reports/index-execution-validation/2026-11-25-spx-spy-v1/cache",
+        "snapshot_id": "eb78a2caba3a47f9db7a3881ad72be1ca765adc0c06f101c01148b2580a1a9e7"
+      },
+      "source_manifest_sha256": "f82dc43947a0458e909081715499c088fb777e1b771882a4b2547ea4572611ab",
+      "source_as_of": "2026-11-20T21:30:00+00:00",
+      "source_fetched_at": "2026-11-23T07:08:02.331849+00:00",
+      "request": {
+        "symbol": "SPX",
+        "timeframe": "1d",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2025-11-15T05:20:00Z",
+        "bar_end_at": "2025-11-15T05:00:00Z"
+      },
+      "entrypoint": "brief",
+      "prepared_snapshot_id": "76984d244d6e7d4bcf6140d8876c9d96e1c21f58ee1cb5cb1b0176c4d5f9ccd2",
+      "prepared_bars": 246,
+      "prepared_missing_intervals": 0,
+      "prepared_tail_bar_id": "17b501aeab574875b4a8d718",
+      "prepared_tail_start": "2025-11-14T05:00:00+00:00",
+      "signal_bar_id": "17b501aeab574875b4a8d718"
+    },
+    {
+      "id": "cn-weekly",
+      "source": {
+        "symbol": "000688.SH",
+        "timeframe": "1d",
+        "feed": "sina-index",
+        "adjustment": "none",
+        "root": ".cache/elliottwaver",
+        "snapshot_id": "386e1f23af90a90e5d4dfddfc8b496d33f5fe32f876a8d1b495d2775d04d0242"
+      },
+      "source_manifest_sha256": "818e4796e0da5e55304f050ea3e7b70a4548627720cec99cc496b0f54cddb55f",
+      "source_as_of": "2026-11-24T07:02:29.275338+00:00",
+      "source_fetched_at": "2026-11-24T07:02:11.942869+00:00",
+      "request": {
+        "symbol": "000688.SH",
+        "timeframe": "1w",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2025-10-10T07:20:00Z",
+        "bar_end_at": "2025-10-10T07:00:00Z"
+      },
+      "entrypoint": "analyze",
+      "prepared_snapshot_id": "e063fc4b402ad5e6d71f74a2ad18a83872f2c86dcf5f56dae243e229e664faec",
+      "prepared_bars": 198,
+      "prepared_missing_intervals": 0,
+      "prepared_tail_bar_id": "4c085010f8af3f775bffd597",
+      "prepared_tail_start": "2025-10-09T01:30:00+00:00",
+      "signal_bar_id": "c8f512584eac0862bc3c6e38"
+    },
+    {
+      "id": "us-weekly",
+      "source": {
+        "symbol": "SPX",
+        "timeframe": "1d",
+        "feed": "yahoo-index",
+        "adjustment": "none",
+        "root": "reports/index-execution-validation/2026-11-25-spx-spy-v1/cache",
+        "snapshot_id": "eb78a2caba3a47f9db7a3881ad72be1ca765adc0c06f101c01148b2580a1a9e7"
+      },
+      "source_manifest_sha256": "f82dc43947a0458e909081715499c088fb777e1b771882a4b2547ea4572611ab",
+      "source_as_of": "2026-11-20T21:30:00+00:00",
+      "source_fetched_at": "2026-11-23T07:08:02.331849+00:00",
+      "request": {
+        "symbol": "SPX",
+        "timeframe": "1w",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2026-05-30T04:20:00Z",
+        "bar_end_at": "2026-05-30T04:00:00Z"
+      },
+      "entrypoint": "analyze",
+      "prepared_snapshot_id": "2fe229d2611b6a9246214fcc0bf3b482cd2c0032c4b0a3d0e8dca17e2cf7ba94",
+      "prepared_bars": 79,
+      "prepared_missing_intervals": 0,
+      "prepared_tail_bar_id": "e4f72c60b46337d4224c27a6",
+      "prepared_tail_start": "2026-05-26T04:00:00+00:00",
+      "signal_bar_id": "911f1032e22b2e29ad06d350"
+    },
+    {
+      "id": "cn-intraday",
+      "source": {
+        "symbol": "000688.SH",
+        "timeframe": "15m",
+        "feed": "tencent-cn-index",
+        "adjustment": "none",
+        "root": ".cache/elliottwaver",
+        "snapshot_id": "7b13c70e66bc4d703fa164ae525e366c3f02cb9fcc9a4f6eac8da425fe7209e1"
+      },
+      "source_manifest_sha256": "def3c0f9d928e011576b96b85747880dc231e429c43401efc716d6a4a7c6b53b",
+      "source_as_of": "2026-11-24T07:02:44.167994+00:00",
+      "source_fetched_at": "2026-11-24T07:02:46.142650+00:00",
+      "request": {
+        "symbol": "000688.SH",
+        "timeframe": "15m",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2026-09-01T06:45:00Z",
+        "bar_end_at": "2026-09-01T06:45:00Z"
+      },
+      "entrypoint": "brief",
+      "prepared_snapshot_id": "3e2323ce6dbc00fea8cf54c09d440b058e667248c07980d2193a34e5acabef80",
+      "prepared_bars": 1135,
+      "prepared_missing_intervals": 0,
+      "prepared_tail_bar_id": "b2e819046e2528210bed97a8",
+      "prepared_tail_start": "2026-09-01T06:30:00+00:00",
+      "signal_bar_id": "b2e819046e2528210bed97a8"
+    },
+    {
+      "id": "us-intraday",
+      "source": {
+        "symbol": "SPX",
+        "timeframe": "15m",
+        "feed": "yahoo-index",
+        "adjustment": "none",
+        "root": ".cache/yahoo-test",
+        "snapshot_id": "c60241486915f386c6095f0ccc475f27fa2fcecd11c50e844c9bfe2e522c6aee"
+      },
+      "source_manifest_sha256": "60506fd28b6369a3a72739299759d04f9a75414c169eb8435a89f12cde829d72",
+      "source_as_of": "2026-11-20T21:30:00+00:00",
+      "source_fetched_at": "2026-11-23T07:08:02.331849+00:00",
+      "request": {
+        "symbol": "SPX",
+        "timeframe": "15m",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2026-10-02T20:05:00Z",
+        "bar_end_at": "2026-10-02T19:45:00Z"
+      },
+      "entrypoint": "brief",
+      "prepared_snapshot_id": "8305d721aaa0584ad4d00e5807d66f5631d389f2c2c31d2f5a39b62ce3c67a4b",
+      "prepared_bars": 649,
+      "prepared_missing_intervals": 0,
+      "prepared_tail_bar_id": "47c73b2c1071830586dfcd6f",
+      "prepared_tail_start": "2026-10-02T19:30:00+00:00",
+      "signal_bar_id": "47c73b2c1071830586dfcd6f"
+    },
+    {
+      "id": "ndx-known-gap",
+      "source": {
+        "root": ".cache/yahoo-test",
+        "snapshot_id": "9804a7a430d732efb2acfd482b2d94179c1056a4e4833a679a0e56402cc81717",
+        "symbol": "NDX",
+        "feed": "yahoo-index",
+        "adjustment": "none",
+        "timeframe": "15m"
+      },
+      "source_manifest_sha256": "b0d1f05b6a3fbcbeda6fbd0ae47731fe49c7e81a88c6470423df77979ade2dc9",
+      "source_as_of": "2026-11-20T21:30:00+00:00",
+      "source_fetched_at": "2026-11-23T07:08:27.862058+00:00",
+      "request": {
+        "symbol": "NDX",
+        "timeframe": "15m",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2026-11-05T19:35:00+00:00",
+        "bar_end_at": "2026-11-05T19:15:00+00:00"
+      },
+      "entrypoint": "brief",
+      "prepared_snapshot_id": "4a2794749dffda754d68d9a78733c2e581632dde4cf68eddec938aee924a37d8",
+      "prepared_bars": 1261,
+      "prepared_missing_intervals": 6,
+      "prepared_tail_bar_id": "a4a3502e55b4a3ed0f695194",
+      "prepared_tail_start": "2026-11-05T19:00:00+00:00",
+      "signal_bar_id": "a4a3502e55b4a3ed0f695194"
+    },
+    {
+      "id": "cn-000688-retention",
+      "source": {
+        "root": ".cache/elliottwaver",
+        "snapshot_id": "e753d88e54dfcbf86440e7f2295236294fd7d64f902ccae8bf7962178268fa2a",
+        "symbol": "000688.SH",
+        "feed": "sina-index",
+        "adjustment": "none",
+        "timeframe": "1d"
+      },
+      "source_manifest_sha256": "c80be986ce2eface096f56cb8e436e0a889ffbcc44ab8de2648e04dd857df2f9",
+      "source_as_of": "2026-11-28T18:07:18.522031+00:00",
+      "source_fetched_at": "2026-11-28T18:07:25.598968+00:00",
+      "request": {
+        "symbol": "000688.SH",
+        "timeframe": "1d",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2026-11-28T18:07:18.522031Z",
+        "bar_end_at": "2026-11-27T07:00:00+00:00"
+      },
+      "entrypoint": "analyze",
+      "prepared_snapshot_id": "e753d88e54dfcbf86440e7f2295236294fd7d64f902ccae8bf7962178268fa2a",
+      "prepared_bars": 1215,
+      "prepared_missing_intervals": 0,
+      "prepared_tail_bar_id": "1e0f904e8c9e1c7a9d18a557",
+      "prepared_tail_start": "2026-11-27T01:30:00+00:00",
+      "signal_bar_id": "1e0f904e8c9e1c7a9d18a557"
+    },
+    {
+      "id": "cn-000698-retention",
+      "source": {
+        "root": ".cache/elliottwaver",
+        "snapshot_id": "9f3fcd50af088984f154e76b4694b23dd440b98be76aaec5b416c4eb321bc412",
+        "symbol": "000698.SH",
+        "feed": "sina-index",
+        "adjustment": "none",
+        "timeframe": "1d"
+      },
+      "source_manifest_sha256": "e38de722de6a832746f7faad3b8e9ff986b493ba6d528446f9d8dad43df4c775",
+      "source_as_of": "2026-11-28T18:38:07.971277+00:00",
+      "source_fetched_at": "2026-11-28T18:38:12.387217+00:00",
+      "request": {
+        "symbol": "000698.SH",
+        "timeframe": "1d",
+        "mode": "FROZEN_DATA_REPLAY",
+        "as_of": "2026-11-28T18:38:07.971277Z",
+        "bar_end_at": "2026-11-27T07:00:00+00:00"
+      },
+      "entrypoint": "analyze",
+      "prepared_snapshot_id": "9f3fcd50af088984f154e76b4694b23dd440b98be76aaec5b416c4eb321bc412",
+      "prepared_bars": 1215,
+      "prepared_missing_intervals": 0,
+      "prepared_tail_bar_id": "b2863b7de14a9ea0aa4b7e1d",
+      "prepared_tail_start": "2026-11-27T01:30:00+00:00",
+      "signal_bar_id": "b2863b7de14a9ea0aa4b7e1d"
+    }
+  ]
+}

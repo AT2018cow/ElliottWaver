@@ -106,6 +106,12 @@ def _check_publication_time(brief: Brief, readable_at: datetime) -> None:
     outlook = brief.outlook
     if readable_at < max(brief.evidence_as_of or brief.as_of, brief.generated_at):
         raise ValueError("publication clock precedes analysis")
+    if (
+        brief.index_context
+        and (reference_cutoff := brief.index_context.reference_evidence_as_of)
+        and readable_at < reference_cutoff
+    ):
+        raise ValueError("publication clock precedes the reference evidence cutoff")
     if outlook and outlook.issued_at and readable_at < outlook.issued_at:
         raise ValueError("publication clock precedes frozen outlook")
     if any(
@@ -135,6 +141,8 @@ def read_issuance(directory: Path, brief: Brief) -> datetime | None:
     if manifest["schema_version"] != "1.3" and not (
         manifest["schema_version"] in {"1.4", "1.5"} and manifest.get("mode") == "LIVE"
     ):
+        if brief.issuance_required:
+            raise ValueError("brief requires a publication receipt")
         return None
     receipt = json.loads((directory / ISSUANCE_FILE).read_bytes())
     checksum = receipt.pop("receipt_sha256")
@@ -900,6 +908,14 @@ def _evidence_details(title: str, lines: tuple[str, ...]) -> str:
 def read_brief_report(
     directory: Path, *, expected_digest: str | None = None
 ) -> tuple[Brief, AnalysisResult]:
+    brief, main, _ = read_brief_report_components(directory, expected_digest=expected_digest)
+    return brief, main
+
+
+def read_brief_report_components(
+    directory: Path, *, expected_digest: str | None = None
+) -> tuple[Brief, AnalysisResult, AnalysisResult | None]:
+    """Read the brief and both analyses from the same verified archive."""
     try:
         manifest = json.loads((directory / "manifest.json").read_text())
         files = manifest["files"]
@@ -926,6 +942,8 @@ def read_brief_report(
                 payload[name] = json.loads(data)
         brief_raw = payload["brief.json"]
         brief = Brief.model_validate(brief_raw)
+        if brief.issuance_required and (brief.mode != "LIVE" or not requires_receipt):
+            raise ValueError("brief requires a LIVE publication receipt")
         business_digest = digest(
             {k: v for k, v in brief_raw.items() if k not in {"brief_digest", "generated_at"}}
         )
@@ -955,6 +973,7 @@ def read_brief_report(
                 or result.result_digest != expected.result_digest
                 or result.input_snapshot_id != expected.input_snapshot_id
                 or result.instrument.canonical_symbol != brief.symbol
+                or result.mode != brief.mode
                 or result.as_of != brief.as_of
                 or result.evidence_as_of != brief.evidence_as_of
                 or result.observation_scope != expected.observation_scope
@@ -969,8 +988,9 @@ def read_brief_report(
         result = checked_analysis("daily.json", brief)
         if brief.daily_fallback is not None and result.feed != brief.daily_fallback.selected_feed:
             raise ValueError("fallback brief does not use the audited source")
-        if brief.weekly is not None:
-            checked_analysis("weekly.json", brief.weekly)
+        weekly = checked_analysis("weekly.json", brief.weekly) if brief.weekly is not None else None
+        if weekly is None and "weekly.json" in payload:
+            raise ValueError("weekly analysis does not belong to this brief")
         for relation in brief.wave_relations:
             if (pair := relation.target_confluence) is not None and pair.max_distance != max(
                 0.5 * (brief.decision_atr or 0), 2 * result.instrument.tick_size
@@ -995,7 +1015,7 @@ def read_brief_report(
             raise ValueError("invalid index guidance report version, mode or input")
         if requires_receipt:
             read_issuance(directory, brief)
-        return brief, result
+        return brief, result, weekly
     except (
         OSError,
         TypeError,
@@ -1020,6 +1040,11 @@ def publish_brief(
         raise ExportError("Unsupported brief format")
     if run.result.input_snapshot_id != run.prepared.snapshot_id:
         raise ExportError("Brief result does not match the prepared input snapshot")
+    if any(
+        result is not None and result.mode != run.brief.mode
+        for result in (run.result, run.weekly_result)
+    ):
+        raise ExportError("Brief and analysis results must have the same mode")
     render_identity = [
         run.brief.brief_digest,
         formats,

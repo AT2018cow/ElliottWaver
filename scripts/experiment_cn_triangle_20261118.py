@@ -19,14 +19,15 @@ import math
 import random
 import subprocess
 from collections import Counter
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from elliottwaver import ENGINE_VERSION
 from elliottwaver.config import load_settings, long_term_settings
 from elliottwaver.data.adjustment import adjust_to_basis
-from elliottwaver.data.periods import as_weekly
+from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.periods import as_weekly, covers_daily_session
 from elliottwaver.data.quality import missing_intervals
 from elliottwaver.data.resample import weekly_bars
 from elliottwaver.data.snapshots import SnapshotStore
@@ -40,6 +41,7 @@ from elliottwaver.engine.subwaves import (
     is_completed_contracting_triangle,
 )
 from elliottwaver.engine.zigzag import extract
+from elliottwaver.errors import DataError
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
 from elliottwaver.service import prepare_bundle
 from elliottwaver.util import atomic_write, digest
@@ -260,14 +262,58 @@ def _future_bars(
             return tuple(future), "INCOMPLETE_DATA"
         return tuple(future), None
 
+    # A declared calendar may disappear with the data. Anchor the cohort to
+    # independent exchange sessions before examining the observed weekly bars.
+    try:
+        calendar = load_calendar(
+            bundle.instrument, decision_date, decision_date + timedelta(days=horizon * 9)
+        )
+    except DataError:
+        return (), "INCOMPLETE_DATA"
+    weeks = {}
+    for session in calendar.sessions:
+        if (
+            session.date > decision_date
+            and session.date.isocalendar()[:2] != decision_date.isocalendar()[:2]
+        ):
+            weeks.setdefault(session.date.isocalendar()[:2], []).append(session)
+    expected = tuple(weeks.values())[:horizon]
+    observed_until = max(
+        bundle.bars[-1].session_date,
+        bundle.raw_daily_context[-1].session_date
+        if bundle.raw_daily_context
+        else bundle.bars[-1].session_date,
+    )
+    within = tuple(week for week in expected if week[-1].date <= observed_until)
+    declared = set(bundle.sessions)
+    daily = {
+        bar.session_date: (bar, raw)
+        for bar, raw in zip(bundle.daily_context, bundle.raw_daily_context, strict=True)
+    }
+    by_day = {bar.session_date: bar for bar in bundle.bars}
     if bundle.provenance.adjustment == "basis_date_qfq":
-        raw = [bar for bar in bundle.raw_daily_context if bar.session_date > decision_date]
+        raw = tuple(daily[s.date][1] for week in within for s in week if s.date in daily)
         adjusted = adjust_to_basis(raw, bundle.factors, basis_date=decision_date) if raw else ()
-        weekly = weekly_bars(adjusted, bundle.sessions)
-    else:
-        weekly = [bar for bar in bundle.bars if bar.session_date > decision_date]
-    future = tuple(weekly[:horizon])
-    return future, None if len(future) == horizon else "RIGHT_CENSORED"
+        days = tuple(s.date for week in within for s in week)
+        by_day = {bar.session_date: bar for bar in weekly_bars(adjusted, days)}
+    future = tuple(
+        by_day[week[-1].date]
+        for week in within
+        if week[-1].date in by_day
+        and {s.date for s in week}
+        == {d for d in declared if d.isocalendar()[:2] == week[0].date.isocalendar()[:2]}
+        and (
+            not daily
+            or all(
+                s.date in daily
+                and covers_daily_session(*daily[s.date], bundle, s.date, s.open_at, s.close_at)
+                for s in week
+            )
+        )
+    )
+    if len(future) != len(within):
+        return future, "INCOMPLETE_DATA"
+    return future, None if len(within) == horizon else "RIGHT_CENSORED"
 
 
 def _event_label(

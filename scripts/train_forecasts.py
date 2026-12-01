@@ -510,6 +510,7 @@ def train(
         cohorts[cohort]
         cohort_symbols[cohort].add(decision["symbol"])
     seen_events = set()
+    label_cutoff = protocol["grid"].get("outcome_as_of")
     for event in events:
         identity = (
             event["decision_id"],
@@ -528,6 +529,11 @@ def train(
             raise ValueError("Event does not match decision or training protocol")
         label = _label(event["event_id"], event["status"])
         if label is None or not decision.get("features") or not event.get("due_date"):
+            continue
+        if label_cutoff and (
+            not event.get("label_available_at")
+            or not _label_within_cutoff(event, decision, label_cutoff)
+        ):
             continue
         timestamps = _intraday_times(event, decision)
         if timestamps is None:
@@ -1079,6 +1085,7 @@ def _forward_evidence(
                 or digest(decision.get("outlook")) != digest(receipt.outlook)
                 or _as_utc(datetime.fromisoformat(decision["as_of"])) != receipt.as_of
                 or decision.get("decision_at") != issued.readable_at.isoformat()
+                or decision.get("issued_readable_at") != issued.readable_at.isoformat()
                 or not sealed_at
                 < receipt.as_of
                 <= receipt.generated_at
@@ -1169,6 +1176,10 @@ def score(
     if data_status not in {"HISTORICAL_HOLDOUT", "SEALED_FORWARD_HOLDOUT"}:
         raise ValueError("Holdout is not an independent sealed holdout")
     forward = data_status == "SEALED_FORWARD_HOLDOUT"
+    if forward and manifest.get("evidence", {}).get("mode") != "VERIFIED_ISSUANCE_RECEIPTS":
+        raise ValueError(
+            "Forward holdout has no verified issuance evidence; regenerate the evaluation"
+        )
     if forward and (seal_path is None or issued_reports is None):
         raise ValueError("Forward holdout requires a seal and verified live reports")
     study_mode = "DECISION_TIME" if forward else "RETROSPECTIVE"

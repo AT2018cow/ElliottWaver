@@ -13,6 +13,8 @@ from elliottwaver.errors import DataError, SourceError
 from elliottwaver.schemas.market import Bar, Instrument, MarketDataBundle, Provenance
 from elliottwaver.util import digest
 
+INTRADAY_PARSER_VERSION = "alpaca-rest-v2-intraday-receipts"
+
 
 class AlpacaProvider:
     def __init__(self, config: DataConfig, *, feed: str = "sip", http=None):
@@ -179,7 +181,7 @@ class AlpacaProvider:
                 minutes=self.config.delayed_access_buffer_minutes
             )
 
-            def convert_minutes(rows):
+            def convert_minutes(rows, received_at):
                 result = []
                 for row in rows:
                     opened = datetime.fromisoformat(row["t"].replace("Z", "+00:00"))
@@ -201,7 +203,7 @@ class AlpacaProvider:
                             end_at=closed,
                             available_at=available,
                             session_date=day,
-                            observed_at=observed,
+                            observed_at=received_at,
                             open=row["o"],
                             high=row["h"],
                             low=row["l"],
@@ -212,12 +214,14 @@ class AlpacaProvider:
                     )
                 return normalize_bars(result)
 
-            raw_native = convert_minutes(
-                self._pages(instrument.provider_symbol, begin, cutoff, "raw", target, native)
+            raw_rows = self._pages(instrument.provider_symbol, begin, cutoff, "raw", target, native)
+            raw_received = datetime.now(UTC)
+            adjusted_rows = self._pages(
+                instrument.provider_symbol, begin, cutoff, "all", target, native
             )
-            adjusted_native = convert_minutes(
-                self._pages(instrument.provider_symbol, begin, cutoff, "all", target, native)
-            )
+            observed = datetime.now(UTC)
+            raw_native = convert_minutes(raw_rows, raw_received)
+            adjusted_native = convert_minutes(adjusted_rows, observed)
             raw_bars = aggregate_intraday(
                 raw_native,
                 calendar,
@@ -265,6 +269,7 @@ class AlpacaProvider:
                 adjustment="provider_all",
                 price_coordinate_id=coordinate,
                 basis_date=target,
+                parser_version=INTRADAY_PARSER_VERSION if timeframe.endswith("m") else "1",
                 source_timeframe="1m"
                 if timeframe == "1m"
                 else "5m"

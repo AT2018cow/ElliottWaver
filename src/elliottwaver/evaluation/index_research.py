@@ -11,10 +11,16 @@ from random import Random
 from zoneinfo import ZoneInfo
 
 from elliottwaver.data.calendar import load_calendar
-from elliottwaver.data.periods import available_pairs, bar_available
+from elliottwaver.data.periods import (
+    available_pairs,
+    background_bundle,
+    bar_available,
+    coherent_bar_prices,
+    covers_daily_session,
+)
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
-from elliottwaver.errors import InputError
+from elliottwaver.errors import DataError, InputError
 from elliottwaver.evaluation.forward import live_reports
 from elliottwaver.evaluation.index_execution import (
     EXIT_POLICIES,
@@ -23,7 +29,12 @@ from elliottwaver.evaluation.index_execution import (
 )
 from elliottwaver.evaluation.index_plans import published_plan_transitions, settle_index_track
 from elliottwaver.index_guidance import transition_plan_digest
-from elliottwaver.index_intraday import ParentIssuance, intraday_transition_id, verify_price_basis
+from elliottwaver.index_intraday import (
+    ParentIssuance,
+    _check_track,
+    intraday_transition_id,
+    verify_price_basis,
+)
 from elliottwaver.schemas.index_execution import (
     ExecutionSignal,
     Split,
@@ -176,14 +187,30 @@ def _check_intraday_witness(plan, parent, issued, scan, received, track, store, 
     ):
         raise InputError("Intraday receipt does not match its preserved 15m evidence")
     daily = store.load(plan.input_snapshot_id)
+    origin = ParentIssuance(parent.brief_digest, issued, daily, identity)
+    ready = max(scan.as_of, scan.generated_at) if scan.mode == "LIVE" else scan.as_of
+    if ready > received:
+        raise InputError("Intraday scan was not visible by its receipt cutoff")
     price_basis = verify_price_basis(
         plan,
-        ParentIssuance(parent.brief_digest, issued, daily, identity),
+        origin,
         child,
-        observed_cutoff=received,
+        observed_cutoff=ready,
     )
     if price_basis != (track.price_basis, track.basis_sessions, track.basis_observable_at):
         raise InputError("Intraday receipt does not match its recorded cross-feed proof")
+    hourly = None
+    if hour := next((item for item in context.inputs if item.timeframe == "60m"), None):
+        try:
+            hourly = store.load(hour.snapshot_id)
+        except DataError:
+            try:
+                hourly = background_bundle(child, "60m", as_of=scan.as_of)
+            except DataError as exc:
+                raise InputError("Intraday receipt has no preserved 60m background") from exc
+        if hourly.timeframe != "60m" or hourly.snapshot_id != hour.snapshot_id:
+            raise InputError("Intraday receipt has a different 60m background")
+    derived = _check_track(plan, origin, child, hourly, ready)
     pairs = {raw.bar_id: (bar, raw) for bar, raw in zip(child.bars, child.raw_bars, strict=True)}
     for item in track.variants:
         if item.status != "TRIGGERED":
@@ -200,6 +227,10 @@ def _check_intraday_witness(plan, parent, issued, scan, received, track, store, 
             or not bar_available(*pair, live) <= item.observable_at <= received
         ):
             raise InputError("Intraday trigger has no matching contemporaneously preserved bar")
+        if item not in derived.variants:
+            raise InputError(
+                "Intraday trigger disagrees with its frozen method and preserved prices"
+            )
     return True
 
 
@@ -209,7 +240,7 @@ def _signal(
     if observation.activation_at is None or observation.due_at is None:
         return None
     ready = max(plan.issued_at, report_time, observed_at, observation.activation_at)
-    if ready > plan.activation_deadline or ready >= observation.due_at:
+    if ready > plan.daily_activation_cutoff or ready >= observation.due_at:
         return None
     if cancellation is not None and cancellation <= ready:
         return None
@@ -268,12 +299,14 @@ def _register_plans(
                     )
 
     market_bars = {}
+    archived_coverage = {}
     if source is not None:
         market_bars = {
             bar.session_date: (bar, raw, max(bar.usable_at, raw.usable_at))
             for bar, raw in available_pairs(source.bars, source.raw_bars, data_cutoff)
         }
     else:
+        by_date = {item.date: item for item in index_sessions}
         for session, items in observed.items():
             for brief, received in sorted(items, key=lambda item: item[1]):
                 prepared = snapshot_store.load(brief.input_snapshot_id)
@@ -292,7 +325,13 @@ def _register_plans(
                     > received
                 ):
                     raise InputError("Live receipt has no contemporaneously preserved index bar")
-                market_bars.setdefault(session, (bar, raw, received))
+                if session not in market_bars:
+                    market_bars[session] = bar, raw, received
+                    exchange = by_date.get(session)
+                    if exchange and covers_daily_session(
+                        bar, raw, prepared, session, exchange.open_at, exchange.close_at
+                    ):
+                        archived_coverage[session] = exchange.open_at, exchange.close_at
     published_transitions = defaultdict(list)
     daily_by_digest = {brief.brief_digest: brief for brief, _ in daily_archives}
     for newer, received in daily_archives:
@@ -543,8 +582,22 @@ def _register_plans(
                     plan_row["geometry_status"] = "MISSING_BAR"
                     break
                 bar, raw, availability = evidence
+                covered = (
+                    covers_daily_session(
+                        bar, raw, source, period.end_session, period.start_at, period.end_at
+                    )
+                    if source is not None
+                    else archived_coverage.get(period.end_session)
+                    == (period.start_at, period.end_at)
+                )
+                if not covered:
+                    plan_row["geometry_status"] = "MISSING_SESSION_BAR"
+                    break
+                if not coherent_bar_prices(bar, raw, plan.adjustment):
+                    plan_row["geometry_status"] = "PRICE_BASIS_UNVERIFIED"
+                    break
                 prefix = max(prefix, availability)
-                if prefix > plan.activation_deadline:
+                if prefix > plan.daily_activation_cutoff:
                     break
                 if plan.trigger.price < bar.close <= plan.max_entry_index_price:
                     by_split[slot.split]["GEOMETRY"].append(

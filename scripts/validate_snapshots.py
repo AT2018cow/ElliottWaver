@@ -11,12 +11,63 @@ from elliottwaver import ENGINE_VERSION
 from elliottwaver.config import large_degree_settings, load_settings, long_term_settings
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.evaluation.replay import replay
-from elliottwaver.schemas.market import AnalysisRequest
+from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
 from elliottwaver.service import AnalysisService, prepare_bundle
 from elliottwaver.timeframes import normalize_timeframe
 from elliottwaver.util import atomic_write, canonical_json, digest
 from elliottwaver.visualization.chart_builder import svg_chart
 from elliottwaver.visualization.report_formatter import publish_report
+
+
+def validate_replay_prefixes(
+    service: AnalysisService, bundle: MarketDataBundle, *, allow_gaps: bool
+) -> int:
+    """Compare full-snapshot replay with physically separate, bounded inputs."""
+    first = max(0, len(bundle.bars) - 3)
+    slots = []
+    for i in range(max(first, 59), len(bundle.bars)):
+        bar, raw = bundle.bars[i], bundle.raw_bars[i]
+        cutoff = max(bar.available_at or bar.end_at, raw.available_at or raw.end_at)
+        if bar.is_final and raw.is_final and cutoff <= bundle.as_of:
+            slots.append((i, raw, cutoff))
+    results = replay(
+        bundle,
+        service,
+        start_bar_end_at=bundle.raw_bars[first].end_at,
+        allow_gaps=allow_gaps,
+    )
+    for (i, raw, cutoff), historical in zip(slots, results, strict=True):
+        prefix = MarketDataBundle(
+            instrument=bundle.instrument,
+            timeframe=bundle.timeframe,
+            as_of=bundle.as_of,
+            bars=bundle.bars[: i + 1],
+            raw_bars=bundle.raw_bars[: i + 1],
+            factors=tuple(f for f in bundle.factors if f.effective_date <= raw.session_date),
+            provenance=bundle.provenance.model_copy(update={"basis_date": raw.session_date}),
+            sessions=bundle.sessions,
+            auxiliary=tuple(b for b in bundle.auxiliary if b.end_at <= raw.end_at),
+            daily_context=tuple(b for b in bundle.daily_context if b.end_at <= raw.end_at),
+            raw_daily_context=tuple(b for b in bundle.raw_daily_context if b.end_at <= raw.end_at),
+            expected_bar_starts=tuple(t for t in bundle.expected_bar_starts if t <= raw.start_at),
+        )
+        point = AnalysisRequest(
+            symbol=bundle.instrument.canonical_symbol,
+            as_of=cutoff,
+            end=raw.session_date,
+            bar_end_at=raw.end_at,
+            mode="FROZEN_DATA_REPLAY",
+            timeframe=bundle.timeframe,
+            allow_gaps=allow_gaps,
+        )
+        independent = service.analyze_bundle(point, prefix)
+        if (
+            historical.last_bar_end_at != raw.end_at
+            or independent.last_bar_end_at != raw.end_at
+            or historical.result_digest != independent.result_digest
+        ):
+            raise RuntimeError(f"Replay prefix differs at {raw.end_at.isoformat()}")
+    return len(slots)
 
 
 def main():
@@ -81,21 +132,8 @@ def main():
             for s in result.scenarios
             for w in s.completed_waves
         )
-        for historical in replay(
-            prepared,
-            service,
-            start=prepared.bars[-3].session_date,
-            step=max(1, len(prepared.bars) // 100),
-            allow_gaps=args.allow_gaps,
-        ):
-            point = AnalysisRequest(
-                symbol=prepared.instrument.canonical_symbol,
-                timeframe=period,
-                as_of=historical.as_of,
-                end=historical.market_asof,
-                allow_gaps=args.allow_gaps,
-            )
-            assert service.analyze_bundle(point, prepared).result_digest == historical.result_digest
+        # This is a short prefix check, so always exercise the last three slots.
+        prefix_count = validate_replay_prefixes(service, prepared, allow_gaps=args.allow_gaps)
         report = publish_report(result, prepared, args.reports)
         if not cases:
             atomic_write(args.reports / "preview.png", svg_chart(result, prepared, png=True))
@@ -116,8 +154,24 @@ def main():
             "result_digest": result.result_digest,
             "compute_seconds": round(elapsed, 6),
             "report": str(report),
-            "prefix_parity": "PASS",
-            "hard_rules": "PASS",
+            "prefix_parity": "PASS" if prefix_count else "NOT_EXERCISED",
+            "prefix_count": prefix_count,
+            "source_evidence": (
+                "SYNTHETIC"
+                if prepared.provenance.provider.startswith("synthetic")
+                or result.feed == "synthetic"
+                else "DECLARED_MARKET_SOURCE_FROZEN"
+            ),
+            "hard_rules": (
+                "PASS"
+                if result.scenarios
+                and not result.diagnostics.search_truncated
+                and all(
+                    scenario.rules and all(rule.status == "PASS" for rule in scenario.rules)
+                    for scenario in result.scenarios
+                )
+                else "NOT_VERIFIED"
+            ),
             "warnings": result.warnings,
         }
         cases.append(item)
@@ -136,7 +190,8 @@ def main():
         "source_sha256": source_hash,
         "config_hash": settings.computation_hash,
         "test_status": "NOT_RUN_BY_THIS_SCRIPT",
-        "scope": "Frozen real Sina snapshots; not PIT, probability calibration, or profitability evidence",
+        "scope": "Explicit local frozen snapshots; source evidence is classified per case. "
+        "Not PIT, probability calibration, or profitability evidence.",
         "alpaca_live": "NOT_RUN_BY_THIS_SCRIPT",
         "cases": cases,
     }

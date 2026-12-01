@@ -142,3 +142,22 @@ def test_live_brief_freezes_fetch_clock_and_retry_keeps_original_receipt(tmp_pat
     retry, same_path = cli._run_brief_core("AAPL", **options)
     assert same_path == path and retry.brief.brief_digest == brief.brief_digest
     assert retry.brief.evidence_as_of == capture
+
+
+def test_nominal_buffer_does_not_mark_the_latest_eligible_bar_as_stale():
+    bundle = demo_bundle("AAPL", timeframe="15m")
+    last = bundle.bars[-1]
+    ready = last.end_at + timedelta(minutes=20)
+    raw = (*bundle.raw_bars[:-1], bundle.raw_bars[-1].model_copy(update={"available_at": ready}))
+    source = bundle.model_copy(update={"as_of": ready, "raw_bars": raw})
+    request = AnalysisRequest(
+        symbol="AAPL",
+        timeframe="15m",
+        mode="FROZEN_DATA_REPLAY",
+        as_of=last.end_at + timedelta(minutes=5),
+    )
+    at_buffer = prepare_bundle(request, source)
+    assert at_buffer.raw_bars[-1] == raw[-2]
+    assert "STALE_SNAPSHOT" not in at_buffer.provenance.warnings
+    mature = prepare_bundle(request.model_copy(update={"as_of": ready}), source)
+    assert mature.raw_bars[-1] == raw[-1]

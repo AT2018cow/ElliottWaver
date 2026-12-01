@@ -1,6 +1,7 @@
 """Replay verified theory slots serially against the release wheel and the candidate."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import math
@@ -10,6 +11,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
+from uuid import uuid4
 
 from elliottwaver.config import load_settings
 from elliottwaver.errors import InputError
@@ -17,13 +19,14 @@ from elliottwaver.evaluation.theory_grid import load_theory_grid, read_sealed_gr
 from elliottwaver.evaluation.theory_seal import (
     make_candidate_seal,
     read_candidate_seal,
-    report_policy_hash,
 )
 from elliottwaver.util import atomic_write, canonical_json, digest
 
 WORKER = Path(__file__).with_name("_wave_theory_replay_worker.py").resolve()
 CHECKPOINT_PREFIX = "WAVE_REPLAY_CHECKPOINT "
 CHECKPOINT_STAGES = {"PREPARED", "ANALYZED", "BRIEF_BUILT", "REPORT_VERIFIED"}
+FAILED_SLOTS = {"UNPAIRED", "CANDIDATE_FAILED"}
+SUCCESSFUL_SLOTS = {"PAIRED", "CANDIDATE_RECORDED"}
 
 
 def _last_checkpoint(stderr: str | bytes | None) -> dict | None:
@@ -384,7 +387,27 @@ def _row_digest(scope: dict, row: dict) -> str:
     return digest([scope, {key: value for key, value in row.items() if key != "row_digest"}])
 
 
-def _checked_resume(path: Path, scope: dict, slots: dict[str, dict]) -> list[dict]:
+def _attempt_digest(scope: dict, attempt: dict) -> str:
+    return digest([scope, {key: value for key, value in attempt.items() if key != "digest"}])
+
+
+def _memory_limits() -> dict[str, str | None]:
+    limits = {"memory.max": None, "memory.swap.max": None}
+    try:
+        group = next(
+            line[3:]
+            for line in Path("/proc/self/cgroup").read_text().splitlines()
+            if line.startswith("0::")
+        )
+        path = Path("/sys/fs/cgroup") / group.lstrip("/")
+        for field in limits:
+            limits[field] = (path / field).read_text().strip()
+    except (OSError, StopIteration):
+        pass
+    return limits
+
+
+def _checked_resume(path: Path, scope: dict, slots: dict[str, dict]) -> dict:
     saved = json.loads(path.read_text(encoding="utf-8"))
     rows = saved["rows"]
     keys = scope["slots"]
@@ -398,7 +421,47 @@ def _checked_resume(path: Path, scope: dict, slots: dict[str, dict]) -> list[dic
         )
     ):
         raise ValueError("existing output scope or slot receipt differs")
-    return rows
+    originals = {row["slot"]["key"]: row for row in rows}
+    attempts = saved.get("retry_attempts", [])
+    if not isinstance(attempts, list):
+        raise ValueError("existing retry ledger differs")
+    seen = set()
+    recovered = set()
+    for attempt in attempts:
+        key = attempt["slot_key"]
+        original = originals.get(key)
+        retry = attempt["row"]
+        if (
+            attempt["attempt_id"] in seen
+            or key in recovered
+            or original is None
+            or original["outcome"] not in FAILED_SLOTS
+            or attempt["original_row_digest"] != original["row_digest"]
+            or not math.isfinite(attempt["worker_timeout_s"])
+            or attempt["worker_timeout_s"] <= 0
+            or attempt["digest"] != _attempt_digest(scope, attempt)
+            or (
+                retry is not None
+                and (
+                    retry["slot"] != original["slot"]
+                    or retry["row_digest"] != _row_digest(scope, retry)
+                    or retry["outcome"] not in FAILED_SLOTS | SUCCESSFUL_SLOTS
+                )
+            )
+        ):
+            raise ValueError("existing retry attempt or slot receipt differs")
+        seen.add(attempt["attempt_id"])
+        if retry is not None and retry["outcome"] in SUCCESSFUL_SLOTS:
+            recovered.add(key)
+    return {"scope": scope, "rows": rows, "retry_attempts": attempts}
+
+
+def _recovered_rows(attempts: list[dict]) -> dict[str, dict]:
+    return {
+        attempt["slot_key"]: row
+        for attempt in attempts
+        if (row := attempt["row"]) is not None and row["outcome"] in SUCCESSFUL_SLOTS
+    }
 
 
 def main() -> int:
@@ -426,10 +489,29 @@ def main() -> int:
     )
     parser.add_argument("--timeout-seconds", type=float, default=75)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--retry-slot",
+        action="append",
+        default=[],
+        help="Explicitly retry a failed recorded slot in the same --resume scope",
+    )
+    parser.add_argument(
+        "--retry-timeout-seconds",
+        type=float,
+        help="Worker timeout for these diagnostic retries only",
+    )
     args = parser.parse_args()
     performance = args.preset == "performance"
     if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
         parser.error("use a finite positive worker timeout")
+    if args.retry_slot and (not args.resume or len(set(args.retry_slot)) != len(args.retry_slot)):
+        parser.error("--retry-slot requires --resume and distinct slot keys")
+    if args.retry_timeout_seconds is not None and (
+        not args.retry_slot
+        or not math.isfinite(args.retry_timeout_seconds)
+        or args.retry_timeout_seconds <= 0
+    ):
+        parser.error("--retry-timeout-seconds requires --retry-slot and a finite positive timeout")
     if args.analysis_only and performance:
         parser.error("performance must measure summary building and publishing")
     if args.require_legacy_p95 and not performance:
@@ -496,7 +578,12 @@ def main() -> int:
             baseline_meta = {
                 "baseline_sha256": baseline_sha,
                 "baseline_config_hash": baseline.computation_hash,
-                "baseline_report_policy_hash": report_policy_hash(baseline_settings),
+                # The registered release wheel predates the receipt grace field.
+                "baseline_report_policy_hash": digest(
+                    baseline_settings.index_guidance.model_dump(
+                        mode="json", exclude={"daily_receipt_grace_minutes"}
+                    )
+                ),
             }
         meta = {
             "grid_digest": grid["grid_digest"],
@@ -513,14 +600,38 @@ def main() -> int:
             "analysis_only": args.analysis_only,
             "worker_timeout_s": args.timeout_seconds,
         }
-        rows = []
-        if args.out.exists():
-            if not args.resume:
-                raise ValueError("output exists; use --resume for the same scope")
-            rows = _checked_resume(args.out, meta, slots)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = args.out.with_name(args.out.name + ".lock")
+        with lock_path.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("another replay is writing this output") from exc
+            return _run_replay(args, root, protocol, meta, slots, targets, performance=performance)
     except (InputError, ValueError, OSError, KeyError, TypeError) as exc:
         parser.error(str(exc))
-    out = {"scope": meta, "rows": rows}
+
+
+def _run_replay(args, root, protocol, meta, slots, targets, *, performance: bool) -> int:
+    keys = meta["slots"]
+    if args.out.exists():
+        if not args.resume:
+            raise ValueError("output exists; use --resume for the same scope")
+        out = _checked_resume(args.out, meta, slots)
+    elif args.resume:
+        raise ValueError("--resume requires an existing replay checkpoint")
+    else:
+        out = {"scope": meta, "rows": [], "retry_attempts": []}
+    rows, attempts = out["rows"], out["retry_attempts"]
+    originals = {row["slot"]["key"]: row for row in rows}
+    recovered = _recovered_rows(attempts)
+    for key in args.retry_slot:
+        if (
+            key in recovered
+            or key not in originals
+            or originals[key]["outcome"] not in FAILED_SLOTS
+        ):
+            raise ValueError(f"Retry requires a recorded, unresolved failed slot: {key}")
     samples = {sample.key: sample for sample in protocol.samples}
     required = (
         {(sample.key, sample.timeframe) for sample in samples.values()} if performance else None
@@ -536,10 +647,23 @@ def main() -> int:
             candidate_only=args.candidate_only,
         )
         out["summary"]["release_gate"] = "NOT_EVALUATED"
+        if attempts:
+            out["summary"]["diagnostic_recovery"] = {
+                "recovered_slots": sorted(recovered),
+                "attempt_outcomes": dict(
+                    Counter(
+                        attempt["row"]["outcome"] if attempt["row"] is not None else "UNFINISHED"
+                        for attempt in attempts
+                    )
+                ),
+                "coverage_by_group": _coverage(
+                    [recovered.get(row["slot"]["key"], row) for row in rows]
+                ),
+                "included_in_p95_gate": False,
+            }
         atomic_write(args.out, canonical_json(out) + "\n")
 
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    for key in keys[len(rows) :]:
+    def run_slot(key: str, timeout_s: float) -> dict:
         slot = slots[key]
         row = {"slot": slot}
         if not all(slot.get(field) for field in ("cutoff", "end", "signal_bar_id")):
@@ -570,13 +694,13 @@ def main() -> int:
                         "expect_wheel_sha256": meta.get("baseline_sha256")
                         if name == "baseline"
                         else None,
-                        "expect_source_hash": candidate.candidate_source_hash
+                        "expect_source_hash": meta["candidate_source_hash"]
                         if name == "candidate"
                         else None,
                         "expect_report_policy_hash": meta[f"{name}_report_policy_hash"],
                     },
                     import_path=path,
-                    timeout_s=args.timeout_seconds,
+                    timeout_s=timeout_s,
                     root=root,
                 )
                 evidence = row[name]
@@ -587,11 +711,26 @@ def main() -> int:
                 if name == "baseline":
                     expected.update(engine_version=version, wheel_sha256=meta["baseline_sha256"])
                 else:
-                    expected.update(source_hash=candidate.candidate_source_hash)
+                    expected.update(source_hash=meta["candidate_source_hash"])
                 if evidence["outcome"] == "RECORDED" and any(
                     evidence.get(field) != value for field, value in expected.items()
                 ):
                     evidence["outcome"] = "IDENTITY_MISMATCH"
+                if args.retry_slot and evidence["outcome"] == "RECORDED":
+                    rounds = evidence.get("rounds")
+                    if (
+                        not evidence.get("prefix_snapshot_id")
+                        or not isinstance(rounds, list)
+                        or len(rounds) != shared["rounds"]
+                        or any(
+                            not isinstance(record, dict)
+                            or record.get("signal_bar_id") != slot["signal_bar_id"]
+                            or not isinstance(record.get("status"), str)
+                            or type(record.get("verified_depth")) is not int
+                            for record in rounds
+                        )
+                    ):
+                        evidence["outcome"] = "INVALID_RESULT"
             if args.candidate_only:
                 row["outcome"] = (
                     "CANDIDATE_RECORDED"
@@ -604,15 +743,53 @@ def main() -> int:
                     if all(row[side]["outcome"] == "RECORDED" for side in ("baseline", "candidate"))
                     else "UNPAIRED"
                 )
+                if (
+                    args.retry_slot
+                    and row["outcome"] == "PAIRED"
+                    and row["baseline"]["prefix_snapshot_id"]
+                    != row["candidate"]["prefix_snapshot_id"]
+                ):
+                    row.update(outcome="UNPAIRED", pair_issue="INPUT_MISMATCH")
         row["row_digest"] = _row_digest(meta, row)
-        rows.append(row)
-        save()
-        print(key, row["outcome"], flush=True)
-    if "summary" not in out:
-        # An already-complete resume must not reuse a stale or edited summary.
-        save()
+        return row
+
+    if not args.out.exists():
+        save()  # Record the scope even if interrupted before the first result.
+    if args.retry_slot:
+        timeout_s = args.retry_timeout_seconds or args.timeout_seconds
+        for key in args.retry_slot:
+            attempt = {
+                "attempt_id": uuid4().hex,
+                "slot_key": key,
+                "original_row_digest": originals[key]["row_digest"],
+                "worker_timeout_s": timeout_s,
+                "memory_limits": _memory_limits(),
+                "row": None,
+            }
+            attempt["digest"] = _attempt_digest(meta, attempt)
+            attempts.append(attempt)
+            save()
+            row = run_slot(key, timeout_s)
+            attempt["row"] = row
+            attempt["digest"] = _attempt_digest(meta, attempt)
+            if row["outcome"] in SUCCESSFUL_SLOTS:
+                recovered[key] = row
+            save()
+            print(key, attempt["attempt_id"], row["outcome"], flush=True)
+    else:
+        for key in keys[len(rows) :]:
+            row = run_slot(key, args.timeout_seconds)
+            rows.append(row)
+            save()
+            print(key, row["outcome"], flush=True)
+    # An already-complete resume must not reuse a stale or edited summary.
+    save()
     print(canonical_json(out["summary"]))
-    if args.slot and any(row["outcome"] in {"UNPAIRED", "CANDIDATE_FAILED"} for row in out["rows"]):
+    if args.retry_slot and any(key not in recovered for key in args.retry_slot):
+        return 2
+    if args.slot and any(
+        row["outcome"] in FAILED_SLOTS and row["slot"]["key"] not in recovered for row in rows
+    ):
         return 2
     return 1 if args.require_legacy_p95 and out["summary"]["p95_gate"] != "PASS" else 0
 

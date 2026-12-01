@@ -820,10 +820,50 @@ def test_classic_triangle_finds_zigzag_alternatives_at_finer_scale(direction, de
     loose = certify_subwaves(parent, zigzags, [1.4, 2.4], depth, bars, classic_triangles=False)
     assert [item.pattern for item in loose.evidence][:2] == ["FLAT", "FLAT"]
     classic = certify_subwaves(parent, zigzags, [1.4, 2.4], depth, bars)
-    assert classic.status == "VERIFIED"
-    assert classic.fit == pytest.approx(1.0)
+    assert classic.status == ("VERIFIED" if depth == 1 else "UNVERIFIED")
+    assert {item.depth for item in classic.evidence} == {1}
     assert sum(item.pattern == "ZIGZAG_ABC" for item in classic.evidence) >= 4
     assert any(item.scale == 1.4 for item in classic.evidence[:2])
+
+
+@pytest.mark.parametrize("deep_alternative", (True, False))
+def test_triangle_searches_past_first_shallow_legal_mix(monkeypatch, deep_alternative):
+    from elliottwaver.engine import subwaves
+    from elliottwaver.schemas.wave import SubwaveLegEvidence
+
+    bars, parent, coarser, finer = _triangle_child_fixture("alternates")
+    a, b = "0->A", "A->B"
+
+    def certify(leg, left, right, direction, allowed, finer, bars, depth, refine=None):
+        if len(allowed) > 1:
+            pattern = "FLAT" if leg in {a, b} else "ZIGZAG_ABC"
+        elif leg in {a, b} and allowed == ("ZIGZAG_ABC",):
+            pattern = allowed[0]
+        else:
+            pattern = None
+        proven = (
+            1 if pattern == "ZIGZAG_ABC" and (leg == b or leg == a and not deep_alternative) else 2
+        )
+        return subwaves._LegCertification(
+            SubwaveLegEvidence(
+                leg=leg,
+                pattern=pattern,
+                reason="fixture",
+                status="VERIFIED" if pattern else "UNAVAILABLE",
+                depth=proven if pattern else 0,
+            )
+        )
+
+    monkeypatch.setattr(subwaves, "_certify_leg", certify)
+    result = certify_subwaves(
+        parent, [ZigZagResult(finer, None), ZigZagResult(coarser, None)], [1.4, 2.4], 2, bars
+    )
+    assert [(e.leg, e.pattern) for e in result.evidence[:2]] == (
+        [(a, "ZIGZAG_ABC"), (b, "FLAT")] if deep_alternative else [(a, "FLAT"), (b, "ZIGZAG_ABC")]
+    )
+    assert (result.status, result.depth, result.fit) == (
+        ("VERIFIED", 2, 1.0) if deep_alternative else ("UNVERIFIED", 1, 0.8)
+    )
 
 
 def test_wave_degree_thresholds():

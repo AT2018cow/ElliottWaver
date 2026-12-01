@@ -1,13 +1,13 @@
 """Resolve optional market inputs and already-issued daily index plans."""
 
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 
 from elliottwaver.brief import BriefRun
 from elliottwaver.config import Settings
-from elliottwaver.data.periods import background_bundle
+from elliottwaver.data.periods import available_pairs, background_bundle, bar_available
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.data.workflow import fetch_bundle
@@ -31,6 +31,7 @@ class ResolvedIndexContext:
     reference: MarketDataBundle | None = None
     reference_symbol: str | None = None
     reference_status: str | None = None
+    reference_evidence_as_of: datetime | None = None
     dataset: IndexContextDataset | None = None
     dataset_sha256: str | None = None
     dataset_status: str | None = None
@@ -46,6 +47,7 @@ class ResolvedIndexContext:
                 self.reference.snapshot_id if self.reference else None,
                 self.reference_symbol,
                 self.reference_status,
+                self.reference_evidence_as_of,
                 self.dataset_sha256,
                 self.dataset_status,
                 self.parent.brief_digest if self.parent else None,
@@ -163,6 +165,7 @@ def resolve_index_context(
     ref = None
     reference_symbol = policy.references.get(brief.symbol)
     reference_status = None
+    reference_evidence_as_of = None
     if policy.market_context and (reference_symbol or reference_snapshot):
         try:
             if reference_symbol:
@@ -177,6 +180,24 @@ def resolve_index_context(
                     AnalysisRequest(symbol=reference_symbol, as_of=request.as_of, timeframe="1d"),
                     settings,
                 )
+                completed_at = datetime.now(UTC)
+                main_cutoff = brief.evidence_as_of or brief.as_of
+                ready = max(
+                    (
+                        bar_available(*pair, True)
+                        for pair in available_pairs(
+                            ref.bars,
+                            ref.raw_bars,
+                            brief.as_of,
+                            observed_by=completed_at,
+                        )
+                    ),
+                    default=main_cutoff,
+                )
+                # Pin the latest receipt seen by the completed fetch, not a new
+                # wall-clock value on every cache hit or a new main cutoff.
+                if ready > main_cutoff:
+                    reference_evidence_as_of = ready
                 store.save(ref)
             else:
                 reference_status = "REFERENCE_SNAPSHOT_REQUIRED"
@@ -217,6 +238,7 @@ def resolve_index_context(
         reference=ref,
         reference_symbol=reference_symbol,
         reference_status=reference_status,
+        reference_evidence_as_of=reference_evidence_as_of,
         dataset=dataset,
         dataset_sha256=dataset_hash,
         dataset_status=dataset_status,
@@ -253,6 +275,7 @@ def attach_index_context(
         reference=resolved.reference,
         reference_symbol=resolved.reference_symbol,
         reference_status=resolved.reference_status,
+        reference_evidence_as_of=resolved.reference_evidence_as_of,
         dataset=resolved.dataset,
         dataset_sha256=resolved.dataset_sha256,
         dataset_status=resolved.dataset_status,

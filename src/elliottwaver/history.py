@@ -298,6 +298,30 @@ class HistoryStore:
         brief, _ = read_brief_report(report_path, expected_digest=brief.brief_digest)
         visible_at = read_issuance(report_path, brief)
         with closing(self._connect()) if transaction is None else nullcontext(transaction) as db:
+            if visible_at is not None:
+                prior = db.execute(
+                    "SELECT report_path FROM briefs WHERE brief_digest = ?", (brief.brief_digest,)
+                ).fetchone()
+                if (
+                    prior
+                    and self._verified_visibility(
+                        {
+                            "report_path": prior[0],
+                            "brief_digest": brief.brief_digest,
+                            "mode": "LIVE",
+                        },
+                        visible_at,
+                    )
+                    is False
+                ):
+                    db.execute(
+                        "UPDATE briefs SET report_path = ?, observed_at = ? WHERE brief_digest = ?",
+                        (
+                            str(report_path),
+                            visible_at.astimezone(UTC).isoformat(),
+                            brief.brief_digest,
+                        ),
+                    )
             db.execute(
                 """
                 INSERT INTO briefs
@@ -335,7 +359,9 @@ class HistoryStore:
                     "INSERT INTO live_issuances VALUES (?, ?, ?) ON CONFLICT(request_key) DO NOTHING",
                     (request_key, brief.brief_digest, str(report_path)),
                 )
-            if brief.index_guidance is not None:
+            if brief.index_guidance is not None and (
+                brief.mode != "LIVE" or visible_at is not None
+            ):
                 db.executemany(
                     "INSERT OR IGNORE INTO index_plan_issuances VALUES (?, ?, ?, ?)",
                     (
@@ -540,6 +566,18 @@ class HistoryStore:
             db.commit()
             return bool(cursor.rowcount)
 
+    @staticmethod
+    def _verified_visibility(row: dict, cutoff: datetime) -> bool:
+        if row["mode"] != "LIVE":
+            return True
+        path = Path(row["report_path"])
+        try:
+            brief, _ = read_brief_report(path, expected_digest=row["brief_digest"])
+            issued_at = read_issuance(path, brief)
+        except (DataError, OSError, KeyError, ValueError):
+            return False
+        return issued_at is not None and issued_at <= cutoff
+
     def query(
         self,
         symbol: str,
@@ -569,7 +607,8 @@ class HistoryStore:
             cutoff = visible_by.astimezone(UTC).isoformat()
             clauses.extend(("as_of <= ?", "(mode != 'LIVE' OR observed_at <= ?)"))
             values.extend((cutoff, cutoff))
-        values.append(limit)
+        if visible_by is None:
+            values.append(limit)
         with closing(self._connect()) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute(
@@ -577,11 +616,17 @@ class HistoryStore:
                 + " AND ".join(clauses)
                 + " ORDER BY COALESCE(last_bar_end_at, market_asof) DESC, "
                 "CASE WHEN mode = 'FROZEN_DATA_REPLAY' THEN as_of ELSE observed_at END DESC, "
-                "brief_digest DESC "
-                "LIMIT ?",
+                "brief_digest DESC " + ("LIMIT ?" if visible_by is None else ""),
                 values,
-            ).fetchall()
-        return [dict(row) for row in rows]
+            )
+            selected = []
+            for item in rows:
+                if len(selected) >= limit >= 0:
+                    break
+                row = dict(item)
+                if visible_by is None or self._verified_visibility(row, visible_by):
+                    selected.append(row)
+        return selected
 
     def previous(self, brief: Brief) -> dict | None:
         last_bar = brief.last_bar_end_at.isoformat() if brief.last_bar_end_at else None
@@ -589,7 +634,7 @@ class HistoryStore:
         cutoff = brief.as_of.astimezone(UTC).isoformat()
         with closing(self._connect()) as db:
             db.row_factory = sqlite3.Row
-            row = db.execute(
+            rows = db.execute(
                 """
                 SELECT * FROM briefs
                 WHERE base_lineage_key = ? AND mode = ? AND timeframe = ?
@@ -602,7 +647,6 @@ class HistoryStore:
                 ORDER BY COALESCE(last_bar_end_at, market_asof) DESC,
                   CASE WHEN mode = 'FROZEN_DATA_REPLAY' THEN as_of ELSE observed_at END DESC,
                   brief_digest DESC
-                LIMIT 1
                 """,
                 (
                     base_lineage_key(brief),
@@ -615,8 +659,12 @@ class HistoryStore:
                     cutoff,
                     cutoff,
                 ),
-            ).fetchone()
-        return dict(row) if row else None
+            )
+            for item in rows:
+                row = dict(item)
+                if self._verified_visibility(row, brief.as_of):
+                    return row
+        return None
 
     def load(self, row: dict) -> Brief:
         return self.load_report(row)[0]

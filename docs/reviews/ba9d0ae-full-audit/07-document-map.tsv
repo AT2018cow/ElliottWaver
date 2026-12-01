@@ -1,0 +1,70 @@
+path	scope	coverage	promise_or_contract	evidence	boundary
+CHANGELOG.md	document	READ	候选与发布的版本边界；首屏、行情和旧档变更不是全规则认证	06-wheel-receipt.json；0.9.3 候选 wheel 在仓库外签出	历史发布物和 GitHub 标签未重新验收
+DESIGN.md	document	READ	架构、数据模型、状态机与候选/打分职责；原型设计不是现有产品支持列表	01–04 批；束宽与候选保留、必需子证与点位设计按现有经典契约核验	Phase 2 Web、高拟合概率均非验收承诺
+README.md	document	READ	默认版本、固定入口、支持周期、完整观察窗、冻结回放和明确无获批模型	01、03、04、05 批；B04-01/02、B05-02；06 wheel	外链发布、免费端点 uptime、自然 LIVE 未复验
+docs/ELLIOTT_WAVE_THEORY_COMPLETION_PLAN.md	document	READ	T0–T6 和发布签收独立；硬规则、指引和显示分层	02 批独立小样本及 B02-01～07；07 历史网格完整性	不宣称重跑 120 条理论验收或确证完整性
+docs/IMPLEMENTATION_PLAN.md	document	READ	标的身份、数据与行情时钟、调整价、模板硬约束及不可变快照	01–06 批；B01-01/04、B02-05、B05-01	原型目录和并行研究架构不是当前验收结果
+docs/IMPLEMENTATION_STATUS.md	document	READ	1,797 项离线、十格既往候选、旧档、双源补采是不同证据；市场/证据/发行时钟不能互相替代	04、06、07 回执；B01-01/03/04、B02-02、B03-02/04/06	不重判旧发布和 11 月 30 日补采或回退资格
+docs/INTRADAY_IMPLEMENTATION_PLAN.md	document	READ	IN-00～07；五根观察窗、背景周期、会话完整性、独立美股指数路由	01、02、03、05 批；B02-06、B03-05、B05-02；07 两个无缺栏 15m 格和 NDX 缺口格	不重采免费、授权行情、不重放原版性能
+docs/PREDICTION_ENHANCEMENT_PLAN.md	document	READ	PE-1～06；条件和目标不同；有收据才能前向，估计和注册另判	03 和 05 批；B03-01/07、B05-06～08、B05-11	未重做 A/B/C/D、真实统计增益或批准
+docs/ROADMAP.md	document	READ	工作清单、已实现入口和探索性研究的状态分开	03–06 批；研究样本证据和模型边界保持独立	不重新验收历史规划任务或罕见浪型自然频率
+docs/SEARCH_USABILITY_IMPLEMENTATION_PLAN.md	document	READ	SU-A～E；十格约束、缺证与搜索限额的显示、备源开关、候选对照	06 批；B06-01、07 十格回执与既有候选 digest	未运行额外设置矩阵、21 日双源观察
+docs/SEARCH_USABILITY_IMPROVEMENT_PLAN.md	document	READ	P0～P6 计划，不把更大预算、局部轮廓或离线缓存解释成已证或新实时	02、04、06、07 批；B02-04/05、B04-01/02	未重作最大预算、统计优化、默认策略切换
+docs/SINGLE_INDEX_TRADING_IMPLEMENTATION_PLAN.md	document	READ	TD-01～15；发行可读时钟、点位、完整证据、ETF 标签与真实成交分离	03、04、05 批；B03-02～06、B04-06、B05-03/04/09	未执行真实账户、成交或影子运行
+docs/USER_GUIDE.md	document	READ	§4.3/4.5～4.9/5/6/7～9；证据状态、截止、往次比较、归档和核销	01–05 反例、06/07 离线证据；07 文档承诺映射	无自然新发行、备用路由启用、真实概率/成交证据
+docs/US_EQUITY_IMPLEMENTATION_PLAN.md	document	READ	US-01～05；SIP/IEX 区分、RTH 分钟与原生日线、周线来源及报告	01、04、05、07 批；B01-01；本批美国格为指数非 Alpaca 个股	不把 Yahoo 指数误作 Alpaca 权限或存活验证
+docs/WAVE_ANALYSIS_DESIGN.md	document	READ	A–G；共用入口、因果、快照身份、比较、标签和校准	02–05 批；B02-02、B04-05/06、B05-07/13	不重新标注人工图表或证明概率提升
+docs/WAVE_ENGINE_IMPLEMENTATION_PLAN.md	document	READ	WE-1～5；验证深度、精确关系、搜索和逐根回放	02、05、06 批；B02-01/03/04/05/06、B05-02、B06-04	未以旧倍率专项作为默认切换的票据
+docs/protocols/README.md	protocol	READ	典型历史前缀、旧预案核销、盲图、买卖执行与盘中前向覆盖的分界	05 研究入口/证据边界；07 769 格只验保存身份；附静态装载回执	不把训练协议目录当作已执行记录
+docs/protocols/cn-index-target-accuracy-work-plan.md	protocol	READ	开发期、结构增量和价格基线；唯一冻结候选、前向决定	05 批；旧评分反例 B05-11；对照 3 个 target 协议	没有开发重跑、候选批准或注册
+docs/protocols/cn-index-target-forward.md	protocol	READ	先冻结候选、只用新留出、样本门槛及达标后才能注册	05 批 B05-11；旧入口缺前向证据门禁	仅文档与执行差距，不声称真实模型已注册
+docs/protocols/cn-index-target-frozen-2026.json	protocol	READ	FROZEN_CANDIDATE，feature v2，20 日目标先达，含开发和模型身份	scripts/prepare_index_target.py；B05-11 旧入口反例	未启用或注册；受控反例不复评旧候选
+docs/protocols/cn-index-target-history-2021-2022.json	protocol	PROBED	7 样本/1d；LAST_SESSION_OF_WEEK；1 事件；标签截止 2022-12-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/cn-index-target-v3-2023-2025.json	protocol	PROBED	7 样本/1d；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-11-16	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/cn-probability-release-2026.json	protocol	PROBED	37 样本/1d；LAST_SESSION_OF_WEEK；4 事件；标签截止 2026-11-16	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/cn-probability-release-2026.md	protocol	READ	37 个标的、开发/校准/留出，同一窗口评估与冻结	05 批；对应 JSON 可装载，标签时钟 B05-07	不重算 2026 留出、不发布概率
+docs/protocols/e-expanded-2023-2025.json	protocol	PROBED	24 样本/1d,1w；LAST_SESSION_OF_WEEK；8 事件；标签截止 未显式指定	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/elliott-wave-boundaries-v1.json	protocol	READ	22 个端点示例，tick 0.01，涨跌及差一档	核对 tests/test_wave_theory_protocol.py 和 test_wave_theory_frozen_prices.py 的加载与用途	不把端点例子升为完整递归认证
+docs/protocols/elliott-wave-clauses-v1.yaml	protocol	READ	61 条款组和外部理论依据，初始 NOT_RUN，区分硬约束和经验	对应理论契约和 tests/test_wave_theory_protocol.py，逐组使用 B02–05 证据	未另行重新核对外部著作或完整断言签收
+docs/protocols/elliott-wave-day-use-cases-v1.json	protocol	READ	8 个预登记用例；属于单代码、前缀或 SPX 长周线补充，不能替换历史原格	scripts/verify_wave_theory_frozen_cli.py、verify_wave_theory_prefix.py 和 07 十格另立输入身份	不将非留出认作预测统计；不重跑另三个不同协议
+docs/protocols/elliott-wave-engine-contract.md	protocol	READ	市场/证据/发行时钟，独立真实 OHLC，区间证明、合法角色、逐段预算与身份	01～05 批，B02-01/02/04/05/06/07、B03-03/05、B05-02/07	代表格不证明所有 T1～T6、不能替代完整理论矩阵
+docs/protocols/elliott-wave-history-grid-v1.json	protocol	PROBED	固定依赖及时轴；开发、校准、留出各自分母	07 协议回执，核验 769 格的协议摘要、网格和唯一键	不运行留出或整个网格，不将登记结果充当实际运算
+docs/protocols/elliott-wave-history-v1.yaml	protocol	PROBED	固定依赖及时轴；开发、校准、留出各自分母	07 协议回执，核验 769 格的协议摘要、网格和唯一键	不运行留出或整个网格，不将登记结果充当实际运算
+docs/protocols/elliott-wave-prefix-cases-v1.json	protocol	READ	6 个预登记用例；属于单代码、前缀或 SPX 长周线补充，不能替换历史原格	scripts/verify_wave_theory_frozen_cli.py、verify_wave_theory_prefix.py 和 07 十格另立输入身份	不将非留出认作预测统计；不重跑另三个不同协议
+docs/protocols/elliott-wave-release-acceptance-v2.md	protocol	READ	分理论正确性、日用入口、研究声明，由证据各签各的	02/06/07 分层；B06-04 指旧工具，非此发布门禁	不签收版本、不按旧 2× 倍率代替日用验证
+docs/protocols/elliott-wave-theory-coverage.md	protocol	READ	F/M/C/G/X 逐规则覆盖、证据与停止原因	02/03/04/05 批对应关键路径与 B02-04/05、B03-05；07 代表格	未重签全部条款；独立人工读图沿用为线索
+docs/protocols/elliott-wave-weekly-supplement-v1.json	protocol	READ	1 个预登记用例；属于单代码、前缀或 SPX 长周线补充，不能替换历史原格	scripts/verify_wave_theory_frozen_cli.py、verify_wave_theory_prefix.py 和 07 十格另立输入身份	不将非留出认作预测统计；不重跑另三个不同协议
+docs/protocols/prediction-outlook-dev-cn-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-09-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-dev-us-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-09-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-dev-cn-advance-v1.json	protocol	PROBED	7 样本/1d；LAST_SESSION_OF_WEEK；2 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-dev-cn-v1.json	protocol	PROBED	7 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-dev-cn-weekly-v1.json	protocol	PROBED	7 样本/1w；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-dev-us-advance-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-dev-us-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-dev-us-weekly-v1.json	protocol	PROBED	2 样本/1w；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-holdout-cn-advance-v1.json	protocol	PROBED	7 样本/1d；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-11-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	历史留出，不是自然前向。未重开已登记留出
+docs/protocols/prediction-outlook-history-holdout-cn-v1.json	protocol	PROBED	7 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-11-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	历史留出，不是自然前向。未重开已登记留出
+docs/protocols/prediction-outlook-history-holdout-cn-weekly-v1.json	protocol	PROBED	7 样本/1w；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-11-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	历史留出，不是自然前向。未重开已登记留出
+docs/protocols/prediction-outlook-history-holdout-us-advance-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-11-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	历史留出，不是自然前向。未重开已登记留出
+docs/protocols/prediction-outlook-history-holdout-us-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-11-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	历史留出，不是自然前向。未重开已登记留出
+docs/protocols/prediction-outlook-history-holdout-us-weekly-v1.json	protocol	PROBED	2 样本/1w；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-11-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	历史留出，不是自然前向。未重开已登记留出
+docs/protocols/prediction-outlook-history-review-dev-cn-advance-v1.json	protocol	PROBED	7 样本/1d；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-review-dev-cn-daily-v1.json	protocol	PROBED	7 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-review-dev-us-advance-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；1 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-review-dev-us-daily-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-03-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/prediction-outlook-history-review-holdout-cn-daily-v1.json	protocol	PROBED	7 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-11-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	历史留出，不是自然前向。未重开已登记留出
+docs/protocols/prediction-outlook-history-review-holdout-us-daily-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-11-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	历史留出，不是自然前向。未重开已登记留出
+docs/protocols/prediction-outlook-holdout-cn-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-12-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	预登记或模板；没有收据、成熟标签和评审不能声称完成前向
+docs/protocols/prediction-outlook-holdout-us-v1.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；5 事件；标签截止 2026-12-31	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	预登记或模板；没有收据、成熟标签和评审不能声称完成前向
+docs/protocols/roadmap-repair-2026-heldout-smoke.json	protocol	PROBED	4 样本/1d；LAST_SESSION_OF_WEEK；4 事件；标签截止 2026-09-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	评估/开发/历史配置；未重跑或批准模型
+docs/protocols/search-usability-baseline-v1.json	protocol	PROBED	十格注册，锁定真实冻结前缀和栏身份	frozen-inputs.json；逐格本轮运行见第 07 批	不替换预登记格，不是 holdout 或 LIVE
+docs/protocols/search-usability-v091.yaml	protocol	PROBED	classic 默认设置、窗口与搜索预算作为固定实验身份	按 Settings 读回；07 逐格核对设置摘要	不使用多设置对照当作日用默认认证
+docs/protocols/single-index-etf-shadow-template-v1.json	protocol	PROBED	FORWARD 执行模板，预先封存以后才开始观测；截止、发行、标签时钟独立	实际入口 _protocol 装载；B05-09 危险见证路径	未封存、未发令、未采自然时间或报价
+docs/protocols/single-index-intraday-holdout-v5-template.json	protocol	PROBED	1 样本/60m；EVERY_BAR；1 事件；标签截止 2027-03-02T22:00:00Z	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	预登记或模板；没有收据、成熟标签和评审不能声称完成前向
+docs/protocols/wave-engine-acceptance-v1-advanced.json	protocol	PROBED	7 样本/1d,1w；LAST_SESSION_OF_WEEK；0 事件；标签截止 2024-06-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	结构对照，不以无事件协议推定盈利或批准
+docs/protocols/wave-engine-acceptance-v1-us-advanced.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；0 事件；标签截止 2026-06-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	结构对照，不以无事件协议推定盈利或批准
+docs/protocols/wave-engine-acceptance-v1-us.json	protocol	PROBED	2 样本/1d；LAST_SESSION_OF_WEEK；0 事件；标签截止 2026-06-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	结构对照，不以无事件协议推定盈利或批准
+docs/protocols/wave-engine-acceptance-v1.json	protocol	PROBED	7 样本/1d,1w；LAST_SESSION_OF_WEEK；0 事件；标签截止 2024-06-30	真实 evaluation.decisions._load_protocol 接收；05 批核对标签/前向证据门禁	结构对照，不以无事件协议推定盈利或批准
+docs/protocols/wave-engine-synthetic-samples.json	protocol	READ	变体合成夹具和起终点设计，仅证明所测试的几何与子结构	scripts/make_variant_fixtures.py 与 02 合成探针、06 pytest	不计作真实行情分母或完整预测证据
+docs/protocols/wave-engine-variant-fixtures.json	protocol	READ	变体合成夹具和起终点设计，仅证明所测试的几何与子结构	scripts/make_variant_fixtures.py 与 02 合成探针、06 pytest	不计作真实行情分母或完整预测证据
+reports/README.md	document	READ	原始目录、历史/快照/研究留存，报告字节与验收分开	04 读回旧档、07 新归档清单与哈希，不改原产物	未遍历所有忽略目录或核验所有旧产物

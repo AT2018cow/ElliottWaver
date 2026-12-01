@@ -379,7 +379,7 @@ def _link_contexts(
                         for p in pivots
                     ),
                     status="VERIFIED",
-                    verified_depth=1,
+                    verified_depth=0,
                     rules=(
                         RuleResult(
                             rule_id="LATE_WITNESS",
@@ -400,8 +400,8 @@ def _link_contexts(
                 version="classical_structure_v1" if classical else "hierarchical_v1",
                 root_id=identifier,
                 status="VERIFIED",
-                requested_depth=1,
-                verified_depth=1,
+                requested_depth=0 if classical else 1,
+                verified_depth=0 if classical else 1,
                 nodes=nodes,
             )
             if verified

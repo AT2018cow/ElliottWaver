@@ -25,9 +25,12 @@ def compatible_source(parent: MarketDataBundle, child: MarketDataBundle) -> bool
             instrument.market,
             instrument.canonical_symbol,
             instrument.currency,
+            instrument.instrument_id,
+            instrument.identity_verified,
             source.provider,
             source.feed,
             source.adjustment,
+            source.asset_id,
         )
 
     return identity(parent) == identity(child)

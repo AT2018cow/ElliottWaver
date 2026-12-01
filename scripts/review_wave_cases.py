@@ -10,6 +10,8 @@ from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
 
+from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.periods import covers_daily_session
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.errors import DataError, InputError
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
@@ -123,7 +125,12 @@ def review_case(case: dict, bundle: MarketDataBundle | None) -> dict:
     endpoints = case["endpoints"]
     row = {key: case[key] for key in ("case_id", "symbol", "decision_date")}
     row.update({"status": "PENDING", "scope": "ENDPOINT_GEOMETRY", "reason": "", "templates": {}})
-    if not endpoints or bundle is None or any(not item.get("date") for item in endpoints):
+    if (
+        not endpoints
+        or bundle is None
+        or not bundle.bars
+        or any(not item.get("date") for item in endpoints)
+    ):
         row["reason"] = "缺少可核对端点、日期或完整行情"
         return row
     days = [date.fromisoformat(item["date"]) for item in endpoints]
@@ -139,10 +146,40 @@ def review_case(case: dict, bundle: MarketDataBundle | None) -> dict:
         days[-1] <= decision == bundle.bars[-1].session_date
         and len(days) >= 2
         and all(day in indexed for day in days)
-    ) or any(day not in indexed for day in bundle.sessions if days[0] <= day <= days[-1]):
+    ):
         row["reason"] = "浪段行情或截止时点缺少可核对的会话"
         return row
     positions = [indexed[day][0] for day in days]
+    try:
+        calendar = load_calendar(bundle.instrument, days[0], days[-1])
+    except DataError:
+        row["reason"] = "浪段交易所日历不可核对"
+        return row
+    expected = tuple(
+        session for session in calendar.sessions if days[0] <= session.date <= days[-1]
+    )
+    expected_days = tuple(session.date for session in expected)
+    declared = tuple(day for day in bundle.sessions if days[0] <= day <= days[-1])
+    section = slice(positions[0], positions[-1] + 1)
+    observed, originals = bundle.bars[section], bundle.raw_bars[section]
+    if (
+        not expected_days
+        or declared != expected_days
+        or tuple(bar.session_date for bar in observed) != expected_days
+        or tuple(raw.session_date for raw in originals) != expected_days
+    ):
+        row["reason"] = "浪段声明或双侧行情与完整交易所日历不一致"
+        return row
+    for bar, raw, session in zip(observed, originals, expected, strict=True):
+        if (
+            bar.range_source != "OHLC"
+            or raw.range_source != "OHLC"
+            or not covers_daily_session(
+                bar, raw, bundle, bar.session_date, session.open_at, session.close_at
+            )
+        ):
+            row["reason"] = "浪段缺少覆盖完整会话的原始与分析 OHLC 影线"
+            return row
     p = [float(item["price"]) for item in endpoints]
     if not all(math.isfinite(x) and x > 0 for x in p):
         row.update(status="FAIL", reason="端点价格应为有限正数")

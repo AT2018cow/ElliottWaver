@@ -8,15 +8,15 @@ the bar end and records the assumption in the provenance warning.
 
 from __future__ import annotations
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo
 
 import requests
 
 from elliottwaver.config import DataConfig, tushare_token
-from elliottwaver.data.adjustment import adjust_to_basis
+from elliottwaver.data.adjustment import adjust_to_basis, factor_price_digest
 from elliottwaver.data.calendar import load_calendar
-from elliottwaver.data.periods import expected_starts, target_session
+from elliottwaver.data.periods import intraday_windows, target_session
 from elliottwaver.data.quality import normalize_bars, stale_intraday_error
 from elliottwaver.errors import DataError, InputError, SourceError
 from elliottwaver.schemas.market import Bar, FactorPoint, Instrument, MarketDataBundle, Provenance
@@ -24,7 +24,7 @@ from elliottwaver.timeframes import minutes
 from elliottwaver.util import digest
 
 _API = "https://api.tushare.pro"
-PARSER_VERSION = "tushare-v2"
+PARSER_VERSION = "tushare-v3-grid-factor-receipts"
 _FREQ = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "60m": "60min"}
 
 
@@ -88,6 +88,7 @@ class TushareProvider:
             },
             "ts_code,trade_date,adj_factor",
         )
+        received_at = datetime.now(UTC)
         _require_symbol(rows, instrument.canonical_symbol, "adj_factor")
         return tuple(
             sorted(
@@ -95,6 +96,7 @@ class TushareProvider:
                     FactorPoint(
                         effective_date=_date(row["trade_date"]),
                         factor=float(row["adj_factor"]),
+                        known_at=received_at,
                     )
                     for row in rows
                 ),
@@ -110,38 +112,51 @@ class TushareProvider:
         as_of: datetime,
         timeframe: str = "1d",
     ) -> MarketDataBundle:
-        if minutes(timeframe) is None:
+        duration = minutes(timeframe)
+        if duration is None:
             raise DataError("Tushare intraday provider requires a minute timeframe")
         calendar = load_calendar(instrument, start, end)
         target = target_session(calendar, instrument, as_of, timeframe, end, 0)
         api_name = "idx_mins" if instrument.asset_type == "INDEX" else "stock_mins"
         zone = ZoneInfo(instrument.timezone)
+        request_end = min(as_of, calendar.session(target).close_at)
         rows = self._request(
             api_name,
             {
                 "ts_code": instrument.canonical_symbol,
                 "freq": _FREQ[timeframe],
                 "start_date": f"{start.isoformat()} 00:00:00",
-                "end_date": as_of.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S"),
+                "end_date": request_end.astimezone(zone).strftime("%Y-%m-%d %H:%M:%S"),
             },
             "ts_code,trade_time,open,high,low,close,vol,amount",
         )
         _require_symbol(rows, instrument.canonical_symbol, api_name)
-        duration = timedelta(minutes=minutes(timeframe))
         observed = datetime.now(UTC)
         bars = []
         session_dates = set(calendar.dates)
+        # The vendor labels bars by end time. Match both ends to the same exchange slot.
+        windows = {
+            closed: opened
+            for session in calendar.sessions
+            if start <= session.date <= target
+            for opened, closed in intraday_windows(session, duration)
+            if closed <= as_of
+        }
         for row in rows:
             end_at = (
                 datetime.fromisoformat(str(row["trade_time"])).replace(tzinfo=zone).astimezone(UTC)
             )
-            start_at = end_at - duration
             session_day = end_at.astimezone(zone).date()
-            if session_day not in session_dates:
+            if not start <= session_day <= target or session_day not in session_dates:
                 continue
-            session = calendar.session(session_day)
-            if end_at > as_of or end_at > session.close_at or start_at < session.open_at:
+            if end_at > as_of:
                 continue
+            start_at = windows.get(end_at)
+            if start_at is None:
+                raise DataError(
+                    f"TUSHARE_OFF_SESSION_INTERVAL: {instrument.canonical_symbol} "
+                    f"{timeframe} at {end_at.isoformat()} is outside the exchange grid"
+                )
             bars.append(
                 Bar(
                     start_at=start_at,
@@ -159,21 +174,14 @@ class TushareProvider:
                 )
             )
         raw = normalize_bars(bars)
-        expected = expected_starts(
-            calendar,
-            instrument,
-            as_of,
-            timeframe,
-            buffer_minutes=0,
-            through=target,
-            since=start,
-        )
+        expected = tuple(windows.values())
         if not raw or not expected or raw[-1].start_at != expected[-1]:
             raise stale_intraday_error(instrument, raw[-1] if raw else None)
         factors: tuple[FactorPoint, ...] = ()
         if instrument.asset_type == "EQUITY":
             factors = self._factors(instrument, start, target)
             adjusted = adjust_to_basis(raw, factors, basis_date=target)
+            observed = max(observed, max(bar.observed_at for bar in adjusted))
             adjustment = "basis_date_qfq"
         else:
             adjusted = raw
@@ -204,7 +212,7 @@ class TushareProvider:
                 price_coordinate_id=digest(
                     ["tushare", self.feed, adjustment, target, [bar.bar_id for bar in adjusted]]
                 ),
-                factor_hash=digest(factors),
+                factor_hash=factor_price_digest(factors),
                 parser_version=PARSER_VERSION,
                 source_timeframe=timeframe,
                 aggregation="none",

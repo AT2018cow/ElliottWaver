@@ -12,8 +12,11 @@ def main() -> int:
     parser.add_argument("--protocol", type=Path, required=True)
     parser.add_argument("--input", type=Path, action="append", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--frozen-diagnostic", action="store_true")
     args = parser.parse_args()
-    summary = merge_evaluations(args.protocol, args.input, args.output_dir)
+    summary = merge_evaluations(
+        args.protocol, args.input, args.output_dir, frozen_diagnostic=args.frozen_diagnostic
+    )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 

@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 
 from elliottwaver.config import DataConfig, Settings
+from elliottwaver.data import alpaca_provider
 from elliottwaver.data.alpaca_provider import AlpacaProvider
 from elliottwaver.data.calendar import bar_window, load_calendar, parse_as_of
 from elliottwaver.data.demo import demo_bundle
@@ -11,7 +12,7 @@ from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.errors import DataError, SourceError
 from elliottwaver.schemas.market import AnalysisRequest
-from elliottwaver.service import AnalysisService
+from elliottwaver.service import AnalysisService, prepare_bundle
 
 
 class Responses:
@@ -178,6 +179,56 @@ def test_alpaca_conflicting_duplicate_timestamp_is_rejected():
     )
     with pytest.raises(DataError, match="Conflicting"):
         _fetch(provider)
+
+
+def test_alpaca_minute_pair_waits_for_both_completed_responses(monkeypatch, tmp_path):
+    def tick(minute):
+        return datetime(2024, 7, 3, 13, minute, tzinfo=UTC)
+
+    class Clock(datetime):
+        current = tick(52)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz)
+
+    class HTTP:
+        def get_json(self, url, params=None):
+            if params is None:
+                return _asset()
+            if params["timeframe"] == "1Day":
+                return {"bars": {"AAPL": [_bar("2024-07-02")]}}
+            raw = params["adjustment"] == "raw"
+            if raw and "page_token" not in params:
+                Clock.current = tick(54)
+                return {"bars": {"AAPL": []}, "next_page_token": "raw-final"}
+            Clock.current = tick(55 if raw else 57)
+            return {"bars": {"AAPL": [_bar(stamp="2024-07-03T13:30:00Z")]}}
+
+    monkeypatch.setattr(alpaca_provider, "datetime", Clock)
+    provider = AlpacaProvider(DataConfig(), http=HTTP())
+    bundle = provider.fetch(route_symbol("AAPL"), date(2024, 7, 2), tick(51).date(), tick(51), "1m")
+    store = SnapshotStore(tmp_path)
+    source = store.load(store.save(bundle))
+    assert source.raw_bars[-1].observed_at == tick(55)
+    assert source.bars[-1].observed_at == source.provenance.fetched_at == tick(57)
+    assert source.raw_daily_context[-1].observed_at == tick(52)
+
+    request = AnalysisRequest(symbol="AAPL", timeframe="1m", as_of=tick(51))
+    for cutoff in (tick(53), tick(55), tick(57) - timedelta(microseconds=1)):
+        with pytest.raises(DataError, match="No completed available bars"):
+            prepare_bundle(request.model_copy(update={"evidence_as_of": cutoff}), source)
+    result = prepare_bundle(request.model_copy(update={"evidence_as_of": tick(57)}), source)
+    assert result.bars[-1].usable_at == tick(51)
+    assert result.bars[-1].observed_at == tick(57)
+
+    legacy = source.model_copy(
+        update={"provenance": source.provenance.model_copy(update={"parser_version": "1"})}
+    )
+    with pytest.raises(DataError, match="SOURCE_RECEIPT_UNVERIFIED"):
+        prepare_bundle(request, legacy)
+    frozen = prepare_bundle(request.model_copy(update={"mode": "FROZEN_DATA_REPLAY"}), legacy)
+    assert frozen.bars[-1].bar_id == result.bars[-1].bar_id
 
 
 def _us_bars(calendar, days, *, start_price=100.0):

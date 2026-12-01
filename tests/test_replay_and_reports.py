@@ -37,6 +37,21 @@ def test_replay_matches_individual_prefix_analysis(bundle):
         )
 
 
+def test_daily_replay_uses_the_later_nominal_clock_of_the_selected_pair(bundle):
+    picked = bundle.bars[-1]
+    cutoff = picked.usable_at + timedelta(minutes=17)
+    raw = (*bundle.raw_bars[:-1], bundle.raw_bars[-1].model_copy(update={"available_at": cutoff}))
+    source = bundle.model_copy(update={"raw_bars": raw, "as_of": cutoff})
+    (result,) = replay(
+        source, AnalysisService(), start=picked.session_date, end=picked.session_date
+    )
+    assert (result.market_asof, result.as_of, result.latest_raw_close) == (
+        picked.session_date,
+        cutoff,
+        raw[-1].close,
+    )
+
+
 @given(multiplier=st.floats(min_value=0.2, max_value=20, allow_nan=False, allow_infinity=False))
 @settings(max_examples=12, deadline=None)
 def test_positive_price_scaling_preserves_causal_pivots(multiplier):

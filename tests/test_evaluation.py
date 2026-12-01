@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from datetime import timedelta
 
 import pyarrow.parquet as pq
 import pytest
@@ -10,6 +11,7 @@ from elliottwaver.data.demo import demo_bundle
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.engine.indicators import calculate
 from elliottwaver.errors import InputError
+from elliottwaver.evaluation import decisions as decision_module
 from elliottwaver.evaluation.decisions import (
     _confirmed_pivots,
     _pivot_rewrite_counts,
@@ -17,10 +19,13 @@ from elliottwaver.evaluation.decisions import (
     evaluate_protocol,
     merge_evaluations,
 )
+from elliottwaver.evaluation.outcomes import outlook_window
 from elliottwaver.forecast import ModelRegistry
 from elliottwaver.schemas.market import AnalysisRequest
+from elliottwaver.schemas.outlook import OutlookPeriod
 from elliottwaver.schemas.wave import LevelCondition
 from elliottwaver.service import prepare_bundle
+from scripts.train_forecasts import train
 
 
 def test_evaluate_protocol_writes_decisions_events_and_summary(bundle, tmp_path):
@@ -538,3 +543,112 @@ def test_evaluate_weekly_grid_and_breakdowns(tmp_path):
         "CONFIRM_FIRST_8W_V1",
         "TARGET_FIRST_8W_V1",
     }
+
+
+def test_legacy_evaluation_and_training_respect_exact_paired_label_cutoff(tmp_path, monkeypatch):
+    source = demo_bundle("AAPL")
+    decision, early, due = (source.bars[i] for i in (-15, -13, -10))
+    ready = due.usable_at + timedelta(minutes=3)
+    raw = list(source.raw_bars)
+    raw[-10] = raw[-10].model_copy(update={"available_at": ready})
+    source = source.model_copy(update={"raw_bars": tuple(raw)})
+    cache = tmp_path / "cache"
+    snapshot = SnapshotStore(cache).save(source)
+    protocol = {
+        "protocol_version": "1",
+        "protocol_id": "paired-label-cutoff",
+        "cache_root": str(cache),
+        "samples": [
+            {
+                "symbol": "AAPL",
+                "asset_type": "EQUITY",
+                "source_timeframe": "1d",
+                "snapshot_id": snapshot,
+            }
+        ],
+        "events": ["CLOSE_BAND_5D_V1"],
+        "release": {},
+        "splits": {
+            "train": {"start": str(decision.session_date), "end": str(due.session_date)},
+            "calibration": {"start": "2025-01-21", "end": "2025-01-24"},
+            "test": {"start": "2025-01-27", "end": "2025-01-31"},
+        },
+    }
+    for i, cutoff in enumerate(
+        (early.session_date, early.usable_at, ready - timedelta(microseconds=1), ready)
+    ):
+        path = tmp_path / f"protocol-{i}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    **protocol,
+                    "grid": {
+                        "start": str(decision.session_date),
+                        "end": str(decision.session_date),
+                        "cadence": "EVERY_SESSION",
+                        "outcome_as_of": cutoff.isoformat(),
+                    },
+                }
+            )
+        )
+        out = tmp_path / f"evaluation-{i}"
+        evaluate_protocol(path, out)
+        (event,) = pq.read_table(out / "events.parquet").to_pylist()
+        if cutoff == ready:
+            assert event["status"] in {"UP", "RANGE", "DOWN"}
+            assert event["value"] == due.close
+            assert event["label_available_at"] == ready.isoformat()
+        else:
+            assert event["status"] == "RIGHT_CENSORED"
+            assert event["value"] is None and event["label_available_at"] is None
+        model = train(path, out, tmp_path / f"train-{i}")
+        assert model["models"]["CLOSE_BAND_5D_V1"]["sample_counts"]["train"] == int(cutoff == ready)
+
+    merge_evaluations(path, [out], tmp_path / "merged-mature")
+    original = decision_module._event_rows
+
+    def leaked_legacy_event(*args, **kwargs):
+        (event,) = original(*args, **kwargs)
+        return [dict(event, status="UP", value=due.close, label_available_at=ready.isoformat())]
+
+    premature_protocol = tmp_path / "protocol-1.json"
+    old_output = tmp_path / "legacy-leaked-evaluation"
+    with monkeypatch.context() as patch:
+        patch.setattr(decision_module, "_event_rows", leaked_legacy_event)
+        evaluate_protocol(premature_protocol, old_output)
+    model = train(premature_protocol, old_output, tmp_path / "train-legacy-evaluation")
+    assert model["models"]["CLOSE_BAND_5D_V1"]["sample_counts"]["train"] == 0
+    with pytest.raises(InputError, match="label timestamp is after outcome_as_of"):
+        merge_evaluations(premature_protocol, [old_output], tmp_path / "merged-legacy-evaluation")
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_explicit_outlook_cutoff_uses_both_nominal_and_live_receipt_clocks(live):
+    source = demo_bundle("AAPL")
+    decision, bar = source.bars[-3:-1]
+    nominal = bar.usable_at + timedelta(minutes=2)
+    observed = nominal + timedelta(minutes=3)
+    raw = list(source.raw_bars)
+    raw[-2] = raw[-2].model_copy(update={"available_at": nominal, "observed_at": observed})
+    analysis = tuple(row.model_copy(update={"observed_at": row.usable_at}) for row in source.bars)
+    source = source.model_copy(update={"bars": analysis, "raw_bars": tuple(raw)})
+    period = OutlookPeriod(
+        start_at=bar.start_at,
+        end_at=bar.end_at,
+        end_session=bar.session_date,
+        sessions=(bar.session_date,),
+    )
+    ready = observed if live else nominal
+    for cut, eligible in ((ready - timedelta(microseconds=1), False), (ready, True)):
+        window = outlook_window(
+            source,
+            decision.session_date,
+            (period,),
+            1,
+            outcome_as_of=cut,
+            require_actual_receipt=live,
+        )
+        result = window.close_bar(1)
+        assert (result is not None) == eligible
+        if eligible:
+            assert result.usable_at == ready

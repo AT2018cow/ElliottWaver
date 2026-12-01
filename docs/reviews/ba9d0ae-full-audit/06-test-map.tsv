@@ -1,0 +1,118 @@
+file	review_topic	test_definitions	offline_nodes	asserts	pytest_raises	parametrized_defs	hypothesis_defs	fixtures	protocol_reference	sha256
+tests/conftest.py	shared-fixtures	0	0	0	0	0	0	bundle,approved_model	0	7f862b57f661200b339ee0199f4ecca342a22b0649d46077f4c3f594f1e06a35
+tests/test_alpaca_contract.py	data-calendar	3	3	14	0	0	0		0	2eec41808357912ee6d983c7b23085cd22d225854515c70bf285f89de8d61347
+tests/test_auction_and_manifest.py	data-calendar	5	5	20	0	0	0		0	8d9697fc626c031d11f3aaa3706cbfd5ebf40a266a4df609371e508ebbbc6a19
+tests/test_baostock_provider.py	data-calendar	3	3	9	1	0	0		0	3341f7b29ef5f8180b84d3c1579681f425af5e1955b9c690b6aebe8e0cdbf404
+tests/test_brief.py	evidence-workflow	15	15	66	0	0	0		0	06665d57deb7ba74725df2e00810ff3f9dc8069625454c7e7931054cc2ee4653
+tests/test_brief_grouping.py	evidence-workflow	4	4	41	0	0	0	grouping_path	0	fa6fdee222f22aa8b0a162b1e0b73a0fbc3f8072878ebfe5d365be731863bc85
+tests/test_brief_reading.py	evidence-workflow	22	31	114	2	6	0	exchange_fixture,known_brief,equivalent_readings	0	e1ce551834a858b0892415af0d02a0c89061e2dee447936734f96a564c0e060e
+tests/test_classical_alternation.py	engine-proof	3	6	41	0	1	0		0	5815fe6955590dc2317c2f754e3e47d32ca9a4e604f94b577500abc8b4ac0dee
+tests/test_classical_b13_archive.py	engine-proof	9	13	108	6	2	0	b13	0	d9538777ec2474a2ef6ad51959ec1fbf3dcc84764af59f5b7db735543c71f1b7
+tests/test_classical_compound_endpoints.py	engine-proof	7	20	81	3	5	0		0	243442f0881dc53e1247ac1ec2210219c0878243c3aea6ab6c70b376bf5319e8
+tests/test_classical_correction_ratios.py	engine-proof	4	8	47	3	4	0		0	31cf89a0374a87e89d5a4d5b4276aeb69a3c9f87279ad5535756125f61bd99b0
+tests/test_classical_cycle.py	engine-proof	4	9	36	1	4	0		0	96d5d8a0903451bc02da7575c86b0bbd2dd66a0e3542b3be84e1edddf1c15ffd
+tests/test_classical_degree.py	engine-proof	7	8	30	3	1	0		0	304147b07f2d605885520d83fc428ccbb3d282e3bf82b0ab61dc12ade227f5c4
+tests/test_classical_diagonal_boundaries.py	engine-proof	6	52	60	0	6	0		0	8e07438b5502d7e73d0022f4eee66b9740825cf8067251cc1f5f4af28fc8fb2d
+tests/test_classical_diagonal_subdivision.py	engine-proof	4	18	38	0	4	0	ending_control	0	1e42bbdecb62d79702262098394ab6c5002c7bbbf54711a35876bd0f5334dd20
+tests/test_classical_engine.py	engine-proof	28	70	132	1	8	0		0	9710f2093a3af11c8e00b84bdfebea6aa9316213a4c707dfc380c7f3374e3836
+tests/test_classical_extension_issuance.py	engine-proof	5	17	43	3	4	0		0	22fd1e79dda4432c1f9f47f7f614fc9d6259346d3a0c4fcb7018106165893d18
+tests/test_classical_flat_issuance.py	engine-proof	5	33	46	1	4	0		0	ae82238a8f4360dc3d4a9cf923d6ffcfed87cd4c4645e6c32c4c5ca6673c2e82
+tests/test_classical_forecast_features.py	probability-settlement	3	6	15	5	1	0		0	3d73b3b8e615fa77493b6ded92fdbe2ea08772d36dd78122b10deb4830e6fa28
+tests/test_classical_golden_sections.py	engine-proof	5	10	37	2	3	0		0	c72127ee7e1127aaa38f402f432d944ab3fed6b912c25431f85b2bf29cf4cd7a
+tests/test_classical_guidance.py	engine-proof	15	22	125	3	5	0		0	be93bc1efb5b774c405d2017a125df7238f5f275886d26b1aa779581be4418fe
+tests/test_classical_intrabar_ambiguity.py	engine-proof	4	11	31	1	3	0		0	13a9bc96acfd9ee471f19925f7b16df8d4f2336fc8eb4aef4d4215a3e6b9a73d
+tests/test_classical_intraday_history.py	evidence-workflow	7	9	55	0	2	0		0	6a7add81d9b16d1e146f29fc8361eea57b3c36d2a064c4453680c5bd80546997
+tests/test_classical_live_evidence.py	evidence-workflow	3	3	28	3	0	0		0	514d74aeab8cbb7593e55b67dbf48001d90363dd41fa6dac455c4741682170e3
+tests/test_classical_motive_boundaries.py	engine-proof	8	40	65	0	8	0		0	4b6c794451ba8208d357796e56a39231c2f1dabafa0ebb64333468be7c4fbbdb
+tests/test_classical_motive_slots.py	engine-proof	1	2	15	0	1	0		0	0f3b770073ae5fae0c16622d38e42441eb39513c2bc055a5f249b9e342af359d
+tests/test_classical_nested_triangles.py	engine-proof	2	10	22	3	2	0		0	0084eff085a4ef1b076be1697575985d7b3d38874b5b7d0f6f534cb4302e32b8
+tests/test_classical_proof_assembly.py	engine-proof	1	1	4	0	0	0		0	5aff060d8e3cd901e581e4d7469e46b4c250fff73342d5df0cbb6473d4a76720
+tests/test_classical_range_source.py	engine-proof	4	6	29	0	2	0		0	88f4546f47aea97f72fdcf4d05e5e421154c0e69a0e27c98b3a98d124454ca03
+tests/test_classical_ratio_guidance.py	engine-proof	5	7	41	3	2	0		0	39e97259eaa95f260c6d701f784ca9d0d8b3799c99042d9d80595db9024a2c21
+tests/test_classical_retracement_guidance.py	engine-proof	3	4	20	1	1	0		0	bbdb9b22d43a77c193273a45d142cb8227fc80334b236e79c7105031d311dca4
+tests/test_classical_review_regressions.py	engine-proof	6	17	59	0	3	0		0	3b81615a250b49bc8dd9d6690a7ea70fb776945074915118e3011c6bc625cdb7
+tests/test_classical_root_interval_parity.py	engine-proof	4	19	54	0	3	0		0	f413918a3195654c4d2f687eb2adc7cfca3ee0cfd8267ee56b5a230c0682a4cd
+tests/test_classical_running_flat.py	engine-proof	5	10	52	0	2	0		0	5cd57c0aa2384dc9b4287bb15330f3e44d9b6945ddf9209797a1512dbcca706d
+tests/test_classical_terminology.py	engine-proof	3	4	27	0	1	0	daily_run	0	0d224910afa8e6555f6f52f9d7338e26ad5d54c31ac22c8095a000aaedc2e3ef
+tests/test_classical_triangle_boundaries.py	engine-proof	8	82	54	2	8	0		0	3dcf5509d1348452c66a1e4a1939e80caf4d4f40d479d8c41184524eab9e4fb6
+tests/test_classical_triangle_placement.py	engine-proof	4	39	22	0	3	0		0	41f358744b8db3950ead0c9bde8b04319637a16670cbea17524663cfb12f0f37
+tests/test_classical_wave_appearance.py	engine-proof	2	3	27	0	1	0		0	7b6b5dbafd4e5970c85e7473c1a65ca1ef8ef0ab1d53121e9bb20a4840367222
+tests/test_classical_zigzag_issuance.py	engine-proof	7	28	74	0	7	0		0	17d79df4b5b71e7cda1c0cfa9a700d4a01250807eb34d909927491443a954386
+tests/test_cli.py	evidence-workflow	11	24	109	0	2	0	test_tushare_failure_keeps_daily_report_entry	0	331313bf97f48cf9acd1470ffe616b5774ce8a9ec3445272fadef32a6fda6f7f
+tests/test_cn_index.py	data-calendar	6	6	37	1	0	0		0	87465a26c7a0e75312ad09f4ad20dcf4931be04b09b26317ad2a394defd015ae
+tests/test_compound_capacity.py	engine-proof	12	37	63	6	5	0		0	ce947d0507b385e76fe12166e4ad14c1d97b91c55c17b3a4e0e7041c01fb1800
+tests/test_contracts.py	engine-proof	12	37	16	10	5	1		0	a28c1e200b8e756b284c21d24d5ec8d29263589017f42d42902e4934e65a8ec1
+tests/test_daily_readiness.py	evidence-workflow	4	7	38	3	2	0		0	51dfec72ebcb26143ee904bec3abb87f92898561863664630872a4f9c4cbbf75
+tests/test_decision_comparison.py	evidence-workflow	13	15	35	0	2	0		0	6526a2546217852d37e3220766d7216c6a47844641a1927598785b3340a92d26
+tests/test_eastmoney_daily.py	data-calendar	5	13	21	3	3	0	fetch	0	bcac4f698de94553192897a750d520ff8b892c283882b2a4a470804ae0706e18
+tests/test_engine.py	engine-proof	40	91	162	1	16	0		0	bebecc68db1d62490ade2c59f5f50f557ac1920a0e26cfbb74260b44ebbac4be
+tests/test_evaluation.py	probability-settlement	12	13	83	1	1	0		0	7b878bca312c7f74b3a496dd983d5df3fb86f52189502b9e260ed0eae45ea8fe
+tests/test_exhaustive_search.py	engine-proof	5	5	13	0	0	0		0	b3d24744533c0d8977aa84dd4e3c9eb7d8185c0e7b6e40aba7673bb7c036f772
+tests/test_forecasts.py	probability-settlement	8	8	36	3	0	0		0	f40abaf5b6147b2ebf805ed7722325a5ea44a081b63a04a15b5fd27fdba066e6
+tests/test_hierarchical_engine.py	engine-proof	42	53	128	0	5	0		0	de6d03556e7db9f9c6a89c233ed7604b1db5fb3d072544ed00c9f579753faeb1
+tests/test_history.py	evidence-workflow	18	18	74	0	0	0		0	8b2d6bd84c5de6c5023f19e5404351f548010807da154436112cd70482753be0
+tests/test_index_context.py	evidence-workflow	18	18	79	2	0	0	daily	0	25e298954be6be3af33182ecb0d88a1f2c1b92b40771bba61302111bc2fa9dd4
+tests/test_index_daily_backup.py	data-calendar	10	19	30	8	4	0	live	0	516fb25f0e76e495cc36c80977a0815bfc70a4b57bff8735bac5725f1867b128
+tests/test_index_daily_evidence.py	data-calendar	3	3	2	6	0	0	pair	0	78e3fe25085f3b2ebc0158a7ce763405d45b4f5a3e7ebf4ff014f1608e436e2a
+tests/test_index_execution.py	index-geometry	15	15	64	4	0	0	protocol_fixture	0	525571948050e90052b8ea7e8995c198984966ba92fc2c59937bb8ff3d4e4152
+tests/test_index_plans.py	index-geometry	33	42	144	5	4	0	origin	0	5053c4002389a44c0338147214803e6954012f3b01c488c1e4a9dcc75557f884
+tests/test_index_target_accuracy.py	probability-settlement	18	21	63	6	1	0		0	3fcd27c2b38cd9d4fa259b4a23456e94e34d2bc9299702bc5f83957a191bb7d3
+tests/test_interval_memo.py	engine-proof	6	8	41	0	2	0		0	40402ff31c798d29232c1f20e95096f528659070f225e9b25c0a2cbac1b5bdf6
+tests/test_intraday.py	engine-proof	33	69	163	2	6	0		0	16f48e6aa92bfa61d29a12b743dcedaad20dbb615a0dea79a97d3d2fb3065032
+tests/test_intraday_forecast_pipeline.py	probability-settlement	5	8	22	1	1	0		0	5bbc95f662f53e3b2caf2d89a6b198af777359ba3a3901e604f184fffa3b9201
+tests/test_intraday_proof_memo.py	engine-proof	13	14	50	0	1	0	frames	0	21a448cd9c52454992c47b860c72ac138aecbba33e196728dc882a7bb5a1d879
+tests/test_label_models.py	probability-settlement	4	4	20	1	0	0		0	0dfd0654d7d2a47a27f82e5b9422faaa128fd32f42a9160746f5f53165b91fd1
+tests/test_labeling.py	probability-settlement	15	15	104	0	0	0		0	4629086dd55290ef0e0378f3404519d48d18e98ee658591aa34accff4550e331
+tests/test_long_history.py	data-calendar	7	7	25	0	0	0		0	1fb20619ff3bc0410dfa91803d16d660d25ef509b8237712dc6352eacd57e3a5
+tests/test_mandatory_span.py	engine-proof	6	8	25	0	2	0		0	b387b5fb894fa3d815536a1e97a0885cadd9f83dee09aef8edb8180fd63c6aae
+tests/test_massive_provider.py	data-calendar	4	6	17	1	1	0		0	42cf135e94836450e90d41df877545175abfcdbadafdbecdfa04ad36e7ae2924
+tests/test_orthodox_endpoint_issuance.py	engine-proof	4	11	58	4	3	0		0	98990091e5f0e29f8b326f50809a74bfc0dfbb15b7737ca475396a0c3804543f
+tests/test_outlook.py	index-geometry	10	11	42	4	1	0		0	0d66ecf0c6136eee3920c54197a99c6db7431b774c4cee98ac62ee65303f04ec
+tests/test_outlook_condition_audit.py	probability-settlement	13	22	66	0	5	0	issued_path	0	7d69dfd2590a1a83055099e89dfaf5889b377c0f17ac80019638c49ca4d11dc8
+tests/test_outlook_events.py	probability-settlement	8	8	9	0	0	0		0	d2fb3ec49cbf8ea5df897586404b75aae1803dcce53be5036a686212a602aab2
+tests/test_outlook_forecast.py	probability-settlement	13	13	44	6	0	0		0	073344b4d6f633829d2d9925f810c13236bebc645d71cce4ffdbb86c88eaf498
+tests/test_period_compound_endings.py	engine-proof	3	6	24	0	2	0		0	d710fe9569329e2bc83008b97cb2aa44d726ec9f2fa64ca7942c7707614a26fa
+tests/test_period_compound_triangles.py	engine-proof	3	5	24	0	1	0		0	ff2f48c6a186634add3337db47c29ce7e75b2b824238291e61f7d7333698dd92
+tests/test_period_expanding_action.py	engine-proof	3	4	22	4	1	0		0	d181f5ab2cabfdcdd6b1e5319859e3a7e1c61ab9087b1187e653f24d5b39bab3
+tests/test_period_target_confluence.py	index-geometry	1	2	16	3	1	0		0	748b68d2f7f4a5407fc101cdd84550d73cb83f812e9069c604485fdc59c1ac34
+tests/test_period_triangle_roles.py	engine-proof	1	3	22	2	1	0		0	315b5f9150b8dab7fb6c34cd9244dccd18cf1142994d729d25b6d84946e13b2f
+tests/test_period_triangle_subdivision.py	engine-proof	2	5	18	0	2	0		0	d8ddc8a23fe0d345690d2ef1fcfa46f2f2da2c074088bc93bfb831dfd45d5973
+tests/test_period_triangle_thrust.py	index-geometry	4	8	57	2	2	0	automatic	0	29415c720c844180a8432e50862be78530eb806ce67d5a5b31a797493f5522f8
+tests/test_prediction_freeze.py	probability-settlement	6	6	28	4	0	0		0	30d9efc6e85bcd38f459092c618eba31bfa5e0dd7d2183ad54c008f3a2189425
+tests/test_prediction_pe6.py	probability-settlement	10	10	32	0	0	0		0	fc20b724f13333c665ac6b57df38a5fc2796072f7aaa5437d60de84d4d630b4c
+tests/test_prediction_review_followup.py	probability-settlement	29	34	89	4	2	0		0	7f2803de10c50d4cf5f3dcfb7f9ba51f18f8d47add3d437c65574ed0ab384aaf
+tests/test_proof_frontier.py	engine-proof	5	8	25	0	1	0		0	f4b73bf48776608eb53d8006dc9945f8646aef22fa864154342f0911acb96df4
+tests/test_proof_owned_channel.py	engine-proof	1	2	14	1	1	0		0	eed163f848afc2651b8a8a2fcba40b5eb3ef75fec4900c8b07733cf3787386cc
+tests/test_release_preparation.py	evidence-workflow	4	8	13	1	2	0		0	9e2bfaed409a5dc49217c06e9d6e6041ddef19ab31b13de22ff80e81ef07b2f8
+tests/test_replay_and_reports.py	evidence-workflow	14	17	32	2	1	1		0	574e07390f2e26ad6d71d5ea5385724ea8bf3c794efcc41978cd385ce4748417
+tests/test_report_index.py	evidence-workflow	1	1	9	0	0	0		0	4273c77fe85ff56b0d4a41a585b83a23afea54c885d4af4591506498ff5a8b41
+tests/test_review_followup.py	engine-proof	13	14	45	4	1	0		0	d3a6362dcb09d2f9147eb472ebd3ffa9797550ee796efaff7cd5d96626a1442c
+tests/test_roadmap_regressions.py	engine-proof	8	8	32	3	0	0		0	7757c7bbe33e561db325c4c40955f755ea5ab3af764982a172520aaf4facaf12
+tests/test_root_frontier.py	engine-proof	5	43	32	0	4	0		0	dccd4bcb5f2b7547deaf9395b466121a2a4a031875d28912b551e553c598367e
+tests/test_root_retention.py	engine-proof	8	12	41	0	4	0		0	34dd4eac321e0032a9588713e3e1af28315dbda0e4db1f3e42cc3b382d466332
+tests/test_root_rule_deferral.py	engine-proof	7	12	26	2	3	0		0	925cc16f7799973e3df995202d0545bbfb2edbf31645b94b52f3243ab7d6a6ef
+tests/test_scoring_draft.py	engine-proof	4	7	8	2	1	0		0	f18c08ac2d3c7cc532ca57b9afba8c5985eb9eb1999561d06e99218645724b21
+tests/test_search_facts.py	engine-proof	6	6	41	1	0	0		0	ef42404bd24e49c0367118f2efab3ef5229c527c4b63b58b347851dd3f15e7ce
+tests/test_search_usability_offline.py	acceptance	2	3	8	0	1	0	ledger	0	eafc2f825658a7f6deb3df5a00f4128dc589b67d4741edb7a439b4206fbc4aac
+tests/test_search_usability_profile.py	acceptance	1	1	2	0	0	0		0	e786857baf2f08f0a50c1dabcfa1e7dc73b339c2a9c5884d0b5e456680d4b21f
+tests/test_search_usability_replay.py	acceptance	9	13	49	4	2	0		0	37be7fd0ce088a4e6d1eb1b92526324f6e204521d32b35f41844ee83d9ed9276
+tests/test_settlement.py	probability-settlement	9	9	56	0	0	0		0	c3912547b147b01cb49a8ae545399246fd50bec22c82d452f7c3a66eb9464252
+tests/test_source_cache.py	data-calendar	14	14	51	2	0	0		0	1d0f9ff472f9c2bd543d203942b967cdd992d16dc87dfd9235626d0f76768430
+tests/test_sources.py	data-calendar	7	7	13	4	0	0		0	d8f8f4151226eec8e5e46c1880f6120c3abbb642e4f59cbe5e08d582b8f1940a
+tests/test_storage.py	data-calendar	5	5	9	4	0	0		0	62a18b60694d8faa20b1225c04329b4052174efa2b08d89a66caed8afc1f6081
+tests/test_tencent_provider.py	data-calendar	6	6	20	1	0	0		0	74cf616dc85e617466cb0249228b5f20a758b1d8601bb4a23366bf40e30969ba
+tests/test_theory_blind.py	acceptance	6	11	22	12	2	0	protocol,packet	1	c8f301025d4e4916a93a34e41e3496ba64e125f7b5ddaf01392c7b24c6f30f46
+tests/test_timeframes.py	data-calendar	7	20	18	0	1	0		0	a8b8db260906839d5536f3c64f7988b68ef1e3e8cb7ef8833b21cbf06dac681f
+tests/test_triangle_thrust_issuance.py	index-geometry	1	1	26	0	0	0		0	6678638e63128c64f5982d61e23cdcf453053562ecceb4ea0da13aa5372983e8
+tests/test_tushare_provider.py	data-calendar	4	9	14	1	1	0		0	f53eeb4d65818b50ec1cc0cd5b70379b27bbe89ae70a2c367e285d6e89df2d5f
+tests/test_us_equity.py	data-calendar	39	40	117	14	1	0		0	ca155ed40cb11c0b9d4a924013c92ec8d6dfc89d99bfbf7284d95e59ccda9044
+tests/test_variant_end_to_end.py	acceptance	1	9	3	0	1	0		0	c3bab6569c00feacfd0af8926f7c07be2b6f02b6069442b369bf8300989a4499
+tests/test_variant_fixtures_end_to_end.py	acceptance	5	12	20	0	2	0		0	50197c49bdfa26ba199cae4ed1f61b24366b2dba9edf252ec887f0e9d6615642
+tests/test_wave_character.py	engine-proof	9	17	70	2	3	0		0	58e1570f6fdcf9f493b8b9ba8ab9c32464a18269c92c29fb805f935cc4e03d7d
+tests/test_wave_constituents.py	engine-proof	11	11	52	2	0	0	run_and_inputs,normal,dataset	0	93234c1071d5026385d2994493f70235013567ffa05e459f55287cf6ba6123c8
+tests/test_wave_theory_frozen_prices.py	acceptance	1	22	4	0	1	0		1	dfe9650d0f3ad67531bf11dc9bc4fda41f9bfb8001e3dfe6aa29049462207423
+tests/test_wave_theory_multiscale_acceptance.py	acceptance	2	4	15	0	2	0		0	99c7b4eb8aee609ccdae020d4eddddf502f4cd2d92112ba53b9da7d3f29a7155
+tests/test_wave_theory_protocol.py	acceptance	5	5	34	0	0	0		1	d81fd88ee75a873ec973f830322670ff712127f4752e9ea43c4d3761c1787690
+tests/test_wave_theory_replay.py	acceptance	14	40	64	8	5	0	frozen_cli	1	3c876c0ce1057c06899ea3f15cac29b9b4d36dda20347ee079fd81d38340f453
+tests/test_wave_timing.py	index-geometry	8	10	61	2	2	0		0	10f79110f90ced5a4d44ef79dd7ad4e3cd861e240da9914b098ccce1f5efc56a
+tests/test_yahoo_provider.py	data-calendar	7	10	24	2	1	0		0	e3c1c2cdd100ec0e50d04786f0fd725e3aa71182c8f7eda1fbece5752503108f

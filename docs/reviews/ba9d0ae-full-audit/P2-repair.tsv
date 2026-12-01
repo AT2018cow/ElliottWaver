@@ -1,0 +1,38 @@
+id	title	status	current_evidence
+B01-03	盘中派生日线丢失原始侧较晚的到达时钟	VERIFIED	test_intraday.py · 派生日栏保持原始侧较晚收据
+B01-05	历史结束日以后的合法响应反而使目标时段被拒	VERIFIED	test_tushare_provider.py · 显式历史结束日请求及结果都不越界
+B02-01	同代码不同资产身份仍可签为精确日周父子腿	VERIFIED	test_p2_wave_repairs.py · 匹配资产通过、异资产不能证明父腿
+B02-02	宏观锚点把较晚接收的确认写回名义时刻	VERIFIED	test_p2_wave_repairs.py · 双侧确认不能回填至名义时钟
+B02-03	日线精确锚点进入周线导致整份有效简报失败	VERIFIED	test_p2_wave_repairs.py · 精确日线锚点与独立周线正常共存
+B02-04	旧引擎把请求深度误当作已经验证的深度	VERIFIED	test_p2_wave_repairs.py、test_engine.py · 仅一层时保留证据而拒证两层
+B02-05	树和根自报已证摘要可覆盖缺失的子腿证据	VERIFIED	test_p2_wave_repairs.py、test_hierarchical_engine.py · 拒绝无子腿的虚假深度，保留合法零层对照
+B02-06	合法 Sina 竞价稀疏时隙被跨周期完整性闸误拒	VERIFIED	test_p2_wave_repairs.py · 登记的 Sina 尾窗通过，真实缺栏/其他来源拒绝
+B02-07	重叠指引对缺失区间发出完整影线印象	VERIFIED	test_p2_wave_repairs.py · 完整影线与缺栏待证，端点独立保留
+B03-01	已退出阶段的目标在同一份报告中仍像可用目标	VERIFIED	test_p2_report_repairs.py · 已停形态没有卡片、分析或 SVG 活动目标
+B03-03	只有两小时的日栏被接受为完整会话收盘	VERIFIED	test_p2_data_context_repairs.py · 两小时日栏没有有效触发
+B03-04	LIVE 初次发行把下一价格的可见性提前到名义可用时刻	VERIFIED	test_p2_data_context_repairs.py · 初次 LIVE 下一价格按较晚实际收据
+B03-05	盘中证据原始栏没有越线，但仍发出收盘触发	VERIFIED	test_p2_data_context_repairs.py · 原始栏未过线且价基矛盾，拒出触发
+B03-06	LIVE 可选参照指数的数值未按接收截止过滤	VERIFIED	test_p2_data_context_repairs.py · 参照收据等于截止可用，迟一秒不出价差
+B03-07	候选模型通过运营载入，却让正常简报整体失败	VERIFIED	test_p2_data_context_repairs.py · 数字模型可用，不合法模型单独降级
+B04-01	正常冻结重算可覆盖同标的的最新分析指针	VERIFIED	test_p2_report_repairs.py · 老 LIVE 和 FROZEN 不挤掉更新 LIVE 指针
+B04-02	分析目录可把仍是冻结的归档列为「最新实时报告」	VERIFIED	test_p2_report_repairs.py · 冻结分析改目录标签后不可进入报告索引
+B04-03	旧版兼容可让缺收据的新版 LIVE 复制件提前进入历史	VERIFIED	test_p2_report_repairs.py · 新版降级拒绝，旧档兼容但不能进入点时历史
+B04-04	同一简报归档可同时读出冻结和 LIVE 两种模式	VERIFIED	test_p2_report_repairs.py · 主、周分析分别检查归档模式
+B04-05	历史比较把未核影线当作硬失效	VERIFIED	test_p2_report_repairs.py · 仅原始侧未核影线就不能记 HARD_INVALIDATED
+B04-06	日线历史比较回溯触发了发行之前结束的行情	VERIFIED	test_p2_report_repairs.py · 实际发行收据之后才可观察历史失效
+B05-01	失败回放会替换旧主文件，但留下旧清单	VERIFIED	test_p2_validation_repairs.py · 清单写入失败保留原主文件及清单，重试切换
+B05-02	普通回放取单侧时钟，返回错误会话或重复盘中决策	VERIFIED	test_replay_and_reports.py、test_intraday.py · 双侧名义时钟及相同时钟的独立槽
+B05-03	旧版 20 日核销采信晚到或非真实影线	VERIFIED	test_p2_research_repairs.py · 旧目标核销拒绝未核影线和迟收，实收可成立
+B05-04	正式短期事件把两小时短日栏当完整会话	VERIFIED	test_p2_research_repairs.py、test_outlook_condition_audit.py · 两小时日栏不可定案，合法半日及完整周仍可读
+B05-05	重算旧快照把后来修订从最新位置挤走	VERIFIED	test_p2_research_repairs.py、test_settlement.py · 较旧快照重跑不取代已登记修订
+B05-06	评估合并以输入次序决定模型是否保留	VERIFIED	test_p2_research_repairs.py · 相同键异内容正反序均拒绝，相同内容幂等
+B05-09	ETF 研究验真接受同一窗口内未越线的真实原栏	VERIFIED	test_p2_research_repairs.py · 绑定实际但不越线的栏，在冻结与实际接收分支均拒绝
+B05-10	盲标端点复核把组件合成高低当作真实影线	VERIFIED	test_p2_research_repairs.py · 正式复核脚本对组件合成极值返回待证
+B05-11	旧 20 日指数评分将历史冻结证据无分级地写入模型	VERIFIED	真实登记 cn-drop 单格评分 · 产物明确冻结研究，运营载入拒绝
+B05-13	盲标材料行顺序改变 κ 和训练准入	VERIFIED	test_p2_research_repairs.py · 原 53 案重排后评分和训练门禁同为 PASS
+B05-14	三角形研究把第九周纳入缺一周的八周观察窗	VERIFIED	test_p2_validation_repairs.py · 固定八周，缺周不借第九周
+B06-01	离线全量的续跑指纹遗漏测试读到的协议	VERIFIED	test_p2_validation_repairs.py · 变更协议的字节会作废续跑指纹
+B06-02	快照脚本将冻结回放与缺省 LIVE 请求做等价断言	VERIFIED	test_p2_validation_repairs.py · 正常校验器执行 3 个显式冻结前缀
+B06-03	快照校验器把合成且搜索受限的结果写为真实 Sina 样本范围	VERIFIED	test_p2_validation_repairs.py · 合成、搜索受限为 SYNTHETIC、NOT_VERIFIED
+B06-04	旧性能验收在两边全程搜索受限时仍能授予 PASS	VERIFIED	test_p2_validation_repairs.py · 90 个截断或不匹配决策不可获 2x PASS
+B07-01	下一根栏仍在正常延迟缓冲时 CLI 误报当前前缀陈旧	VERIFIED	test_classical_live_evidence.py · 正常延迟缓冲不报 STALE_DATA

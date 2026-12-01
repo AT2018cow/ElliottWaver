@@ -90,6 +90,9 @@ class ClassicalGuidanceConfig(Section):
         return tuple(sorted(set(value)))
 
 
+DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES = 20
+
+
 class DataConfig(Section):
     us_feed: Literal["sip", "iex"] = "sip"
     us_equity_feed: Literal["alpaca", "yahoo"] = "alpaca"
@@ -103,7 +106,7 @@ class DataConfig(Section):
     max_attempts: int = Field(3, ge=1, le=5)
     total_fetch_deadline_seconds: float = Field(120, gt=0, le=600)
     max_requests_per_second: float = Field(2, gt=0, le=8)
-    delayed_access_buffer_minutes: int = Field(20, ge=15, le=120)
+    delayed_access_buffer_minutes: int = Field(DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES, ge=15, le=120)
     cache_ttl_seconds: int = Field(21600, ge=0)
     tencent_max_pages: int = Field(20, ge=1, le=200)
 
@@ -113,6 +116,7 @@ class IndexGuidanceConfig(Section):
     short_sessions: int = Field(5, ge=2, le=5)
     swing_sessions: int = Field(20, ge=10, le=30)
     activation_sessions: int = Field(2, ge=1, le=5)
+    daily_receipt_grace_minutes: int = Field(5, ge=0, le=120)
     daily_trigger: Literal["close"] = "close"
     near_atr: float = Field(0.5, ge=0)
     max_chase_atr: float = Field(0.5, gt=0)
@@ -143,17 +147,23 @@ class IndexGuidanceConfig(Section):
 
     @property
     def policy_hash(self) -> str:
+        return self.policy_hash_for(DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES)
+
+    def policy_hash_for(self, daily_buffer_minutes: int) -> str:
         fields = {
             "short_sessions",
             "swing_sessions",
             "activation_sessions",
+            "daily_receipt_grace_minutes",
             "daily_trigger",
             "near_atr",
             "max_chase_atr",
             "near_tie_score",
             "near_tie_min_coverage",
         }
-        return digest(["single-index-daily-v1", self.model_dump(include=fields)])
+        return digest(
+            ["single-index-daily-v2", self.model_dump(include=fields), daily_buffer_minutes]
+        )
 
 
 class CacheConfig(Section):
@@ -183,6 +193,10 @@ class Settings(BaseSettings):
     index_guidance: IndexGuidanceConfig = Field(default_factory=IndexGuidanceConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
+
+    @property
+    def index_guidance_policy_hash(self) -> str:
+        return self.index_guidance.policy_hash_for(self.data.delayed_access_buffer_minutes)
 
     @property
     def computation_hash(self) -> str:

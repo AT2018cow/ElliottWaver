@@ -6,11 +6,13 @@ from uuid import uuid4
 
 from elliottwaver import CLASSICAL_RULES_ID, ENGINE_VERSION
 from elliottwaver.config import CLASSICAL_STRATIFIED_ID, Settings
-from elliottwaver.data.adjustment import adjust_to_basis
+from elliottwaver.data.adjustment import adjust_to_basis, factor_price_digest
+from elliottwaver.data.alpaca_provider import INTRADAY_PARSER_VERSION
 from elliottwaver.data.periods import as_weekly, available_pairs, background_bundle, bar_available
 from elliottwaver.data.quality import missing_intervals, proof_gap_times
 from elliottwaver.data.resample import weekly_bars
 from elliottwaver.data.router import route_symbol
+from elliottwaver.data.tushare_provider import PARSER_VERSION as TUSHARE_PARSER_VERSION
 from elliottwaver.engine.classical_guidance import (
     ALTERNATION_EVIDENCE_ID,
     CHANNEL_PROOF_SCOPE_ID,
@@ -198,6 +200,14 @@ def _analysis_availability(
     return tuple(adjusted)
 
 
+def _provider_receipt_version(bundle: MarketDataBundle) -> str | None:
+    if bundle.provenance.provider == "tushare":
+        return TUSHARE_PARSER_VERSION
+    if bundle.provenance.provider == "alpaca" and bundle.timeframe.endswith("m"):
+        return INTRADAY_PARSER_VERSION
+    return None
+
+
 def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> MarketDataBundle:
     if request.timeframe != bundle.timeframe:
         if request.timeframe == "1w" and bundle.timeframe == "1d":
@@ -216,6 +226,16 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
         raise InputError("Requested feed does not match the frozen snapshot feed")
     if request.mode == "POINT_IN_TIME_REPLAY":
         raise InputError("PIT replay is not certified; use explicitly labeled FROZEN_DATA_REPLAY")
+    provenance = bundle.provenance
+    tushare_factors = provenance.provider == "tushare" and provenance.adjustment == "basis_date_qfq"
+    observed_by = request.evidence_as_of
+    if request.mode == "LIVE" and (version := _provider_receipt_version(bundle)) is not None:
+        if provenance.parser_version != version or (
+            tushare_factors
+            and (not bundle.factors or any(p.known_at is None for p in bundle.factors))
+        ):
+            raise DataError("SOURCE_RECEIPT_UNVERIFIED: refresh the source before LIVE analysis")
+        observed_by = request.knowledge_cutoff
     beyond_coverage = request.as_of > bundle.as_of
     if beyond_coverage and not request.allow_stale:
         raise DataError(
@@ -227,18 +247,17 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
         request.as_of,
         through=request.end,
         end=request.bar_end_at,
-        observed_by=request.evidence_as_of,
+        observed_by=observed_by,
     )
     if not pairs:
         raise DataError("No completed available bars at the requested time")
     bars, raw = zip(*pairs, strict=True)
-    provenance = bundle.provenance
     daily = available_pairs(
         bundle.daily_context,
         bundle.raw_daily_context,
         request.as_of,
         end=raw[-1].end_at,
-        observed_by=request.evidence_as_of,
+        observed_by=observed_by,
     )
     context, raw_context = zip(*daily, strict=True) if daily else ((), ())
     if bundle.timeframe == "1w" and bundle.raw_daily_context:
@@ -249,17 +268,21 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
         bars, raw = zip(*pairs, strict=True)
         daily = tuple((bar, original) for bar, original in daily if bar.end_at <= raw[-1].end_at)
         context, raw_context = zip(*daily, strict=True) if daily else ((), ())
+    # Tushare known_at is when this factor version was downloaded. A frozen
+    # replay can use that retrospective version but it is not LIVE evidence.
+    factor_cutoff = observed_by if tushare_factors else request.as_of
     factors = tuple(
         point
         for point in bundle.factors
         if point.effective_date <= raw[-1].session_date
-        and (point.known_at is None or point.known_at <= request.as_of)
+        and (factor_cutoff is None or point.known_at is None or point.known_at <= factor_cutoff)
     )
     tail_pending = any(
-        raw[-1].end_at < bar.end_at <= request.as_of
+        raw[-1].end_at < bar.end_at
+        and max(bar.usable_at, original.usable_at) <= request.as_of
         and (request.end is None or bar.session_date <= request.end)
         and (request.bar_end_at is None or bar.end_at <= request.bar_end_at)
-        for bar in bundle.raw_bars
+        for bar, original in zip(bundle.bars, bundle.raw_bars, strict=True)
     )
     if (beyond_coverage or tail_pending) and "STALE_SNAPSHOT" not in provenance.warnings:
         provenance = provenance.model_copy(
@@ -283,11 +306,12 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
             bars = adjust_to_basis(raw, factors)
             if raw_context:
                 context = adjust_to_basis(raw_context, factors, basis_date=raw[-1].session_date)
+        factor_hash = factor_price_digest(factors) if tushare_factors else digest(factors)
         provenance = provenance.model_copy(
             update={
                 "basis_date": raw[-1].session_date,
-                "factor_hash": digest(factors),
-                "price_coordinate_id": digest(["sina", raw[-1].session_date, digest(factors)]),
+                "factor_hash": factor_hash,
+                "price_coordinate_id": digest(["sina", raw[-1].session_date, factor_hash]),
             }
         )
     elif provenance.basis_date != bars[-1].session_date:
@@ -307,8 +331,8 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
             b
             for b in bundle.auxiliary
             if b.usable_at <= request.as_of
-            and (request.bar_end_at is None or b.end_at <= request.bar_end_at)
-            and (request.evidence_as_of is None or b.observed_at <= request.evidence_as_of)
+            and b.end_at <= raw[-1].end_at
+            and (observed_by is None or b.observed_at <= observed_by)
         ),
         daily_context=context,
         raw_daily_context=raw_context,
@@ -331,10 +355,17 @@ class AnalysisService:
         self.settings = settings or Settings()
 
     def with_receipt_cutoff(
-        self, request: AnalysisRequest, completed_fetch_at: datetime | None = None
+        self,
+        request: AnalysisRequest,
+        completed_fetch_at: datetime | None = None,
+        *,
+        bundle: MarketDataBundle | None = None,
     ) -> AnalysisRequest:
         """Freeze the evidence clock separately from the requested market window."""
-        if self.settings.analysis.engine_profile != "classical_v1" or request.mode != "LIVE":
+        if request.mode != "LIVE" or (
+            self.settings.analysis.engine_profile != "classical_v1"
+            and (bundle is None or _provider_receipt_version(bundle) is None)
+        ):
             return request
         if request.evidence_as_of is not None:
             return request
@@ -347,7 +378,9 @@ class AnalysisService:
         from elliottwaver.data.workflow import fetch_bundle
 
         bundle = fetch_bundle(request, self.settings)
-        return self.analyze_bundle(self.with_receipt_cutoff(request, datetime.now(UTC)), bundle)
+        return self.analyze_bundle(
+            self.with_receipt_cutoff(request, datetime.now(UTC), bundle=bundle), bundle
+        )
 
     def analyze_bundle(self, request: AnalysisRequest, bundle: MarketDataBundle) -> AnalysisResult:
         request = self.with_receipt_cutoff(request)
@@ -360,7 +393,9 @@ class AnalysisService:
 
     def weekly_background(self, request: AnalysisRequest, source: MarketDataBundle):
         request = self.with_receipt_cutoff(request)
-        weekly_request = request.model_copy(update={"timeframe": "1w", "anchor": None})
+        weekly_request = request.model_copy(
+            update={"timeframe": "1w", "anchor": None, "anchor_at": None}
+        )
         prepared = prepare_bundle(weekly_request, source)
         return self.analyze_with_context(weekly_request, prepared), prepared
 
@@ -781,6 +816,8 @@ class AnalysisService:
                     request.timeframe,
                 )
             projections[candidate.key] = projection
+            if projection.stop_hit:
+                zones, path = (), ()
             bias = -candidate.direction if candidate.stage == "COMPLETE" else candidate.direction
             structure_status = structure.status if structure is not None else certification.status
             if config.search.max_subwave_depth == 0 and not (
@@ -1007,8 +1044,8 @@ class AnalysisService:
                     updates.update(
                         next_leg_bias=projection.advance_direction,
                         conditions=tuple(item.condition for item in projection.conditions),
-                        target_zones=projection.zones,
-                        projected_path=projection.path,
+                        target_zones=() if projection.stop_hit else projection.zones,
+                        projected_path=() if projection.stop_hit else projection.path,
                     )
                 enriched.append(scenario.model_copy(update=updates))
             displayed = tuple(enriched)
@@ -1132,6 +1169,7 @@ class AnalysisService:
         result = AnalysisResult(
             run_id=uuid4().hex,
             result_digest="",
+            last_bar_end_at=bundle.raw_bars[-1].end_at,
             schema_version="1.1" if advanced else "1.0",
             engine_version=f"{engine_rules_version(config)}/{config.scoring.profile}{engine_profile}",
             config_hash=config.computation_hash,

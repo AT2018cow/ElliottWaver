@@ -193,6 +193,7 @@ class AssembledStructure:
             verified_depth=root.verified_depth,
             nodes=nodes,
             reasons=root.reasons,
+            depth_contract="linked-legs-v1" if self.classical else None,
         )
 
 
@@ -1170,12 +1171,16 @@ def has_verified_structure(
         return False
     if not classical:
         return True
-    return structure.version == "classical_structure_v1" and any(
-        node.node_id == structure.root_id
-        and node.status == "VERIFIED"
-        and node.verified_depth >= depth
-        and len(node.points) >= 2
-        for node in structure.nodes
+    return (
+        structure.version == "classical_structure_v1"
+        and structure.witnessed_depth() >= depth
+        and any(
+            node.node_id == structure.root_id
+            and node.status == "VERIFIED"
+            and node.verified_depth >= depth
+            and len(node.points) >= 2
+            for node in structure.nodes
+        )
     )
 
 

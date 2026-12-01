@@ -1256,18 +1256,29 @@ def build_classical_guidance(
                 direction * (q4.price - q1.price),
                 unit="POINTS",
             )
-            lowest = (
-                min(bar.low for bar in bars[q3.bar_index + 1 : q4.bar_index + 1])
-                if direction > 0
-                else max(bar.high for bar in bars[q3.bar_index + 1 : q4.bar_index + 1])
+            interval = range(q3.bar_index + 1, q4.bar_index + 1)
+            complete = (
+                q3.bar_index < q4.bar_index < visible_count
+                and timing_clock().continuous(q3.bar_index, q4.bar_index)
+                and all(bars[i].range_source == raw[i].range_source == "OHLC" for i in interval)
             )
+            overlap = witness = None
+            if complete:
+                extreme = (
+                    min(bars[i].low for i in interval)
+                    if direction > 0
+                    else max(bars[i].high for i in interval)
+                )
+                overlap = direction * (extreme - q1.price)
+                witness = max(bar_available(bars[i], raw[i], live) for i in interval)
             observe(
                 "G02",
                 "diagonal_overlap_wick",
-                "含实际影线的浪4与浪1重叠程度",
+                "含实际影线的浪4与浪1重叠程度" if complete else "浪4完整影线未核，不判断整段重叠",
                 ref,
-                direction * (lowest - q1.price),
+                overlap,
                 unit="POINTS",
+                witness_at=witness,
             )
         if ref := anchors_for("0", "1", "4"):
             zero, one, four = ref

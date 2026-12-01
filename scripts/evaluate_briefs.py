@@ -18,7 +18,13 @@ def main() -> int:
     parser.add_argument("--model-registry", type=Path)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--model-approved-at")
-    parser.add_argument("--live-reports", type=Path)
+    evidence = parser.add_mutually_exclusive_group()
+    evidence.add_argument("--live-reports", type=Path)
+    evidence.add_argument(
+        "--frozen-diagnostic",
+        action="store_true",
+        help="Replay a sealed forecast grid without claiming live receipt evidence",
+    )
     parser.add_argument("--index-reports", type=Path)
     parser.add_argument("--snapshot-store", type=Path)
     parser.add_argument("--tool-archive", type=Path)
@@ -27,6 +33,8 @@ def main() -> int:
     parser.add_argument("--seal-forward-execution", action="store_true")
     args = parser.parse_args()
     if json.loads(args.protocol.read_text()).get("kind") == "SINGLE_INDEX_EXECUTION":
+        if args.frozen_diagnostic:
+            parser.error("--frozen-diagnostic applies to decision evaluation, not execution")
         if args.model_registry or args.model or args.model_approved_at:
             parser.error("execution protocols use the archived reports' original decisions")
         if args.seal_forward_execution:
@@ -66,6 +74,7 @@ def main() -> int:
         model=args.model,
         model_approved_at=args.model_approved_at,
         issued_reports=args.live_reports,
+        frozen_diagnostic=args.frozen_diagnostic,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0

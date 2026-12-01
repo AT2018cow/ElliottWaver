@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from elliottwaver.config import IndexGuidanceConfig
 from elliottwaver.data.calendar import load_calendar
-from elliottwaver.data.periods import available_pairs
+from elliottwaver.data.periods import available_pairs, bar_available
 from elliottwaver.errors import DataError
 from elliottwaver.index_guidance import TERMINAL_STATES, WAIT_STATES
 from elliottwaver.schemas.brief import Brief
@@ -27,12 +27,18 @@ from elliottwaver.schemas.market import Bar, MarketDataBundle
 
 
 def _closes(
-    bundle: MarketDataBundle, cutoff: datetime, through: date | None = None
+    bundle: MarketDataBundle,
+    cutoff: datetime,
+    through: date | None = None,
+    *,
+    observed_by: datetime | None = None,
 ) -> dict[date, Bar]:
     return (
         {
             bar.session_date: bar
-            for bar, _ in available_pairs(bundle.bars, bundle.raw_bars, cutoff, through=through)
+            for bar, _ in available_pairs(
+                bundle.bars, bundle.raw_bars, cutoff, through=through, observed_by=observed_by
+            )
         }
         if bundle.timeframe == "1d"
         else {}
@@ -46,8 +52,9 @@ def describe_trend(
     minimum_windows: int,
     *,
     through: date | None = None,
+    observed_by: datetime | None = None,
 ) -> IndexTrend:
-    closes = _closes(bundle, cutoff, through)
+    closes = _closes(bundle, cutoff, through, observed_by=observed_by)
     first, last = (min(closes), max(closes)) if closes else (date.max, date.min)
     dates = tuple(day for day in bundle.sessions if first <= day <= last)
     if len(dates) <= window:
@@ -97,6 +104,8 @@ def describe_reference(
     *,
     unavailable: str | None = None,
     through: date | None = None,
+    observed_by: datetime | None = None,
+    reference_observed_by: datetime | None = None,
 ) -> IndexReference:
     def missing(status):
         return IndexReference(status=status, symbol=expected)
@@ -123,13 +132,16 @@ def describe_reference(
         or reference.provenance.adjustment != main.provenance.adjustment
     ):
         return IndexReference(status="NOT_COMPARABLE", **scope)
-    own, other = _closes(main, cutoff, through), _closes(reference, cutoff, through)
+    own = _closes(main, cutoff, through, observed_by=observed_by)
+    reference_cutoff = reference_observed_by or observed_by
+    other = _closes(reference, cutoff, through, observed_by=reference_cutoff)
     if not own or not other:
         return IndexReference(status="NO_VISIBLE_BAR", **scope)
     last = max(own)
-    pair_time = other[max(other)].usable_at
     raw_last = next(bar for bar in reversed(reference.raw_bars) if bar.session_date == max(other))
-    scope["latest_usable_at"] = max(pair_time, raw_last.usable_at)
+    scope["latest_usable_at"] = bar_available(
+        other[max(other)], raw_last, reference_cutoff is not None
+    )
     if last not in other:
         return IndexReference(status="STALE_REFERENCE", **scope)
     common_dates = tuple(day for day in main.sessions if day <= last)[-(window + 1) :]
@@ -386,6 +398,7 @@ def build_market_context(
     reference: MarketDataBundle | None = None,
     reference_symbol: str | None = None,
     reference_status: str | None = None,
+    reference_evidence_as_of: datetime | None = None,
     dataset: IndexContextDataset | None = None,
     dataset_sha256: str | None = None,
     dataset_status: str | None = None,
@@ -393,7 +406,13 @@ def build_market_context(
     base = daily
     if prepared.timeframe == "1d":
         base = prepared
-    visible = _closes(base, brief.as_of) if base is not None else {}
+    observed_by = (brief.evidence_as_of or brief.as_of) if brief.mode == "LIVE" else None
+    reference_cutoff = (
+        max(observed_by, reference_evidence_as_of)
+        if observed_by is not None and reference_evidence_as_of is not None
+        else None
+    )
+    visible = _closes(base, brief.as_of, observed_by=observed_by) if base is not None else {}
     if prepared.timeframe.endswith("m") and visible:
         # Intraday context only compares completed earlier sessions.
         local = brief.as_of.astimezone(ZoneInfo(prepared.instrument.timezone)).date()
@@ -407,6 +426,7 @@ def build_market_context(
             settings.context_sessions,
             settings.min_volatility_windows,
             through=last,
+            observed_by=observed_by,
         )
         levels = describe_reference(
             base,
@@ -416,6 +436,8 @@ def build_market_context(
             settings.context_sessions,
             unavailable=reference_status,
             through=last,
+            observed_by=observed_by,
+            reference_observed_by=reference_cutoff,
         )
         breadth = describe_breadth(
             dataset, last, earlier, brief.as_of, settings.breadth_min_coverage
@@ -435,6 +457,7 @@ def build_market_context(
         dataset_status=dataset_status,
         trend=trend,
         reference=levels,
+        reference_evidence_as_of=reference_cutoff if levels is not None else None,
         breadth=breadth,
         events=describe_events(event_brief, prepared, dataset, settings)
         if settings.event_context

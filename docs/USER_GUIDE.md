@@ -1,6 +1,6 @@
 # ElliottWaver 中文使用手册
 
-本手册覆盖 ElliottWaver 0.9.2 及 0.9 系列日常分析。自 0.9.0 起，单指数日用入口默认采用经典规则。0.9.2 保留原有命令和报告入口，改善单指数首屏、行情完整性核对和日线故障提示。既有主源继续使用，备用源自动回退默认关闭。 [0.9.2 安装包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.2) · [升级速览](#upgrade-from-08) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
+本手册覆盖 ElliottWaver 0.9.3 及 0.9 系列日常分析。自 0.9.0 起，单指数日用入口默认采用经典规则。0.9.3 保留原有命令和报告入口，更新观察情景、周线核销、前向证据与回放验证。既有主源继续使用，备用源自动回退默认关闭。 [0.9.3 安装包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.3) · [升级速览](#upgrade-from-08) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
 ElliottWaver 从股票和指数的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
 
@@ -107,25 +107,25 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e '.[cn,us]'
 ```
 
-从 0.8.0、0.9.0 或 0.9.1 升级到 0.9.2，不需要迁移旧报告或改缓存路径。`brief`、`intraday`、`analyze`、`history` 和 `watchlist` 单项入口仍可使用。保留旧缓存和旧报告原路径，历史索引才能继续找到它们。能读旧档不等于新旧数法可以直接归因于行情变化，先看历史比较中的规则和配置状态。 [升级速览](#upgrade-from-08) · [版本说明](../CHANGELOG.md#092--2026-11-29) · [报告目录说明](../reports/README.md)
+从 0.8.0 至 0.9.2 升级到 0.9.3，不需要迁移旧报告或改缓存路径。`brief`、`intraday`、`analyze`、`history` 和 `watchlist` 单项入口仍可使用。保留旧缓存和旧报告原路径，历史索引才能继续找到它们。能读旧档不等于新旧数法可以直接归因于行情变化，先看历史比较中的规则和配置状态。 [升级速览](#upgrade-from-08) · [版本说明](../CHANGELOG.md#093--2026-12-01) · [报告目录说明](../reports/README.md)
 
 只有仍在使用 0.6.0 更名前的默认缓存 `.cache/eliotbot` 时，才需要留意缓存路径变化。可在配置里用 `cache.directory` 指向旧缓存，不必移动目录。
 
 ### 从发布 Wheel 安装
 
-从 [GitHub Release v0.9.2](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.2) 下载 `elliottwaver-0.9.2-py3-none-any.whl` 和同名 `.sha256` 文件，放在同一目录。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。
+从 [GitHub Release v0.9.3](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.3) 下载 `elliottwaver-0.9.3-py3-none-any.whl` 和同名 `.sha256` 文件，放在同一目录。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。
 
 ```bash
 python3 -m venv .venv
-sha256sum -c elliottwaver-0.9.2-py3-none-any.whl.sha256
-.venv/bin/python -m pip install './elliottwaver-0.9.2-py3-none-any.whl[cn,us]'
+sha256sum -c elliottwaver-0.9.3-py3-none-any.whl.sha256
+.venv/bin/python -m pip install './elliottwaver-0.9.3-py3-none-any.whl[cn,us]'
 .venv/bin/elliottwaver --version
 .venv/bin/elliottwaver demo --symbol 600519.SH
 ```
 
 单市场安装可选择 `[cn]` 或 `[us]`。用源码包可运行 `scripts/` 中的研究、回放和验收脚本。开发和测试用 `-e '.[dev,cn,us]'`。
 
-如果之前装过同样标为 0.9.2 的本地预览 wheel，且所需依赖已安装，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-0.9.2-py3-none-any.whl` 替换预览包。已使用源码可编辑安装且已更新到发布版本的环境不必换装 wheel。
+如果之前装过同样标为 0.9.3 的本地预览 wheel，且所需依赖已安装，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-0.9.3-py3-none-any.whl` 替换预览包。已使用源码可编辑安装且已更新到发布版本的环境不必换装 wheel。
 
 ### 完全免费、无需 API Key
 
@@ -424,7 +424,7 @@ A 股老指数/老股票原始数据可到 1990/1991 年；引擎日历从 **199
 
 **需要核对搜索上限时。** 源码附带的[固定快照预算对照](reviews/2026-11-29-v092-search-budget-followup.md#固定快照的单设置预算对照)用于离线研究，日常简报不会自动多跑一次。先看两侧复跑状态和未检查的名次，再看判断差分与合格池。三角形的展示投射另列，不计入合格池方向得失。只运行一次时报告会注明未复跑，扩大候选池也不代表数法更准确。
 
-**日常首屏的观察与情景（0.9.3 候选，未发布）。** 首屏按可核的判断条件最多突出三个情景，判断与观察共用这组情景，每条观察都有对应的判断。同一观察情景可以列出多个数法，但不同的失效条件、父浪位置或已确认行情见证不合并，不累加权重。搜索受限时，仍可显示本次能核实的观察位、推进条件、失效位或重数位，不要求四项齐全。提示会区分收盘价和栏内高低价。只有已证明的日周父子浪关系才解释对应浪段。即使周线数法仍在发展，已证的闭合父腿也可单独解释。已证反弹段描述的是这段结构，不替代后续日线或周线判断。命令不变，旧报告无需迁移。
+**日常首屏的观察与情景（0.9.3）。** 首屏按可核的判断条件最多突出三个情景，判断与观察共用这组情景，每条观察都有对应的判断。同一观察情景可以列出多个数法，但不同的失效条件、父浪位置或已确认行情见证不合并，不累加权重。搜索受限时，仍可显示本次能核实的观察位、推进条件、失效位或重数位，不要求四项齐全。提示会区分收盘价和栏内高低价。只有已证明的日周父子浪关系才解释对应浪段。即使周线数法仍在发展，已证的闭合父腿也可单独解释。已证反弹段描述的是这段结构，不替代后续日线或周线判断。命令不变，旧报告无需迁移。
 
 离线对照如用 `--brief-cache .cache/elliottwaver` 将 `retain-8000` 的有效结果写入日常缓存，单代码入口会在**终端**首屏按需读出一行摘要。设置了 `cache.directory` 时使用同一个目录。实时钟模拟只在分析输入和两道截止完全匹配时显示，不会替换用于历史参考的冻结对照。旧的冻结 `analyze` 对照只标为带日期的历史参考。没有可用缓存时不显示。提示不进入 JSON、报告归档、历史状态或正式预案。 [缓存说明](reviews/2026-11-29-v092-search-budget-followup.md#预算参考接入日常首屏)
 

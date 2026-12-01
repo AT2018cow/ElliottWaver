@@ -4,6 +4,7 @@ import pytest
 
 from elliottwaver.brief import _difference, build_brief, compare_decisions
 from elliottwaver.config import Settings
+from elliottwaver.data.calendar import load_calendar
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.schemas.market import AnalysisRequest
 from elliottwaver.schemas.wave import (
@@ -15,8 +16,36 @@ from elliottwaver.schemas.wave import (
 )
 
 
-def _run(*, advanced=True, symbol="AAPL"):
+def _run(*, advanced=True, symbol="AAPL", exchange_receipts=False):
     bundle = demo_bundle(symbol)
+    if exchange_receipts:
+        # Keep synthetic prices, but simulate receipts on real exchange sessions.
+        first, last = bundle.sessions[0], bundle.sessions[-1]
+        calendar = load_calendar(bundle.instrument, first, last)
+        sessions = {row.date: row for row in calendar.sessions if first <= row.date <= last}
+        bars = tuple(
+            bar.model_copy(
+                update={
+                    "start_at": session.open_at,
+                    "end_at": session.close_at,
+                    "available_at": session.close_at,
+                    "observed_at": session.close_at,
+                }
+            )
+            for bar in bundle.bars
+            if (session := sessions.get(bar.session_date)) is not None
+        )
+        bundle = bundle.model_copy(
+            update={
+                "bars": bars,
+                "raw_bars": bars,
+                "as_of": bars[-1].usable_at,
+                "sessions": tuple(sessions),
+                "provenance": bundle.provenance.model_copy(
+                    update={"basis_date": bars[-1].session_date}
+                ),
+            }
+        )
     decision = bundle.bars[-30]
     run = build_brief(
         AnalysisRequest(
@@ -28,6 +57,7 @@ def _run(*, advanced=True, symbol="AAPL"):
         Settings(analysis={"engine_profile": "hierarchical_v1"}) if advanced else Settings(),
         include_weekly=False,
         check_windows=False,
+        outlook_issued_at=decision.usable_at + timedelta(seconds=1) if exchange_receipts else None,
     )
     return bundle, decision, run
 
@@ -243,8 +273,22 @@ def test_classical_structure_key_migration_does_not_invent_new_proof():
     assert result.structure_change == "SAME_COUNT"
 
 
+def _current_at(previous, bar, **updates):
+    return previous.model_copy(
+        update={
+            "market_asof": bar.session_date,
+            "as_of": bar.usable_at,
+            "last_bar_end_at": bar.end_at,
+            "last_bar_id": bar.bar_id,
+            "latest_price": bar.close,
+            "last_bar_available_at": bar.usable_at,
+            **updates,
+        }
+    )
+
+
 def test_hard_invalidation_replays_the_condition_and_bar():
-    bundle, decision, run = _run()
+    bundle, decision, run = _run(exchange_receipts=True)
     decision_index = bundle.bars.index(decision)
     index = decision_index + 10
     future = bundle.bars[index]
@@ -268,9 +312,12 @@ def test_hard_invalidation_replays_the_condition_and_bar():
             "raw_bars": (*bundle.raw_bars[:index], modified, *bundle.raw_bars[index + 1 :]),
         }
     )
-    current = previous.model_copy(
-        update={"market_asof": future.session_date, "as_of": future.usable_at}
+    current = _current_at(previous, modified)
+    unsupported = compare_decisions(
+        previous, current, previous_source=bundle, current_source=current_source
     )
+    assert not unsupported.triggered_conditions
+    assert "没有可核实的发行收据" in unsupported.reason
     comparison = compare_decisions(
         previous,
         current,
@@ -278,6 +325,7 @@ def test_hard_invalidation_replays_the_condition_and_bar():
         current_result=run.result,
         previous_source=bundle,
         current_source=current_source,
+        previous_visible_at=decision.usable_at + timedelta(seconds=1),
     )
     assert comparison.change == "HARD_INVALIDATED"
     assert comparison.triggered_conditions == (condition,)
@@ -288,7 +336,7 @@ def test_hard_invalidation_replays_the_condition_and_bar():
 
 
 def test_history_does_not_replay_a_condition_before_activation():
-    bundle, decision, run = _run()
+    bundle, decision, run = _run(exchange_receipts=True)
     bar = bundle.bars[bundle.bars.index(decision) + 1]
     condition = LevelCondition(
         kind="INVALIDATION",
@@ -300,14 +348,20 @@ def test_history_does_not_replay_a_condition_before_activation():
         coordinate_id=run.brief.price_coordinate_id,
     )
     previous = _with_condition(run, condition)
-    current = previous.model_copy(update={"market_asof": bar.session_date, "as_of": bar.usable_at})
-    comparison = compare_decisions(previous, current, previous_source=bundle, current_source=bundle)
+    current = _current_at(previous, bar)
+    comparison = compare_decisions(
+        previous,
+        current,
+        previous_source=bundle,
+        current_source=bundle,
+        previous_visible_at=decision.usable_at + timedelta(seconds=1),
+    )
     assert comparison.change != "HARD_INVALIDATED"
     assert not comparison.triggered_conditions
 
 
 def test_history_reports_a_later_touch_without_asserting_first_trigger_after_gap():
-    bundle, decision, run = _run()
+    bundle, decision, run = _run(exchange_receipts=True)
     i = bundle.bars.index(decision) + 1
     later = bundle.bars[i + 1]
     missing = bundle.model_copy(
@@ -326,11 +380,13 @@ def test_history_reports_a_later_touch_without_asserting_first_trigger_after_gap
         coordinate_id=run.brief.price_coordinate_id,
     )
     previous = _with_condition(run, condition)
-    current = previous.model_copy(
-        update={"market_asof": later.session_date, "as_of": later.usable_at}
-    )
+    current = _current_at(previous, later)
     comparison = compare_decisions(
-        previous, current, previous_source=bundle, current_source=missing
+        previous,
+        current,
+        previous_source=bundle,
+        current_source=missing,
+        previous_visible_at=decision.usable_at + timedelta(seconds=1),
     )
     assert not comparison.triggered_conditions
     observed = next(event for event in comparison.events if event["type"] == "condition")
@@ -339,7 +395,7 @@ def test_history_reports_a_later_touch_without_asserting_first_trigger_after_gap
 
 
 def test_split_replay_keeps_the_frozen_bar_id_and_issuance_price():
-    bundle, decision, run = _run()
+    bundle, decision, run = _run(exchange_receipts=True)
     bar = bundle.bars[bundle.bars.index(decision) + 1]
     old = bundle.model_copy(
         update={
@@ -378,16 +434,16 @@ def test_split_replay_keeps_the_frozen_bar_id_and_issuance_price():
             "price_coordinate_id": "issued",
         }
     )
-    current = previous.model_copy(
-        update={
-            "market_asof": bar.session_date,
-            "as_of": bar.usable_at,
-            "price_coordinate_id": "split",
-        }
-    )
-    comparison = compare_decisions(previous, current, previous_source=old, current_source=revised)
-    event = next(row for row in comparison.events if row["type"] == "condition")
     frozen_bar = revised_bars[bundle.bars.index(bar)]
+    current = _current_at(previous, frozen_bar, price_coordinate_id="split")
+    comparison = compare_decisions(
+        previous,
+        current,
+        previous_source=old,
+        current_source=revised,
+        previous_visible_at=decision.usable_at + timedelta(seconds=1),
+    )
+    event = next(row for row in comparison.events if row["type"] == "condition")
     assert event["bar_id"] == frozen_bar.bar_id != bar.bar_id
     assert event["observed"] == 2 * frozen_bar.low == bar.low
     assert event["coordinate_id"] == "issued"

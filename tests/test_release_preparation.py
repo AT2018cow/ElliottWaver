@@ -202,12 +202,15 @@ def test_frozen_candidate_score_refuses_old_rows_and_reports_insufficient_new_ev
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)["status"] == "INSUFFICIENT_EVIDENCE"
         path = destination / "model.json"
-        assert load_model(path, operational=True)["models"][EVENT]["test_rows"] == 2
-        with pytest.raises(ValueError, match="no APPROVED event"):
+        research = load_model(path)
+        assert research["models"][EVENT]["test_rows"] == 2
+        assert research["study_mode"] == "HISTORICAL_FROZEN_RESEARCH"
+        assert research["operational_allowed"] is False
+        with pytest.raises(ValueError, match="retrospective score is not operational"):
             ModelRegistry(tmp_path / "registry").register(path)
 
 
-def test_frozen_candidate_can_pass_and_is_registered_only_for_validated_indices(tmp_path):
+def test_frozen_candidate_can_pass_research_gates_but_cannot_be_registered(tmp_path):
     candidate, evaluation = _fixture(tmp_path, retrospective=False, strong=True)
     output = tmp_path / "scored"
     result = subprocess.run(
@@ -228,7 +231,13 @@ def test_frozen_candidate_can_pass_and_is_registered_only_for_validated_indices(
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["status"] == "APPROVED"
+    model_path = output / "model.json"
+    research = load_model(model_path)
+    assert research["models"][EVENT]["status"] == "APPROVED"
+    assert research["study_mode"] == "HISTORICAL_FROZEN_RESEARCH"
+    assert research["operational_allowed"] is False
+    assert research["scope"]["symbols"] == json.loads(candidate.read_bytes())["symbols"]
     registry = ModelRegistry(tmp_path / "registry")
-    registry.register(output / "model.json", approved_at="2026-01-01T00:00:00+00:00")
-    assert registry.active_at("2026-01-02T00:00:00+00:00", symbol="000905.SH")
-    assert registry.active_at("2026-01-02T00:00:00+00:00", symbol="000300.SH") is None
+    with pytest.raises(ValueError, match="retrospective score is not operational"):
+        registry.register(model_path, approved_at="2026-01-01T00:00:00+00:00")
+    assert registry.active_at("2026-01-02T00:00:00+00:00", symbol="000905.SH") is None

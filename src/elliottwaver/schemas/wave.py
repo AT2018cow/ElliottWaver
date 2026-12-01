@@ -1223,16 +1223,6 @@ class WaveStructure(Contract):
             raise ValueError("leading wave-2 evidence must use the same proved impulse prefix")
         if self.version != "classical_structure_v1":
             return self
-        if (
-            self.depth_contract
-            or (
-                self.verified_depth > 0
-                and any(
-                    leg.wave_function is not None for node in self.nodes for leg in node.child_links
-                )
-            )
-        ) and self.witnessed_depth() < self.verified_depth:
-            raise ValueError("Verified wave depth does not match linked leg evidence")
         by_id = {node.node_id: node for node in self.nodes}
         for node in self.nodes:
             for rule in node.rules:
@@ -1310,6 +1300,17 @@ class WaveStructure(Contract):
                         or leg.child_mode != structural_mode(child.pattern_type)
                     ):
                         raise ValueError("child mode contradicts its verified structure")
+        # Report a violated partition rule before the aggregate depth it invalidates.
+        if (
+            self.depth_contract
+            or (
+                self.verified_depth > 0
+                and any(
+                    leg.wave_function is not None for node in self.nodes for leg in node.child_links
+                )
+            )
+        ) and self.witnessed_depth() < self.verified_depth:
+            raise ValueError("Verified wave depth does not match linked leg evidence")
         return self
 
     @staticmethod

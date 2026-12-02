@@ -4,9 +4,13 @@
 
 ElliottWaver 是本地运行的波浪分析与研究工具，覆盖沪深个股、沪深京指数、美股个股与 ETF，以及 SPX、NDX 等原生美股指数。日常输入一个代码就能看中文简报。需要追查判断时，可以继续查看完整规则、历史变化、原始行情和冻结回放。
 
-**当前发布版 v0.9.3**｜[下载安装包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.3) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md) · [发布验收](docs/reviews/ba9d0ae-full-audit/v0.9.3-release-validation.md)
+**当前发布版 v0.9.4**｜[下载安装包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.4) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md) · [发布验收](docs/reviews/v0.9.4-release-validation.md)
 
 [快速开始](#快速开始) · [数浪与证据](#数浪与证据) · [市场与行情](#市场与行情) · [快照回放与核销](#快照回放与核销) · [研究与验收](#研究与验收)
+
+## 单指数日常阅读
+
+只需输入 `elliottwaver 科创50` 或 `elliottwaver SPX`。用 `elliottwaver init 科创50 --yes` 记住指数，以后运行 `elliottwaver`。先看今天的判断、下一项观察和两个期限，再看昨天的条件有没有结果。盘中有可用行情时也会显示 15 分钟判断。可收藏 `reports/<完整代码>/index.html`，从同一个页面查看波浪图、依据和历史。[快速入门](docs/USER_GUIDE.md#单指数快速入门) · [两次收盘的阅读示例](docs/USER_GUIDE.md#按两次收盘读同一条观察) · [0.9.4 版改动](CHANGELOG.md#release-094)
 
 ## 为什么用 ElliottWaver
 
@@ -19,7 +23,7 @@ ElliottWaver 是本地运行的波浪分析与研究工具，覆盖沪深个股�
 
 ### 安装
 
-需要 Python 3.11 或更高版本。正式发布验收使用 Linux 与 Python 3.12。建议从 [发布页](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.3) 下载 wheel 和同名 `.sha256`，按[安装与校验步骤](docs/USER_GUIDE.md#从发布-wheel-安装)操作。从仓库安装也可以：
+需要 Python 3.11 或更高版本。正式发布验收使用 Linux 与 Python 3.12。建议从 [发布页](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.4) 下载 wheel 和同名 `.sha256`，按[安装与校验步骤](docs/USER_GUIDE.md#从发布-wheel-安装)操作。从仓库安装也可以：
 
 ```bash
 python3 -m venv .venv
@@ -159,7 +163,7 @@ LATER_SNAPSHOT='填写覆盖到期会话的快照 ID'
 - **指数信号与 ETF 成交分开研究。** 指数点位只负责判定信号，ETF 模拟使用自身开盘、报价、现金、费用和风险约束。支持固定与分批退出比较及延迟压力，不把盘中信号当作当场可成交，也不把冻结或合成成交当作实盘成交回报。 [ETF 回放与影子研究](docs/protocols/README.md#单指数-etf-执行研究)
 - **盲标与人工复核。** 可从报告导出案例，分别做独立判读、一致性评分与端点规则核对。报告会保留无候选、歧义和待证样本，方便审查数浪规则在什么地方容易分歧。 [盲标工具](docs/USER_GUIDE.md#49-盲标导出与一致性评分)
 
-**v0.9.3 发布源码通过 1,876 项离线测试。** 验收覆盖规则、行情时点、日周及盘中关系、历史、核销、回放和工件校验。最终 wheel 已隔离安装验证。测试、冻结样本与部分数据源的真实样本分别记录，这些证据不代表预测胜率、自然到栏 SLA 或自动回退可用性。 [v0.9.3 发布验收](docs/reviews/ba9d0ae-full-audit/v0.9.3-release-validation.md) · [完整验收索引](docs/reviews/README.md)
+**v0.9.4 发布源码通过 1,896 项离线测试。** 验收覆盖规则、行情时点、日周及盘中关系、历史、核销、回放和工件校验。最终 wheel 已隔离安装验证。测试、冻结样本与部分数据源的真实样本分别记录，这些证据不代表预测胜率、自然到栏 SLA 或自动回退可用性。 [v0.9.4 发布验收](docs/reviews/v0.9.4-release-validation.md) · [完整验收索引](docs/reviews/README.md)
 
 日常命令不变，升级无需迁移旧报告或发行回执。新引擎使用 `projection-v6`，旧校准模型不会用于新版实时概率。跨版本或改配置后若出现 `CONFIG_CHANGED`，不要直接当成行情换浪。想比较同一套规则下的演进，应固定来源、复权、引擎和配置后重跑。 [升级与历史对比](docs/USER_GUIDE.md#upgrade-from-08)
 

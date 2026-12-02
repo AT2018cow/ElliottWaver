@@ -1,8 +1,14 @@
 # ElliottWaver 实现与验收状态
 
-当前发布版本为 0.9.3。单指数保留经典规则、原命令与既有主源，改进简报首屏、行情诊断和证据核验。科创 50 和科创 100 的同日双源补采已核验，实际自动切换尚未在运行中验证，备用源自动回退仍默认关闭。安装、日常操作和研究流程见[中文使用手册](USER_GUIDE.md)。目标规格见[详细实现方案](IMPLEMENTATION_PLAN.md)、[收盘分析与概率评估实施设计](WAVE_ANALYSIS_DESIGN.md)和[单指数实施与验收方案](SINGLE_INDEX_TRADING_IMPLEMENTATION_PLAN.md)。
+当前发布版本为 0.9.4。单指数保留经典规则、原命令与既有主源，改进简报首屏、行情诊断和证据核验。科创 50 和科创 100 的同日双源补采已核验，实际自动切换尚未在运行中验证，备用源自动回退仍默认关闭。安装、日常操作和研究流程见[中文使用手册](USER_GUIDE.md)。目标规格见[详细实现方案](IMPLEMENTATION_PLAN.md)、[收盘分析与概率评估实施设计](WAVE_ANALYSIS_DESIGN.md)和[单指数实施与验收方案](SINGLE_INDEX_TRADING_IMPLEMENTATION_PLAN.md)。
 
 自 0.9.0 起，单指数日用 CLI 默认启用经典规则。其余已发布能力按对应的证明范围阅读。真实行情概率的证据边界未改变。 [升级与新证据速览](USER_GUIDE.md#upgrade-from-08) · [逐项台账](reviews/2026-11-27-wave-theory-assertions.md) · [0.9.0 发布复验](reviews/2026-11-29-v090-release-verification.md)
+
+## 0.9.4 单指数日用改进
+
+已接入简称、默认指数、按市场时段组合的首屏和可收藏的标的首页。日线归档新增展示前候选核查、各数法有见证的条件、短线与波段观察日程和原假设的跨日复核。新政策适用于新发行的预案，老预案在相同条款与可核行情下沿用原冻结条件。
+
+首次全量离线回归的 1,886 项全部通过。审查后修复 11 项问题，通过 239 项相关离线回归，并重新核对四个中美指数的 20 个登记收盘及两档期限。逐日移除未来数据后的判断与按截止时间回放一致，三份旧实时简报和两份既有冻结简报也能按原摘要读回。最终发布源码通过 1,896 项全量离线回归。样本内正式预案激活数为零，真实试读与新行情表现仍待采集。[七项范围](reviews/2026-12-02-single-index-decision-usability.md) · [逐项验收与复跑](reviews/2026-12-02-single-index-decision-acceptance.md) · [版本说明](../CHANGELOG.md#release-094) · [发布验收](reviews/v0.9.4-release-validation.md)
 
 ## 已交付范围
 

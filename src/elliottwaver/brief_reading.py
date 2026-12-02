@@ -1,12 +1,18 @@
-"""Presentation evidence. These records never feed a plan or an outcome label."""
+"""Verify market coverage and the historical witnesses behind static observation levels."""
 
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
-from elliottwaver.data.calendar import Session, TradingCalendar, bar_window, load_calendar
-from elliottwaver.data.periods import bar_available, intraday_windows, uses_sparse_sina_auction
+from elliottwaver.data.calendar import Session, TradingCalendar, load_calendar
+from elliottwaver.data.periods import (
+    bar_available,
+    coherent_bar_prices,
+    daily_window,
+    intraday_windows,
+    uses_sparse_sina_auction,
+)
 from elliottwaver.engine.projector import Projection
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import condition_hit
@@ -19,7 +25,7 @@ from elliottwaver.schemas.brief import (
 )
 from elliottwaver.schemas.market import WICK_UNVERIFIED, AnalysisRequest, MarketDataBundle
 from elliottwaver.schemas.wave import AnalysisResult
-from elliottwaver.timeframes import TIMEFRAMES, minutes
+from elliottwaver.timeframes import minutes
 
 
 class _BarInterval(NamedTuple):
@@ -44,22 +50,6 @@ def _reading_calendar(source: MarketDataBundle, start: date, end: date) -> Tradi
     return calendar
 
 
-def _daily_window(
-    session: Session, bundle: MarketDataBundle, buffer: int
-) -> tuple[datetime, datetime, datetime]:
-    provenance = bundle.provenance
-    market = bundle.instrument.market
-    if (
-        provenance.source_timeframe in TIMEFRAMES
-        and provenance.source_timeframe.endswith("m")
-        and provenance.aggregation == f"{provenance.source_timeframe}->1d"
-    ):
-        # Unlike native U.S. date labels, a derived day spans the exchange session.
-        delay = timedelta(minutes=buffer if market == "US" else 0)
-        return session.open_at, session.close_at, session.close_at + delay
-    return bar_window(session, market, buffer)
-
-
 def _weeks(calendar: TradingCalendar) -> dict[tuple[int, int], list[Session]]:
     weeks: dict[tuple[int, int], list[Session]] = {}
     for row in calendar.sessions:
@@ -68,7 +58,7 @@ def _weeks(calendar: TradingCalendar) -> dict[tuple[int, int], list[Session]]:
 
 
 def _week_interval(week: list[Session], bundle: MarketDataBundle, buffer: int) -> _ExpectedInterval:
-    daily = tuple(_BarInterval(row.date, *_daily_window(row, bundle, buffer)[:2]) for row in week)
+    daily = tuple(_BarInterval(row.date, *daily_window(row, bundle, buffer)[:2]) for row in week)
     return _ExpectedInterval(_BarInterval(week[-1].date, daily[0].start, daily[-1].end), daily)
 
 
@@ -108,7 +98,7 @@ def _expected_interval(
             last_session = week[-1]
             if last_session.date > through:
                 continue
-            _, end, usable = _daily_window(last_session, prepared, buffer)
+            _, end, usable = daily_window(last_session, prepared, buffer)
             if end <= cap and usable <= request.as_of:
                 return _week_interval(week, prepared, buffer)
         return None
@@ -121,7 +111,7 @@ def _expected_interval(
                 if bar.end <= cap and bar.end + delay <= request.as_of:
                     return _ExpectedInterval(bar)
         else:
-            start, end, usable = _daily_window(session, prepared, buffer)
+            start, end, usable = daily_window(session, prepared, buffer)
             if end <= cap and usable <= request.as_of:
                 return _ExpectedInterval(_BarInterval(session.date, start, end))
     return None
@@ -187,7 +177,7 @@ def _observation_coverage(
                     wanted = _week_interval(week, bundle, buffer)
             else:
                 wanted = _ExpectedInterval(
-                    _BarInterval(session.date, *_daily_window(session, bundle, buffer)[:2])
+                    _BarInterval(session.date, *daily_window(session, bundle, buffer)[:2])
                 )
         checked[index] = wanted is not None and _complete_interval(wanted, bundle, index)
         return checked[index]
@@ -267,7 +257,7 @@ def search_reading(result: AnalysisResult) -> BriefSearchReading:
     return BriefSearchReading(state="NOT_TRUNCATED")
 
 
-def _observation_references(
+def observation_references(
     request: AnalysisRequest,
     result: AnalysisResult,
     prepared: MarketDataBundle,
@@ -338,6 +328,8 @@ def _observation_references(
                 or raw.end_at != point.extreme_bar_end_at
                 or raw.start_at != anchor.extreme_at
                 or any(b.range_source != "OHLC" for b in (bar, raw, confirmer, raw_confirm))
+                or not coherent_bar_prices(bar, raw, prepared.provenance.adjustment)
+                or not coherent_bar_prices(confirmer, raw_confirm, prepared.provenance.adjustment)
                 or not (complete(anchor.index) and complete(confirm))
                 or getattr(bar, anchor.kind.lower()) != level.price
                 or max(raw.usable_at, bar.usable_at, raw_confirm.usable_at, confirmer.usable_at)
@@ -378,7 +370,7 @@ def make_reading(
         market=market,
         search=search_reading(result),
         observation_references=(
-            _observation_references(request, result, prepared, source, buffer, cards, projections)
+            observation_references(request, result, prepared, source, buffer, cards, projections)
             if market.state == "CHECKED" and projections
             else ()
         ),

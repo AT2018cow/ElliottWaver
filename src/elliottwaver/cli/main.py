@@ -89,6 +89,7 @@ from elliottwaver.visualization.brief_text import (
     status_text,
     timeframe_text,
 )
+from elliottwaver.visualization.decision_text import watch_history
 from elliottwaver.visualization.report_formatter import publish_report
 from elliottwaver.visualization.report_index import report_entry, write_report_index
 
@@ -588,8 +589,9 @@ def _show_previous_daily(
 
 @guarded
 def run_automatic(symbol: str, *, config: Path | None = None) -> None:
-    instrument = route_symbol(symbol)
-    settings = with_index_feed_defaults(load_settings(daily_config_path(config)), instrument)
+    settings = load_settings(daily_config_path(config))
+    instrument = daily_instrument(symbol, settings.default_index)
+    settings = with_index_feed_defaults(settings, instrument)
     settings = _effective_daily_rules(settings, instrument)
     console = Console()
     report = None
@@ -692,7 +694,7 @@ def run_brief(
         formats = (*formats, "html")
         format = ",".join(formats)
     run, output = _run_brief_core(
-        symbol if symbol is not None else instrument.canonical_symbol,
+        instrument.canonical_symbol,
         snapshot=snapshot,
         reference_snapshot=reference_snapshot,
         offline=offline,
@@ -1172,6 +1174,14 @@ def run_history(
                     "mode": row["mode"],
                     "status": brief.status,
                     "primary": primary,
+                    **(
+                        {
+                            "index_decision": brief.index_decision,
+                            "watch_history": watch_history(brief),
+                        }
+                        if brief.index_decision
+                        else {}
+                    ),
                     "previous_change": brief.previous.change if brief.previous else None,
                     "path": row["report_path"],
                     **(
@@ -1264,6 +1274,8 @@ def run_history(
         if records:
             console.print(table)
             for record in records[:3]:
+                for text in record.get("watch_history", ()):
+                    console.print(f"  观察复核 · {text}", markup=False)
                 for item in record.get("grouping_followups", ()):
                     if item.status in {"INVALIDATED", "AMBIGUOUS"}:
                         stamp = record["last_bar_local"] or record["market_asof"]
@@ -1619,7 +1631,7 @@ def _show_all_brief_options(ctx: typer.Context, value: bool) -> None:
 
 app = typer.Typer(
     cls=SymbolCommandGroup,
-    no_args_is_help=True,
+    no_args_is_help=False,
     help="ElliottWaver 波浪分析。\n\n" + DAILY_HELP,
     subcommand_metavar="代码 | 命令",
 )
@@ -1633,8 +1645,10 @@ def _show_version(value: bool) -> None:
         raise typer.Exit()
 
 
-@app.callback()
+@app.callback(invoke_without_command=True)
+@guarded
 def global_options(
+    ctx: typer.Context,
     show_version: bool = typer.Option(
         False,
         "--version",
@@ -1644,6 +1658,12 @@ def global_options(
     ),
 ) -> None:
     """处理全局选项。"""
+    if ctx.invoked_subcommand is None:
+        default = load_settings(daily_config_path(None)).default_index
+        if default:
+            run_automatic(daily_instrument(None, default).canonical_symbol)
+        else:
+            typer.echo(ctx.get_help())
 
 
 @app.command("scan", hidden=True, help="按市场时段自动分析指定股票或指数。")

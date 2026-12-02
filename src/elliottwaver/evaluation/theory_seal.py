@@ -30,10 +30,11 @@ class TheoryCandidateSeal(Contract):
 
 
 def report_policy_hash(settings: Settings) -> str:
-    # The analysis config hash does not capture the index plan section used by build_brief.
+    # The replay measures rendered candidates as well as decision policy.
     return digest(
         [
-            "theory-report-policy-v2",
+            "theory-report-policy-v3",
+            settings.analysis.top_k,
             settings.index_guidance.model_dump(mode="json"),
             settings.index_guidance_policy_hash,
         ]

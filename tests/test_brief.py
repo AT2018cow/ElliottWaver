@@ -86,7 +86,7 @@ def test_human_brief_render_version_changes_directory_without_changing_json(
 
     run = build_brief(AnalysisRequest(symbol="AAPL", as_of=bundle.as_of), bundle, Settings())
     with monkeypatch.context() as old_version:
-        old_version.setattr(brief_formatter, "BRIEF_TEXT_RENDER_VERSION", "brief-render-v3")
+        old_version.setattr(brief_formatter, "BRIEF_TEXT_RENDER_VERSION", "brief-render-v16")
         old = publish_brief(run, tmp_path, formats=("md",))
         json_only = publish_brief(run, tmp_path, formats=())
     current = publish_brief(run, tmp_path, formats=("md",))

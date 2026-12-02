@@ -57,6 +57,12 @@ from elliottwaver.visualization.brief_text import (
     zigzag_ambiguity_lines,
     zigzag_c_evidence_line,
 )
+from elliottwaver.visualization.decision_text import (
+    decision_evidence,
+    decision_reading,
+    intraday_update,
+    watch_history,
+)
 
 
 def render_result(result: AnalysisResult) -> None:
@@ -169,6 +175,21 @@ def _summary_lines(
     budget_note: str | None = None,
 ) -> Iterator[str]:
     intraday = brief.index_context.intraday if brief.index_context else None
+    if automatic and is_index and brief.timeframe == "15m":
+        yield from intraday_update(brief)
+        return
+    if brief.index_decision:
+        yield from decision_reading(brief)
+        if budget_note:
+            yield budget_note
+        if prior := history_reading(brief):
+            yield f"与上次相比 · {prior}"
+        history = watch_history(brief)
+        if history:
+            yield f"上次的观察 · {history[0]}" + (
+                f" · 共 {len(history)} 项，见报告" if len(history) > 1 else ""
+            )
+        return
     opening = opening_reading(brief)
     if opening:
         yield from opening
@@ -353,8 +374,11 @@ def render_brief(
             )
     console.print(f"分析价格 {price_text(brief.latest_price)}", markup=False)
     console.print()
-    for line in (*opening_reading(brief), *observation_evidence_lines(brief)):
+    for line in decision_reading(brief):
         console.print(line, markup=False)
+    if not brief.index_decision:
+        for line in observation_evidence_lines(brief):
+            console.print(line, markup=False)
     if budget_note:
         console.print(budget_note, markup=False)
     if sections := guidance_sections(brief):
@@ -371,6 +395,10 @@ def render_brief(
     console.print()
     for line in comparison_text(brief):
         console.print(line, markup=False)
+    if watches := watch_history(brief):
+        console.print("上次的观察", style="bold")
+        for line in watches:
+            console.print(f"  {line}", markup=False)
     if brief.retrospective:
         console.print("模型结果为回顾性重算。", style="yellow")
     console.print(forecast_message(brief.forecast_status), style="dim", markup=False)
@@ -381,6 +409,8 @@ def render_brief(
         console.print(forecasts)
     console.print()
     console.print("核对依据", style="bold")
+    for line in decision_evidence(brief):
+        console.print(f"  {line}", markup=False)
     console.print(f"决策截止 {brief.as_of.isoformat()}", markup=False)
     console.print(
         f"分析范围 {brief.window.start} 至 {brief.window.end} · {brief.window.bar_count} 根 K 线",

@@ -474,3 +474,23 @@ def test_tushare_failure_keeps_daily_report_entry(tmp_path, monkeypatch, token, 
     assert "000688.SH · 日线" in result.stdout
     assert message in result.stdout
     assert "报告入口 · reports/000688.SH/index.html" in result.stdout
+
+
+def test_single_index_name_default_and_ambiguous_input(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    calls = []
+    monkeypatch.setattr(
+        cli,
+        "run_automatic",
+        lambda symbol, **_: calls.append(daily.daily_instrument(symbol).canonical_symbol),
+    )
+    assert runner.invoke(app, ["沪深300"]).exit_code == 0
+    assert runner.invoke(app, ["标普500"]).exit_code == 0
+    assert runner.invoke(app, ["init", "科创100", "--yes"]).exit_code == 0
+    assert runner.invoke(app, []).exit_code == 0
+    assert calls == ["000300.SH", "SPX", "000698.SH"]
+    assert daily.daily_instrument("000001.SZ").asset_type == "EQUITY"
+    result = runner.invoke(app, ["brief", "000001"])
+    assert result.exit_code != 0 and "000001.SH" in result.output and "000001.SZ" in result.output
+    assert daily.daily_instrument("科创 50").canonical_symbol == "000688.SH"

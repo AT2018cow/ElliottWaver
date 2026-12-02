@@ -268,7 +268,7 @@ def test_any_holdout_entry_requires_the_same_precommitted_candidate(
 
 
 @pytest.mark.parametrize(
-    "change", ["analysis", "report-policy", "receipt-buffer", "source", "receipt"]
+    "change", ["analysis", "report-policy", "receipt-buffer", "display-depth", "source", "receipt"]
 )
 def test_replay_rejects_a_stale_or_modified_blind_seal_before_workers(
     frozen_cli, monkeypatch, capsys, change
@@ -278,12 +278,13 @@ def test_replay_rejects_a_stale_or_modified_blind_seal_before_workers(
     spec.seal.write_text(json.dumps(original))
     if change == "analysis":
         spec.config.write_text(spec.config.read_text() + "search:\n  beam_width: 256\n")
-    elif change in {"report-policy", "receipt-buffer"}:
-        overlay = (
-            "index_guidance:\n  short_sessions: 3\n"
-            if change == "report-policy"
-            else "data:\n  delayed_access_buffer_minutes: 25\n"
-        )
+    elif change in {"report-policy", "receipt-buffer", "display-depth"}:
+        overlays = {
+            "report-policy": "index_guidance:\n  short_sessions: 3\n",
+            "receipt-buffer": "data:\n  delayed_access_buffer_minutes: 25\n",
+            "display-depth": "  top_k: 10\n",
+        }
+        overlay = overlays[change]
         spec.config.write_text(spec.config.read_text() + overlay)
         updated = blind.candidate_seal(spec.grid, spec.config)
         assert updated["candidate_config_hash"] == original["candidate_config_hash"]

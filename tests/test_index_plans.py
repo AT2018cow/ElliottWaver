@@ -139,6 +139,37 @@ def projected(origin, policy=None, *, structure="A", close=98.0, card_updates=No
     )
 
 
+def test_default_heading_includes_frozen_trigger_and_chase_ceiling(origin):
+    from elliottwaver.schemas.brief import IndexDecision
+    from elliottwaver.schemas.index_plan import IndexCompetition
+    from elliottwaver.visualization.brief_text import condition_price_text, price_text
+    from elliottwaver.visualization.decision_text import decision_reading
+
+    brief = projected(origin)
+    brief = brief.model_copy(
+        update={
+            "reading": BriefReading(
+                market=BriefMarketReading(state="UNKNOWN", last_end_at=brief.last_bar_end_at),
+                search=BriefSearchReading(state="NOT_TRUNCATED"),
+            ),
+            "index_decision": IndexDecision(
+                policy_hash=brief.index_guidance.policy_hash,
+                competition=IndexCompetition(qualified_count=0),
+                counts=(),
+                short_sessions=5,
+                swing_sessions=20,
+                periods=(),
+            ),
+        }
+    )
+    lines = decision_reading(brief)
+    for track, title in zip(brief.index_guidance.tracks, ("短线", "波段"), strict=True):
+        plan = track.plan
+        line = next(line for line in lines if line.startswith(title))
+        assert condition_price_text(plan.trigger) in line
+        assert f"指数追价上限 {price_text(plan.max_entry_index_price)}" in line
+
+
 def subsequent(origin, plan, quotes, *, dates=None, as_of=None):
     bars = [*origin.prepared.bars]
     for i, quote in enumerate(quotes):
@@ -1168,3 +1199,59 @@ def test_stage_exit_only_limits_the_target_upper_bound(origin, low, invalidation
         bounds = group["from_activation"]["by_session"]["2"]
         assert bounds["target_ambiguity_range"] == [0.0, 1.0]
         assert bounds["invalidation_ambiguity_range"] == [0.0, invalidation_upper]
+
+
+def test_upgrade_keeps_waiting_legacy_plan_with_nondefault_display_count(origin):
+    settings = Settings(analysis={"engine_profile": "classical_v1", "top_k": 10})
+    before = projected(origin)
+    older_policy = settings.index_guidance.policy_hash_for(
+        settings.data.delayed_access_buffer_minutes, previous_pool=True
+    )
+    old_engine = "rules/score/classical_v1"
+    new_engine = "rules/index-decision-pool-v1/score/classical_v1"
+    old_hash = settings.computation_hash_at_display_limit(10)
+    old_tracks = tuple(
+        t.model_copy(
+            update={
+                "plan": t.plan.model_copy(
+                    update={
+                        "engine_version": old_engine,
+                        "policy_hash": older_policy,
+                        "analysis_config_hash": old_hash,
+                    }
+                )
+            }
+        )
+        for t in before.index_guidance.tracks
+    )
+    previous = before.model_copy(
+        update={
+            "config_hash": old_hash,
+            "engine_version": old_engine,
+            "index_decision": None,
+            "index_guidance": before.index_guidance.model_copy(
+                update={"tracks": old_tracks, "policy_hash": older_policy, "competition": None}
+            ),
+        }
+    )
+    new = before.model_copy(
+        update={"engine_version": new_engine, "config_hash": settings.computation_hash}
+    )
+    change = SimpleNamespace(change="CONFIG_CHANGED", data_revision="NONE")
+    compared = reconcile_index_guidance(
+        new, previous, origin.prepared, change, prior_config_hashes=frozenset({old_hash})
+    )
+    for old, track in zip(old_tracks, compared.tracks, strict=True):
+        assert (
+            track.plan == old.plan
+            and track.observation == old.observation
+            and not track.transitions
+        )
+    actual_change = reconcile_index_guidance(
+        new,
+        previous,
+        origin.prepared,
+        change,
+        prior_config_hashes=frozenset({"different-settings"}),
+    )
+    assert all(t.observation.state == "CANCELLED" for t in actual_change.tracks)

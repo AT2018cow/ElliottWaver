@@ -8,7 +8,7 @@ from elliottwaver.data.calendar import Session, TradingCalendar, bar_window, loa
 from elliottwaver.data.resample import weekly_bars
 from elliottwaver.errors import DataError
 from elliottwaver.schemas.market import Bar, Instrument, MarketDataBundle, aggregate_range_source
-from elliottwaver.timeframes import minutes
+from elliottwaver.timeframes import TIMEFRAMES, minutes
 from elliottwaver.util import digest
 
 SINA_AUCTION_PROFILE = "cn_sina_1m_auction_sparse_v1"
@@ -27,6 +27,22 @@ def coherent_bar_prices(bar: Bar, raw: Bar, adjustment: str) -> bool:
         bar.low,
         bar.close,
     ) == (raw.open, raw.high, raw.low, raw.close)
+
+
+def daily_window(
+    session: Session, bundle: MarketDataBundle, buffer: int
+) -> tuple[datetime, datetime, datetime]:
+    provenance = bundle.provenance
+    market = bundle.instrument.market
+    if (
+        provenance.source_timeframe in TIMEFRAMES
+        and provenance.source_timeframe.endswith("m")
+        and provenance.aggregation == f"{provenance.source_timeframe}->1d"
+    ):
+        # Unlike native U.S. date labels, a derived day spans the exchange session.
+        delay = timedelta(minutes=buffer if market == "US" else 0)
+        return session.open_at, session.close_at, session.close_at + delay
+    return bar_window(session, market, buffer)
 
 
 def covers_daily_session(

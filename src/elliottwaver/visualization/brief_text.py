@@ -2195,6 +2195,8 @@ PLAN_REASON_TEXT = {
     "BACKGROUND_CONFLICT": "等待日周方向冲突解除",
     "BACKGROUND_MISSING": "等待完整周线背景",
     "WINDOW_CONFLICT": "等待换窗方向分歧解除",
+    "SEARCH_LIMITED": "搜索受限，等待补足候选核查",
+    "COMPETING_DIRECTION_UNRESOLVED": "近分候选方向待核",
     "NEAR_TIE": "等待主备质量分拉开或证据发生变化",
     "WAIT_FOR_STABLE_RECOUNT": "等待下一根完整日线仍支持新主选",
     "WAIT_FOR_INDEPENDENT_STRUCTURE": "等待出现新的结构证据",
@@ -2224,7 +2226,7 @@ def plan_status_reading(brief: Brief, track: IndexTrack) -> tuple[str, str]:
     obs = track.observation
     if (
         track.plan is None
-        and obs.reason == "DATA_PENDING"
+        and obs.reason in {"DATA_PENDING", "SEARCH_LIMITED"}
         and brief.reading is not None
         and brief.reading.market.state == "CHECKED"
         and brief.reading.search.state == "TRUNCATED"
@@ -2300,7 +2302,7 @@ def guidance_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
         if zones:
             distances = track.current_targets if plan else guidance.target_distances
             distance = next((item for item in distances if item.zone == zones[0]), None)
-            text = "目标 " + "、".join(
+            text = ("冻结目标 " if plan else "结构参考目标 ") + "、".join(
                 f"{price_text(z.low)}–{price_text(z.high)}" for z in zones[:3]
             )
             if distance is not None:

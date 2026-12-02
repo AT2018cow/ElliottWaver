@@ -3,7 +3,8 @@
 from collections.abc import Sequence
 
 from elliottwaver.schemas.index_plan import PlanStructureEvidence, PlanSubdivisionFact
-from elliottwaver.schemas.wave import StructureNode, WaveParentOption, WaveStructure
+from elliottwaver.schemas.market import MarketDataBundle
+from elliottwaver.schemas.wave import StructureNode, WaveParentOption, WaveScenario, WaveStructure
 from elliottwaver.util import digest
 
 CLASSICAL_HISTORY_ID = "classical-history-continuity-v2"
@@ -143,3 +144,69 @@ def compare_plan_structure(
                 return False, False
             retains &= new is not None
     return True, retains
+
+
+def count_key(
+    scenario: WaveScenario, prepared: MarketDataBundle, symbol: str, timeframe: str
+) -> str:
+    endpoints = []
+    for wave in scenario.completed_waves:
+        index = wave.pivot.index
+        raw_id = (
+            prepared.raw_bars[index].bar_id
+            if 0 <= index < len(prepared.raw_bars)
+            else wave.pivot.extreme_bar_id
+        )
+        endpoints.append((wave.label, wave.pivot.kind, raw_id))
+    identity = [
+        symbol,
+        timeframe,
+        scenario.pattern_type,
+        scenario.stage,
+        scenario.pattern_direction,
+        endpoints,
+    ]
+    classical = scenario.structure is not None and (
+        scenario.structure.version == "classical_structure_v1"
+    )
+    if classical:
+        identity.append("classical_structure_v1")
+    elif scenario.variant is not None:
+        identity.append(scenario.variant)
+    return digest(identity)[:24]
+
+
+def structure_key(
+    scenario: WaveScenario, prepared: MarketDataBundle, symbol: str, timeframe: str
+) -> str:
+    base = count_key(scenario, prepared, symbol, timeframe)
+    if scenario.structure is None or scenario.structure.version != "classical_structure_v1":
+        return base
+    return digest(
+        [
+            base,
+            scenario.variant,
+            classical_root_subtype(scenario.structure),
+            sorted(classical_partition(scenario.structure).items()),
+            sorted(classical_roles(scenario.parent_options)),
+        ]
+    )[:24]
+
+
+def distinct_structure_ranks(
+    rows: Sequence[WaveScenario],
+    prepared: MarketDataBundle,
+    *,
+    same_degree: bool = False,
+) -> dict[int, str]:
+    """Return the first three distinct counts, retaining their original ranks."""
+    selected = {}
+    for rank, row in enumerate(rows, 1):
+        if same_degree and row.degree != rows[0].degree:
+            continue
+        key = structure_key(row, prepared, prepared.instrument.canonical_symbol, prepared.timeframe)
+        if key not in selected.values():
+            selected[rank] = key
+            if len(selected) == 3:
+                break
+    return selected

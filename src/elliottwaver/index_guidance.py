@@ -31,6 +31,7 @@ from elliottwaver.schemas.index_plan import (
     PLAN_BINDING_ID,
     ConfirmationEvidence,
     DevelopingEvidence,
+    IndexCompetition,
     IndexGuidance,
     IndexPlan,
     IndexSizing,
@@ -41,6 +42,7 @@ from elliottwaver.schemas.index_plan import (
     PlanObservation,
     PlanState,
     PlanTransition,
+    RankedCountWitness,
     TargetDistance,
 )
 from elliottwaver.schemas.market import WICK_UNVERIFIED, Bar, MarketDataBundle
@@ -185,7 +187,7 @@ def _initial_next_price(brief, prepared, confirmation, target):
     return None
 
 
-def _schedule(
+def index_observation_periods(
     bundle: MarketDataBundle, issued_at: datetime, horizon: int
 ) -> tuple[tuple[OutlookPeriod, ...], str]:
     local_day = issued_at.astimezone(ZoneInfo(bundle.instrument.timezone)).date()
@@ -211,7 +213,55 @@ def _schedule(
     return (), bundle.provenance.calendar_version
 
 
-def _market_gate(brief: Brief, policy: IndexGuidanceConfig) -> str | None:
+def compare_qualified_counts(
+    candidates: Sequence[WaveScenario], prepared: MarketDataBundle, policy: IndexGuidanceConfig
+) -> IndexCompetition:
+    if not candidates:
+        return IndexCompetition(qualified_count=0)
+
+    def witness(rank: int, row: WaveScenario) -> RankedCountWitness:
+        return RankedCountWitness(
+            scenario_id=row.scenario_id,
+            rank=rank,
+            direction=row.next_leg_bias,
+            score=row.score.quality_score,
+            coverage=row.score.coverage,
+            raw_pivot_ids=tuple(
+                prepared.raw_bars[w.pivot.index].bar_id
+                for w in row.completed_waves
+                if w.pivot.state in {"CONFIRMED", "SEED"}
+                and 0 <= w.pivot.index < len(prepared.raw_bars)
+                and w.pivot.extreme_bar_id == prepared.bars[w.pivot.index].bar_id
+            ),
+        )
+
+    primary = witness(1, candidates[0])
+    opposing = unresolved = None
+    if primary.coverage >= policy.near_tie_min_coverage:
+        for rank, row in enumerate(candidates[1:], 2):
+            if not policy.competing_score(
+                primary.score, row.score.quality_score, row.score.coverage
+            ):
+                continue
+            if unresolved is None and row.next_leg_bias == "UNKNOWN":
+                unresolved = witness(rank, row)
+            if opposing is None and {row.next_leg_bias, primary.direction} == {"UP", "DOWN"}:
+                opposing = witness(rank, row)
+            if opposing and unresolved:
+                break
+    return IndexCompetition(
+        qualified_count=len(candidates), primary=primary, opposing=opposing, unresolved=unresolved
+    )
+
+
+def _market_gate(
+    brief: Brief, policy: IndexGuidanceConfig, competition: IndexCompetition | None
+) -> str | None:
+    if brief.reading:
+        if brief.reading.market.state != "CHECKED":
+            return "DATA_PENDING"
+        if brief.status == "SEARCH_LIMITED" or brief.reading.search.state == "TRUNCATED":
+            return "SEARCH_LIMITED"
     if brief.status != "OK" or any(
         issue.code in {"UNKNOWN_SESSION_GAPS", "ALLOWED_GAPS", "STALE_SNAPSHOT"}
         for issue in brief.issues
@@ -251,15 +301,22 @@ def _market_gate(brief: Brief, policy: IndexGuidanceConfig) -> str | None:
         return "BACKGROUND_CONFLICT"
     if brief.window_comparison and brief.window_comparison.state == "CHANGED_BIAS":
         return "WINDOW_CONFLICT"
-    if len(brief.cards) > 1:
-        first, second = brief.cards[:2]
-        gap = Decimal(str(first.quality_score)) - Decimal(str(second.quality_score))
-        if (
-            first.next_leg_bias != second.next_leg_bias
-            and abs(gap) <= Decimal(str(policy.near_tie_score))
-            and min(first.coverage, second.coverage) >= policy.near_tie_min_coverage
-        ):
+    if competition is not None:
+        if competition.opposing:
             return "NEAR_TIE"
+        if competition.unresolved:
+            return "COMPETING_DIRECTION_UNRESOLVED"
+    else:
+        first = brief.cards[0]
+        for other in brief.cards[1:]:
+            if first.next_leg_bias != other.next_leg_bias and policy.competing_score(
+                first.quality_score, other.quality_score, min(first.coverage, other.coverage)
+            ):
+                return (
+                    "NEAR_TIE"
+                    if other.next_leg_bias != "UNKNOWN"
+                    else "COMPETING_DIRECTION_UNRESOLVED"
+                )
     return None
 
 
@@ -284,6 +341,7 @@ def build_index_guidance(
     policy: IndexGuidanceConfig,
     *,
     projected_zones: tuple[PriceZone, ...] | None = None,
+    competition: IndexCompetition | None = None,
     daily_buffer_minutes: int = DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES,
 ) -> IndexGuidance:
     policy_hash = policy.policy_hash_for(daily_buffer_minutes)
@@ -321,7 +379,7 @@ def build_index_guidance(
         if direction != "UNKNOWN"
         else ()
     )
-    reason = _market_gate(brief, policy)
+    reason = _market_gate(brief, policy, competition)
     confirmation = (
         confirmation_evidence(scenario, prepared, atr, evidence_as_of=brief.evidence_as_of)
         if scenario
@@ -378,7 +436,7 @@ def build_index_guidance(
             reason = "TARGET_ALREADY_REACHED"
     periods, calendar_id = (), prepared.provenance.calendar_version
     if not reason:
-        periods, calendar_id = _schedule(
+        periods, calendar_id = index_observation_periods(
             prepared, issue, policy.activation_sessions + policy.swing_sessions - 1
         )
     sizing = policy.sizing.get(brief.symbol)
@@ -505,6 +563,8 @@ def build_index_guidance(
         else None
     )
     return IndexGuidance(
+        prior_pool_policy_hash=policy.policy_hash_for(daily_buffer_minutes, previous_pool=True),
+        competition=competition,
         policy_hash=policy_hash,
         direction=direction,
         structure_key=primary.structure_key if primary else None,
@@ -856,6 +916,7 @@ def _next_track(
     bundle: MarketDataBundle,
     comparison: DecisionComparison,
     previous: Brief,
+    prior_config_hashes: frozenset[str],
 ) -> IndexTrack:
     old_plan = older.plan
     if comparison.data_revision in {"REVISED", "NOT_COMPARABLE"}:
@@ -905,6 +966,16 @@ def _next_track(
         and previous.last_bar_end_at is not None
         and (brief.last_bar_end_at > previous.last_bar_end_at)
     )
+    if (
+        observation.state in WAIT_STATES
+        and old_plan.policy_hash == brief.index_guidance.prior_pool_policy_hash
+        and old_plan.engine_version == brief.engine_version.replace("/index-decision-pool-v1", "")
+        and (
+            old_plan.analysis_config_hash == brief.config_hash
+            or old_plan.analysis_config_hash in prior_config_hashes
+        )
+    ):
+        return kept
     if policy_changed and observation.state in WAIT_STATES:
         observed = (
             brief.outlook.issued_at if brief.outlook and brief.outlook.issued_at else brief.as_of
@@ -1009,7 +1080,12 @@ def _next_track(
 
 
 def reconcile_index_guidance(
-    brief: Brief, previous: Brief | None, prepared: MarketDataBundle, comparison: DecisionComparison
+    brief: Brief,
+    previous: Brief | None,
+    prepared: MarketDataBundle,
+    comparison: DecisionComparison,
+    *,
+    prior_config_hashes: frozenset[str] = frozenset(),
 ) -> IndexGuidance | None:
     guidance = brief.index_guidance
     if guidance is None or previous is None or previous.index_guidance is None:
@@ -1023,7 +1099,15 @@ def reconcile_index_guidance(
         and previous.engine_version == brief.engine_version
         and guidance.sizing == earlier.sizing
     ):
-        return earlier
+        return guidance.model_copy(
+            update={
+                "comparison": comparison.change,
+                "tracks": tuple(
+                    old if old.plan is not None else draft
+                    for draft, old in zip(guidance.tracks, earlier.tracks, strict=True)
+                ),
+            }
+        )
     comparison_name = (
         "POLICY_CHANGED"
         if (
@@ -1038,7 +1122,9 @@ def reconcile_index_guidance(
             "comparison": comparison_name,
             "tracks": tuple(
                 _with_distances(
-                    _next_track(draft, old, brief, prepared, comparison, previous),
+                    _next_track(
+                        draft, old, brief, prepared, comparison, previous, prior_config_hashes
+                    ),
                     brief.latest_price,
                 )
                 for draft, old in zip(guidance.tracks, earlier.tracks, strict=True)

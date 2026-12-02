@@ -81,13 +81,18 @@ from elliottwaver.visualization.brief_text import (
     zigzag_c_evidence_line,
 )
 from elliottwaver.visualization.chart_builder import PLOTLY_RENDER_VERSION, render_html
+from elliottwaver.visualization.decision_text import (
+    decision_evidence,
+    decision_reading,
+    watch_history,
+)
 from elliottwaver.visualization.report_index import (
     ISSUANCE_FILE,
     ISSUANCE_PENDING,
     catalog_metadata,
 )
 
-BRIEF_TEXT_RENDER_VERSION = "brief-render-v16"
+BRIEF_TEXT_RENDER_VERSION = "brief-render-v17"
 BRIEF_FORMATS = frozenset({"html", "md"})
 _PATTERN_CODE = re.compile(r"\b(?:" + "|".join(map(re.escape, PATTERN)) + r")\b", re.ASCII)
 
@@ -122,6 +127,12 @@ def _check_publication_time(brief: Brief, readable_at: datetime) -> None:
     ):
         raise PublicationWindowElapsed(readable_at, forecast_expired=True)
     if outlook and outlook.periods and outlook.periods[0].start_at < readable_at:
+        raise PublicationWindowElapsed(readable_at)
+    if (
+        brief.index_decision
+        and brief.index_decision.periods
+        and brief.index_decision.periods[0].start_at < readable_at
+    ):
         raise PublicationWindowElapsed(readable_at)
     if brief.index_guidance is not None and any(
         track.plan is not None
@@ -661,7 +672,7 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
         f"分析价格 {price_text(brief.latest_price)}",
         "",
     ]
-    opening = opening_reading(brief)
+    opening = decision_reading(brief)
     if opening:
         lines += [*_md_items(opening), ""]
     if sections := guidance_sections(brief):
@@ -677,7 +688,15 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
             lines += [f"### {title}", "", *_md_items(content), ""]
     if not brief.cards:
         lines += ["当前没有达到规则和证据要求的候选。", ""]
-    lines += [*_md_items(comparison_text(brief)), "", forecast_message(brief.forecast_status), ""]
+    lines += [
+        "## 与上次相比",
+        "",
+        *_md_items(watch_history(brief)),
+        *_md_items(comparison_text(brief)),
+        "",
+        forecast_message(brief.forecast_status),
+        "",
+    ]
     if brief.retrospective:
         lines += ["模型结果为回顾性重算。", ""]
     if brief.forecasts:
@@ -688,7 +707,11 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
             "",
         ]
     lines += ["## 核对依据", "", *_md_items(_window_details(brief)), ""]
+    if rows := decision_evidence(brief):
+        lines += ["### 合格池与观察条件", "", *_md_items(rows), ""]
     if opening:
+        if brief.index_decision:
+            lines += ["### 展示候选的判断与条件", "", *_md_items(opening_reading(brief)), ""]
         if references := observation_evidence_lines(brief):
             lines += ["### 仅观察条件的原始依据", "", *_md_items(references), ""]
         for title, content in summary_cards(brief):
@@ -801,9 +824,13 @@ def brief_html(brief: Brief, result: AnalysisResult | None = None) -> str:
             f"<th>状态</th><th>概率</th></tr></thead><tbody>{rows}</tbody></table>"
         )
 
-    opening = opening_reading(brief)
+    opening = decision_reading(brief)
     evidence = [_evidence_details("分析范围和起点", _window_details(brief))]
+    if rows := decision_evidence(brief):
+        evidence.append(_evidence_details("合格池与观察条件", rows))
     if opening:
+        if brief.index_decision:
+            evidence.append(_evidence_details("展示候选的判断与条件", opening_reading(brief)))
         if refs := observation_evidence_lines(brief):
             evidence.append(_evidence_details("仅观察条件的原始依据", refs))
         if cards:
@@ -884,10 +911,11 @@ th,td{{border:1px solid #d8e2ea;padding:8px;text-align:left}}
 <p>{html.escape(mode_text(brief.mode))} · {html.escape(brief_feed_text(brief))} ·
 {html.escape(adjustment_text(brief.adjustment))}</p>
 <p>分析价格 {price_text(brief.latest_price)}</p>{_item_list(opening) if opening else ""}</header>
-{guidance}{context}{outlook}{cards}{comparisons}{retrospective}
+{guidance}{context}{outlook}{cards}<section id="history"><h2>与上次相比</h2>
+{_item_list(watch_history(brief))}{comparisons}</section>{retrospective}
 <p>{html.escape(forecast_message(brief.forecast_status))}</p>{forecasts}
 <p><a href="daily.html">打开 K 线图</a></p>
-<h2>核对依据</h2>{metrics}<p>{html.escape(omission_text(brief))}</p>
+<h2 id="evidence">核对依据</h2>{metrics}<p>{html.escape(omission_text(brief))}</p>
 {"".join(evidence)}
 <p><a href="brief.json">原始摘要 JSON</a> · <a href="daily.json">分析与规则 JSON</a></p>
 </main></html>"""

@@ -265,10 +265,46 @@ class IndexTrack(Contract):
     transitions: tuple[PlanTransition, ...] = ()
 
 
+class RankedCountWitness(Contract):
+    scenario_id: str
+    rank: int = Field(ge=1)
+    direction: Literal["UP", "DOWN", "UNKNOWN"]
+    score: float = Field(ge=0, le=100)
+    coverage: float = Field(ge=0, le=1)
+    raw_pivot_ids: tuple[str, ...]
+
+
+class IndexCompetition(Contract):
+    qualified_count: int = Field(ge=0)
+    primary: RankedCountWitness | None = None
+    opposing: RankedCountWitness | None = None
+    unresolved: RankedCountWitness | None = None
+
+    @model_validator(mode="after")
+    def ranked_witnesses(self):
+        if bool(self.qualified_count) != bool(self.primary):
+            raise ValueError("a nonempty qualified pool requires a primary")
+        if self.primary and self.primary.rank != 1:
+            raise ValueError("primary must lead the pool")
+        for other in (self.opposing, self.unresolved):
+            if other and (not self.primary or not 1 < other.rank <= self.qualified_count):
+                raise ValueError("competitor lies outside the pool")
+        if self.opposing and (
+            self.primary is None
+            or {self.primary.direction, self.opposing.direction} != {"UP", "DOWN"}
+        ):
+            raise ValueError("opposing witness must have the opposite known direction")
+        if self.unresolved and self.unresolved.direction != "UNKNOWN":
+            raise ValueError("unresolved witness has a known direction")
+        return self
+
+
 class IndexGuidance(Contract):
     version: Literal["1.0"] = "1.0"
     policy_hash: str
     direction: Literal["UP", "DOWN", "UNKNOWN"]
+    prior_pool_policy_hash: str | None = Field(None, exclude_if=lambda value: value is None)
+    competition: IndexCompetition | None = Field(None, exclude_if=lambda value: value is None)
     structure_key: str | None = None
     last_price: float
     last_price_age_seconds: float = Field(ge=0)

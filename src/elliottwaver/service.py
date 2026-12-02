@@ -97,7 +97,7 @@ from elliottwaver.engine.scorer import (
     weight_scenarios,
 )
 from elliottwaver.engine.span_selector import require_history, select_anchor_details
-from elliottwaver.engine.structure_identity import CLASSICAL_HISTORY_ID
+from elliottwaver.engine.structure_identity import CLASSICAL_HISTORY_ID, distinct_structure_ranks
 from elliottwaver.engine.subwaves import SubwaveCertification, certify_subwaves
 from elliottwaver.engine.target_confluence import PERIOD_CONFLUENCE_ID
 from elliottwaver.engine.templates import TRIANGLE_PLACEMENT_ID, variant_allowed_in_parent
@@ -180,7 +180,7 @@ def engine_rules_version(settings: Settings) -> str:
             f"/{PERIOD_COMPOUND_ENDING_ID}/{COMPOUND_STAGE_DETAILS_ID}/{PERIOD_EXPANDING_ACTION_CLUE_ID}"
             f"/{LEADING_WAVE2_EVIDENCE_ID}/timeframe-observation-v1/orthodox-excursion-v2"
             f"/{PROOF_CLOCK_ID}/replay-slot-scope-v1/calendar-padding-v1/classical-evidence-repair-v1"
-            f"/session-receipt-boundaries-v1{retention}"
+            f"/session-receipt-boundaries-v1/index-decision-pool-v1{retention}"
         )
     if settings.analysis.engine_profile == "hierarchical_v1":
         return f"{ENGINE_VERSION}/hierarchical-rules-v3"
@@ -975,17 +975,21 @@ class AnalysisService:
             scenarios, config.scoring.temperature, max(1, len(scenarios))
         )
         ranked_before_display = qualified
-        displayed = qualified[: request.top_k or config.analysis.top_k]
+        display_limit = request.top_k or config.analysis.top_k
+        index_decision = classical and bundle.instrument.asset_type == "INDEX"
+        # A presentation limit must not change the proof budget left for window checks.
+        proof_limit = 20 if classical else display_limit
+        proof_rows = qualified[:proof_limit]
         leading_wave2_expansions = 0
         if (
             classical
-            and displayed
+            and proof_rows
             and budget is not None
             and "G16" not in config.classical_guidance.disabled
         ):
             before = budget.expansions
-            displayed = attach_leading_wave2_evidence(
-                displayed,
+            proof_rows = attach_leading_wave2_evidence(
+                proof_rows,
                 bundle,
                 zigzags,
                 proof_at,
@@ -994,7 +998,8 @@ class AnalysisService:
                 evidence_gaps,
             )
             leading_wave2_expansions = budget.expansions - before
-        if classical and displayed:
+            qualified = proof_rows + qualified[len(proof_rows) :]
+        if classical and qualified:
             estimator = DegreeEstimator(bundle, live=live_evidence)
             estimates = {}
 
@@ -1007,7 +1012,27 @@ class AnalysisService:
 
             enriched = []
             character_tape = WaveCharacterTape(bundle, indicators)
-            for scenario in displayed:
+            decision_ranks = distinct_structure_ranks(qualified, bundle) if index_decision else {}
+            for pos, scenario in enumerate(qualified):
+                # A near-scoring complete triangle needs the same thrust projection even
+                # when its card is hidden. Others already have their typed projection.
+                triangle = scenario.pattern_type == "TRIANGLE" and scenario.stage == "COMPLETE"
+                if pos >= display_limit and not (
+                    index_decision
+                    and (
+                        pos + 1 in decision_ranks
+                        or (
+                            triangle
+                            and config.index_guidance.competing_score(
+                                qualified[0].score.quality_score,
+                                scenario.score.quality_score,
+                                scenario.score.coverage,
+                            )
+                        )
+                    )
+                ):
+                    enriched.append(scenario)
+                    continue
                 scenario = scenario.model_copy(
                     update={
                         "degree_estimate": estimate(scenario.scenario_id),
@@ -1031,7 +1056,7 @@ class AnalysisService:
                     character_tape=character_tape,
                 )
                 updates = {"classical_guidance": guidance}
-                if scenario.pattern_type == "TRIANGLE" and scenario.stage == "COMPLETE":
+                if triangle:
                     projection = project_completed_triangle(
                         guidance,
                         bars,
@@ -1048,8 +1073,8 @@ class AnalysisService:
                         projected_path=() if projection.stop_hit else projection.path,
                     )
                 enriched.append(scenario.model_copy(update=updates))
-            displayed = tuple(enriched)
-            qualified = displayed + qualified[len(displayed) :]
+            qualified = tuple(enriched)
+        displayed = qualified[:display_limit]
         impulse_details, eligible_details = (
             retain_impulse_details(
                 qualified,

@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from elliottwaver.errors import DataError
@@ -17,6 +18,10 @@ from elliottwaver.visualization.brief_text import (
     status_text,
     timeframe_text,
 )
+
+if TYPE_CHECKING:
+    from elliottwaver.schemas.brief import Brief
+
 
 REPORT_KINDS = ("brief", "analysis")
 ISSUANCE_PENDING = ".issuance-pending"
@@ -136,16 +141,53 @@ def _read_link(directory: Path, kind: str) -> ReportLink | None:
         return None
 
 
-def _verified_link(entry: ReportLink, symbol: str) -> bool:
+def _daily_entry(entry: ReportLink, brief: "Brief", symbol_dir: Path) -> str:
+    from elliottwaver.visualization.brief_text import history_reading, price_text
+    from elliottwaver.visualization.decision_text import (
+        decision_reading,
+        intraday_update,
+        watch_history,
+    )
+
+    daily = brief.timeframe == "1d"
+    lines = list(decision_reading(brief) if daily else intraday_update(brief))
+    if daily:
+        if previous := history_reading(brief):
+            lines.append("与上次相比 · " + previous)
+        if prior := watch_history(brief):
+            lines.append("上次的观察 · " + prior[0])
+    heading = "最近日线判断" if daily else "最近盘中观察"
+    if not entry.operational:
+        heading = f"{entry.label} · {heading}"
+    rows = "".join(f"<li>{html.escape(line)}</li>" for line in lines)
+    href = quote(entry.file.relative_to(symbol_dir).as_posix())
+    links = [f'<a href="{href}">阅读原报告</a>']
+    if (entry.file.parent / "daily.html").is_file():
+        chart = quote((entry.file.parent / "daily.html").relative_to(symbol_dir).as_posix())
+        links.append(f'<a href="{chart}">看波浪图</a>')
+    if entry.file.suffix == ".html" and brief.index_decision:
+        links.extend(
+            (f'<a href="{href}#evidence">核对依据</a>', f'<a href="{href}#history">与上次相比</a>')
+        )
+    else:
+        data = quote((entry.file.parent / "brief.json").relative_to(symbol_dir).as_posix())
+        links.append(f'<a href="{data}">查历史与证据字段</a>')
+    return (
+        f"<section><h2>{heading}</h2><p>{brief.market_asof} · {html.escape(feed_text(brief.feed))} · 指数 {price_text(brief.latest_price)} 点</p>"
+        + f"<ul>{rows}</ul><p>{' · '.join(links)}</p></section>"
+    )
+
+
+def _verified_link(entry: ReportLink, symbol: str, feature: dict[str, str] | None = None) -> bool:
     if entry.kind == "brief":
         # The formatter imports the shared layout metadata above.
         from elliottwaver.visualization.brief_formatter import read_brief_report
 
         try:
-            brief, _ = read_brief_report(entry.file.parent, expected_digest=entry.business_id)
+            brief, result = read_brief_report(entry.file.parent, expected_digest=entry.business_id)
         except DataError:
             return False
-        return (
+        valid = (
             brief.symbol == symbol
             and brief.mode == entry.mode
             and brief.retrospective == entry.retrospective
@@ -156,6 +198,14 @@ def _verified_link(entry: ReportLink, symbol: str) -> bool:
             and brief.last_bar_end_at == entry.bar_end
             and brief.as_of == entry.as_of
         )
+        if (
+            valid
+            and feature is not None
+            and result.instrument.asset_type == "INDEX"
+            and entry.timeframe in {"1d", "15m"}
+        ):
+            feature[entry.timeframe] = _daily_entry(entry, brief, entry.file.parents[3])
+        return valid
     from elliottwaver.visualization.report_formatter import read_analysis_archive
 
     try:
@@ -221,6 +271,8 @@ def write_report_index(symbol_dir: Path) -> Path:
             ),
             reverse=True,
         )
+        feature = {}
+        replay_feature = {}
         live = {}
         other = {}
         seen = set()
@@ -235,18 +287,36 @@ def write_report_index(symbol_dir: Path) -> Path:
             # Check every displayed link, but skip the older archives beyond the recent list.
             if recent_key in seen or (not is_featured and len(older) == 20):
                 continue
-            if not _verified_link(entry, symbol_dir.name):
+            spotlight = None
+            if is_featured:
+                if entry.operational:
+                    spotlight = feature
+                elif (
+                    entry.mode == "FROZEN_DATA_REPLAY"
+                    and not entry.retrospective
+                    and entry.feed != "synthetic"
+                ):
+                    spotlight = replay_feature
+            if not _verified_link(entry, symbol_dir.name, spotlight):
                 continue
             seen.add(recent_key)
             if is_featured:
                 featured[featured_key] = entry
             else:
                 older.append(entry)
-        sections = []
+        sections = [feature[period] for period in ("1d", "15m") if period in feature]
         if live:
             sections.append("<h2>最新实时报告</h2>" + _table(list(live.values()), symbol_dir))
         if other:
-            sections.append("<h2>回放和演示</h2>" + _table(list(other.values()), symbol_dir))
+            sections.append(
+                "<h2>回放和演示</h2>"
+                + "".join(
+                    replay_feature[period]
+                    for period in ("1d", "15m")
+                    if period in replay_feature and period not in feature
+                )
+                + _table(list(other.values()), symbol_dir)
+            )
         if older:
             sections.append(
                 "<details><summary>最近归档</summary>" + _table(older, symbol_dir) + "</details>"

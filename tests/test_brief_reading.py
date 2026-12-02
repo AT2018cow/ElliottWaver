@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from rich.console import Console
 
 from elliottwaver.brief import build_brief
-from elliottwaver.brief_reading import _observation_references, market_reading
+from elliottwaver.brief_reading import market_reading, observation_references
 from elliottwaver.budget_reading import (
     BudgetReference,
     budget_baseline_identity,
@@ -633,7 +633,7 @@ def test_comparison_states_are_separate_and_legacy_reading_is_unknown(known_brie
     previous = previous.model_copy(update={"input_change": "NOT_COMPARABLE"})
     assert "不可归因" in history_reading(brief.model_copy(update={"previous": previous}))
 
-    legacy = brief.model_copy(update={"reading": None})
+    legacy = brief.model_copy(update={"reading": None, "index_decision": None})
     legacy = legacy.model_copy(
         update={
             "brief_digest": digest(
@@ -671,7 +671,7 @@ def test_local_advance_preserves_operator_and_never_issues_plan(known_brief):
         "UP",
         observation_anchors=((level, anchor),),
     )
-    references = _observation_references(
+    references = observation_references(
         _request(run.source),
         run.result,
         run.prepared,
@@ -943,3 +943,654 @@ def test_every_equal_price_scenario_has_a_judgment_and_observation(equivalent_re
     for line in (judgment, observations):
         assert line.index("主选") < line.index("备选 1") < line.index("备选 2")
     assert "备选 2" in brief_markdown(view)
+
+
+@pytest.mark.parametrize(
+    "hidden_direction,expected",
+    [("DOWN", "NEAR_TIE"), ("UNKNOWN", "COMPETING_DIRECTION_UNRESOLVED")],
+)
+def test_hidden_near_score_competitor_at_inclusive_boundary(
+    known_brief, hidden_direction, expected
+):
+    from elliottwaver.config import IndexGuidanceConfig
+    from elliottwaver.index_guidance import _market_gate, compare_qualified_counts
+
+    source = known_brief.qualified[0]
+    policy = IndexGuidanceConfig()
+
+    def row(rank, direction, score, coverage):
+        return source.model_copy(
+            update={
+                "scenario_id": str(rank),
+                "next_leg_bias": direction,
+                "score": source.score.model_copy(
+                    update={"quality_score": score, "coverage": coverage}
+                ),
+            }
+        )
+
+    pool = (
+        row(1, "UP", 60, 0.85),
+        row(2, "UP", 59, 0.9),
+        row(3, hidden_direction, 58, 0.699),
+        row(4, hidden_direction, 57, 0.7),
+        row(5, hidden_direction, 56.99, 0.9),
+    )
+    c = compare_qualified_counts(pool, known_brief.prepared, policy)
+    witness = c.opposing if hidden_direction == "DOWN" else c.unresolved
+    assert (c.qualified_count, witness.rank, witness.scenario_id) == (5, 4, "4")
+    assert set(witness.raw_pivot_ids) <= {bar.bar_id for bar in known_brief.prepared.raw_bars}
+    brief = known_brief.brief.model_copy(
+        update={
+            "status": "OK",
+            "issues": (),
+            "weekly_state": "NOT_REQUESTED",
+            "window_comparison": None,
+            "cross_timeframe": None,
+            "cards": (known_brief.brief.cards[0].model_copy(update={"structure": None}),),
+        }
+    )
+    assert _market_gate(brief, policy, c) == expected
+
+
+def test_display_limit_never_changes_frozen_cli_decisions_or_next_day_attribution(
+    exchange_fixture, tmp_path
+):
+    import json
+
+    from typer.testing import CliRunner
+
+    from elliottwaver.cli.main import app
+    from elliottwaver.data.snapshots import SnapshotStore
+
+    views = []
+    for k in (1, 3, 10):
+        root = tmp_path / str(k)
+        cache = root / "cache"
+        sid = SnapshotStore(cache).save(exchange_fixture)
+        config = root / "policy.yaml"
+        config.write_text(
+            f"analysis:\n  engine_profile: classical_v1\n  top_k: {k}\ncache:\n  directory: {cache}\noutput:\n  directory: {root / 'reports'}\n  formats: [md]\n"
+        )
+        pair = []
+        for bar in exchange_fixture.bars[-2:]:
+            run = CliRunner().invoke(
+                app,
+                [
+                    "brief",
+                    "科创50",
+                    "--snapshot",
+                    sid,
+                    "--config",
+                    str(config),
+                    "--as-of",
+                    bar.usable_at.isoformat(),
+                    "--timeframe",
+                    "1d",
+                    "--json",
+                ],
+            )
+            assert run.exit_code == 0, (run.output, run.exception)
+            payload = json.loads(run.stdout)
+            previous = payload["previous"]
+            pair.append(
+                (
+                    payload["config_hash"],
+                    payload["index_decision"],
+                    payload["index_guidance"],
+                    previous.get("input_change"),
+                    previous["change"],
+                    previous.get("structure_change"),
+                )
+            )
+        views.append(pair)
+    assert views[0] == views[1] == views[2]
+
+
+def _tracked_days(run, watch, quotes, *, live=False):
+    from elliottwaver.schemas.market import Bar
+
+    # Prices only exercise the already frozen operators. Each future row covers the
+    # whole exchange session, and availability and actual receipt can be varied independently.
+    rows = []
+    for period, quote in zip(watch.terms.periods, quotes, strict=False):
+        if quote is None:
+            continue
+        low, high, close, delay = quote
+        ready = period.end_at + timedelta(minutes=20)
+        rows.append(
+            Bar(
+                start_at=period.start_at,
+                end_at=period.end_at,
+                session_date=period.end_session,
+                open=close,
+                close=close,
+                high=high,
+                low=low,
+                volume=100,
+                is_final=True,
+                available_at=ready,
+                observed_at=ready + delay,
+            )
+        )
+    cutoff = watch.terms.periods[len(quotes) - 1].end_at + timedelta(minutes=20)
+    source = run.prepared.model_copy(
+        update={
+            "as_of": cutoff,
+            "bars": (*run.prepared.bars, *rows),
+            "raw_bars": (*run.prepared.raw_bars, *rows),
+        }
+    )
+    brief = run.brief.model_copy(
+        update={
+            "as_of": cutoff,
+            "evidence_as_of": cutoff if live else None,
+            "mode": "LIVE" if live else "FROZEN_DATA_REPLAY",
+            "market_asof": watch.terms.periods[len(quotes) - 1].end_session,
+            "input_snapshot_id": source.snapshot_id,
+        }
+    )
+    return brief, source
+
+
+def test_original_watch_handles_strict_levels_short_expiry_and_late_gap(known_brief):
+    from elliottwaver.index_observations import observe_watch
+    from elliottwaver.schemas.brief import HypothesisWatch
+
+    watch = known_brief.brief.index_decision.watches[0]
+    ref = watch.terms.count.references[0]
+    level = ref.condition.model_copy(update={"kind": "STAGE_EXIT", "side": "LOW", "op": "<"})
+    ref = ref.model_copy(update={"condition": level, "advances_stage": None})
+    count = watch.terms.count.model_copy(update={"references": (ref,)})
+    terms = watch.terms.model_copy(update={"count": count, "mode": "LIVE", "short_sessions": 2})
+    watch = HypothesisWatch(watch_id=digest(terms), terms=terms)
+    p = level.price
+    zero = timedelta()
+    equal = (p, p + 2, p + 1, zero)
+    below = (p - 1, p + 2, p, zero)
+    brief, source = _tracked_days(known_brief, watch, [equal, equal, below], live=True)
+    seen = observe_watch(watch, brief, source, terms.issued_at)
+    assert (seen.state, seen.short_state) == ("TOUCHED", "EXPIRED")
+    assert seen.touches[0].raw_bar_id == source.raw_bars[-1].bar_id
+    assert seen.touches[0].observable_at == source.raw_bars[-1].observed_at
+    assert observe_watch(watch, brief, source, None).state == "NOT_COMPARABLE"
+    brief, source = _tracked_days(known_brief, watch, [None, below], live=True)
+    missing = observe_watch(watch, brief, source, terms.issued_at)
+    assert missing.state == "INCOMPLETE" and missing.touches and missing.checked_through is None
+    delayed = (p, p + 2, p + 1, timedelta(days=5))
+    brief, source = _tracked_days(known_brief, watch, [delayed, below], live=True)
+    assert observe_watch(watch, brief, source, terms.issued_at).state == "INCOMPLETE"
+    receipt = source.raw_bars[-2].observed_at
+    later = brief.model_copy(update={"evidence_as_of": receipt})
+    replayed = observe_watch(missing, later, source, terms.issued_at)
+    assert replayed.state == "TOUCHED" and replayed.touches[0].observable_at == receipt
+
+
+def test_observation_consequences_preserve_each_owner_and_same_bar_uncertainty(known_brief):
+    from elliottwaver.index_observations import _events, observe_watch
+    from elliottwaver.schemas.brief import HypothesisWatch
+    from scripts.verify_index_decision_usability import audit_watch_rows, reading_signature
+
+    w = known_brief.brief.index_decision.watches[0]
+    base = w.terms.count.references[0]
+
+    def anchored(owner, role, side, op, price, advance=False):
+        c = base.condition.model_copy(update={"kind": role, "side": side, "op": op, "price": price})
+        return base.model_copy(
+            update={
+                "scenario_id": owner,
+                "condition": c,
+                "advances_stage": True if advance else None,
+            }
+        )
+
+    a = w.terms.count.model_copy(
+        update={
+            "scenario_id": "a",
+            "rank": 1,
+            "references": (
+                anchored("a", "CONFIRMATION", "HIGH", ">", 110, True),
+                anchored("a", "INVALIDATION", "LOW", "<", 90),
+            ),
+        }
+    )
+    b = a.model_copy(
+        update={
+            "scenario_id": "b",
+            "rank": 2,
+            "references": (anchored("b", "STAGE_EXIT", "HIGH", ">=", 110),),
+        }
+    )
+    events = _events((a, b), 100)
+    assert events[0].implications == (("a", 0), ("b", 0))
+    assert next(e for e in events if e.owner == "b").implications == (("b", 0),)
+    terms = w.terms.model_copy(update={"count": a})
+    watch = HypothesisWatch(watch_id=digest(terms), terms=terms)
+    brief, source = _tracked_days(known_brief, watch, [(89, 111, 100, timedelta())])
+    result = observe_watch(watch, brief, source, None)
+    assert result.state == "AMBIGUOUS" and {x.reference_index for x in result.touches} == {0, 1}
+    pairs = {b.session_date: (b, r) for b, r in zip(source.bars, source.raw_bars, strict=True)}
+
+    def reading(watched):
+        decision = brief.index_decision.model_copy(update={"watches": (watched,)})
+        return brief.model_copy(update={"index_decision": decision})
+
+    assert audit_watch_rows(reading(result), source, pairs) == {"AMBIGUOUS": 1}
+    wrong_short = result.model_copy(update={"short_state": "EXPIRED"})
+    assert reading_signature(reading(wrong_short)) != reading_signature(reading(result))
+    for bad in (
+        wrong_short,
+        result.model_copy(update={"state": "EXPIRED"}),
+        result.model_copy(update={"touches": result.touches[:1]}),
+    ):
+        with pytest.raises(ValueError, match="watch: expected AMBIGUOUS"):
+            audit_watch_rows(reading(bad), source, pairs)
+
+
+def test_offscreen_watch_and_policy_revision_attribution(known_brief):
+    from elliottwaver.index_observations import reconcile_watches
+
+    brief = known_brief.brief
+    before = brief.index_decision
+    w = before.watches[0]
+    future, source = _tracked_days(
+        known_brief, w, [(brief.latest_price, brief.latest_price, brief.latest_price, timedelta())]
+    )
+    current = future.model_copy(
+        update={
+            "index_decision": before.model_copy(update={"counts": (), "events": (), "watches": ()})
+        }
+    )
+
+    def check(change, revision):
+        return reconcile_watches(
+            current, brief, source, None, input_change=change, data_revision=revision
+        )
+
+    for change, rev, expected in (
+        ("CONFIG_CHANGED", "NONE", "POLICY_CHANGED"),
+        ("NONE", "REVISED", "REVISED"),
+        ("SCOPE", "NOT_COMPARABLE", "NOT_COMPARABLE"),
+    ):
+        found = check(change, rev).watches[0]
+        assert found.state == expected and found.terms == w.terms and found.watch_id == w.watch_id
+    result = check("NONE", "NONE")
+    assert {x.watch_id for x in result.watches} == {x.watch_id for x in before.watches}
+    assert result == check("NONE", "NONE")
+
+
+def test_repeated_unmet_condition_keeps_original_clock_and_witness(known_brief):
+    from elliottwaver.index_observations import reconcile_watches
+    from elliottwaver.schemas.brief import HypothesisWatch
+
+    b = known_brief.brief
+    old = b.index_decision.watches[0]
+    p = b.latest_price
+    later, source = _tracked_days(known_brief, old, [(p, p, p, timedelta())])
+    # The projector dates the renewed statement at each new decision cutoff.
+    refs = tuple(
+        r.model_copy(
+            update={"condition": r.condition.model_copy(update={"active_from": later.as_of})}
+        )
+        for r in old.terms.count.references
+    )
+    renewed = old.terms.count.model_copy(update={"references": refs})
+    terms = old.terms.model_copy(
+        update={
+            "issued_at": later.as_of,
+            "origin_session": later.market_asof,
+            "periods": old.terms.periods[1:],
+            "count": renewed,
+        }
+    )
+    new = HypothesisWatch(watch_id=digest(terms), terms=terms)
+    current = later.model_copy(
+        update={"index_decision": b.index_decision.model_copy(update={"watches": (new,)})}
+    )
+    result = reconcile_watches(current, b, source, None, input_change="NONE", data_revision="NONE")
+    assert new.watch_id != old.watch_id
+    assert old.watch_id in {w.watch_id for w in result.watches}
+    assert new.watch_id not in {w.watch_id for w in result.watches}
+    assert (
+        renewed.model_copy(update={"root_witnesses": (("other", "other-confirm"),)}).continuity_key
+        != renewed.continuity_key
+    )
+
+
+def test_frozen_landing_separates_mode_and_links_to_evidence_and_chart(exchange_fixture, tmp_path):
+    import re
+    from urllib.parse import unquote
+
+    from elliottwaver.visualization.report_index import write_report_index
+
+    source = exchange_fixture.model_copy(
+        update={"provenance": exchange_fixture.provenance.model_copy(update={"feed": "sina-index"})}
+    )
+    run = build_brief(
+        _request(source), source, _settings(), include_weekly=False, check_windows=False
+    )
+    path = publish_brief(run, tmp_path, formats=("html",))
+    entry = write_report_index(tmp_path / run.brief.symbol)
+    page = entry.read_text()
+    assert page.index("回放和演示") < page.index("最近日线判断") and "最新实时报告" not in page
+    assert "下一观察" in page and "核对依据" in page and "与上次相比" in page
+    for href in re.findall(r'href="([^"]+)"', page):
+        link, _, anchor = unquote(href).partition("#")
+        artifact = entry.parent / link
+        assert artifact.exists()
+        assert not anchor or f'id="{anchor}"' in artifact.read_text()
+    (path / "daily.html").write_text("tampered")
+    assert "最近日线判断" not in write_report_index(entry.parent).read_text()
+
+
+def test_same_bar_changed_start_registers_the_current_pool(known_brief, exchange_fixture, tmp_path):
+    from elliottwaver.brief import attach_previous
+    from elliottwaver.history import HistoryStore
+
+    request = _request(exchange_fixture).model_copy(
+        update={"start": exchange_fixture.bars[-25].session_date}
+    )
+    run = build_brief(
+        request, exchange_fixture, _settings(), include_weekly=False, check_windows=False
+    )
+    old = known_brief.brief
+    assert run.brief.input_snapshot_id == old.input_snapshot_id
+    assert run.brief.config_hash == old.config_hash
+    assert run.brief.index_guidance.competition != old.index_guidance.competition
+    updated = attach_previous(run, old)
+    assert Brief.model_validate_json(updated.brief.model_dump_json()) == updated.brief
+    assert updated.brief.index_guidance.competition == run.brief.index_decision.competition
+    path = publish_brief(updated, tmp_path / "reports", formats=())
+    HistoryStore(tmp_path / "history").register(updated.brief, path)
+
+
+def test_decision_tracks_distinct_alternates_outside_display_cutoff(known_brief):
+    from types import SimpleNamespace
+
+    from elliottwaver.brief import _decision_counts, _past_alternate, _select_cards
+    from elliottwaver.index_guidance import compare_qualified_counts
+
+    run = known_brief
+    primary = run.qualified[0]
+    common = {"next_leg_bias": "UP", "score": primary.score, "classical_guidance": None}
+    pool = (
+        primary.model_copy(update=common),
+        primary.model_copy(update={**common, "scenario_id": "duplicate-structure"}),
+        primary.model_copy(update={**common, "scenario_id": "stage-a", "stage": "W3_DEVELOPING"}),
+        primary.model_copy(update={**common, "scenario_id": "stage-b", "stage": "W5_DEVELOPING"}),
+    )
+    displayed = _select_cards(run.result.model_copy(update={"scenarios": pool}), run.prepared)
+    assert tuple(c.original_rank for c in displayed) == (1, 3, 4)
+    pool_state = compare_qualified_counts(pool, run.prepared, _settings().index_guidance)
+    counts = _decision_counts(
+        _request(run.source),
+        SimpleNamespace(qualified=pool, result=run.result, projections={}),
+        run.prepared,
+        run.source,
+        run.brief,
+        20,
+        pool_state,
+    )
+    assert tuple(c.rank for c in counts) == (1, 3, 4)
+    old = run.brief.model_copy(
+        update={
+            "index_decision": run.brief.index_decision.model_copy(update={"counts": counts}),
+            "cards": displayed[:1],
+        }
+    )
+    assert _past_alternate(old, displayed[-1], ()) == ("CARD", displayed[-1].scenario_id)
+
+
+@pytest.mark.parametrize("symbol,buffer", [("000688.SH", 35), ("SPX", 20)])
+def test_watch_only_checks_a_missing_bar_once_nominally_due(known_brief, symbol, buffer):
+    from elliottwaver.index_observations import observe_watch
+    from elliottwaver.schemas.brief import HypothesisWatch
+
+    prepared = known_brief.prepared
+    old = known_brief.brief.index_decision.watches[0]
+    calendar_source = _exchange_daily(symbol)
+    market = calendar_source.instrument.market
+    session = next(
+        s
+        for s in load_calendar(
+            calendar_source.instrument,
+            old.terms.origin_session,
+            old.terms.origin_session + timedelta(days=10),
+        ).sessions
+        if s.date > old.terms.origin_session
+    )
+    period = old.terms.periods[0].model_copy(
+        update={
+            "start_at": session.open_at,
+            "end_at": session.close_at,
+            "end_session": session.date,
+            "sessions": (session.date,),
+        }
+    )
+    terms = old.terms.model_copy(
+        update={
+            "mode": "LIVE",
+            "daily_buffer_minutes": buffer,
+            "periods": (period,),
+            "short_sessions": 1,
+        }
+    )
+    watch = HypothesisWatch(watch_id=digest(terms), terms=terms)
+    prepared = prepared.model_copy(update={"instrument": calendar_source.instrument})
+    _, expected_end, due = bar_window(session, market, buffer)
+    assert session.close_at + timedelta(minutes=1) < due
+    pre_due = known_brief.brief.model_copy(
+        update={
+            "mode": "LIVE",
+            "as_of": due - timedelta(microseconds=1),
+            "evidence_as_of": due - timedelta(microseconds=1),
+        }
+    )
+    result = observe_watch(watch, pre_due, prepared, terms.issued_at)
+    assert result.state == result.short_state == "WAITING" and result.first_gap_reason is None
+    at_due = pre_due.model_copy(update={"as_of": due, "evidence_as_of": due})
+    result = observe_watch(watch, at_due, prepared, terms.issued_at)
+    assert result.state == result.short_state == "INCOMPLETE"
+    assert result.first_gap_reason == "SESSION_MISSING"
+    market_reading = at_due.reading.market.model_copy(
+        update={
+            "state": "LATE",
+            "expected_session": session.date,
+            "expected_end_at": expected_end,
+            "limitations": ("RECEIPT_NOT_AVAILABLE",),
+        }
+    )
+    at_due = at_due.model_copy(
+        update={"reading": at_due.reading.model_copy(update={"market": market_reading})}
+    )
+    result = observe_watch(watch, at_due, prepared, terms.issued_at)
+    assert result.first_gap_reason == "RECEIPT_NOT_AVAILABLE"
+
+
+def test_incomplete_watch_retains_backfill_and_allows_nonoverlapping_renewal(known_brief):
+    from elliottwaver.index_observations import reconcile_watches
+    from elliottwaver.schemas.brief import HypothesisWatch
+
+    brief = known_brief.brief
+    decision = brief.index_decision
+    old = decision.watches[0]
+    terms = old.terms.model_copy(update={"periods": old.terms.periods[:2], "short_sessions": 1})
+    old = HypothesisWatch(watch_id=digest(terms), terms=terms)
+    previous = brief.model_copy(
+        update={"index_decision": decision.model_copy(update={"watches": (old,)})}
+    )
+    current, source = _tracked_days(known_brief, old, [None, None])
+
+    def renew(periods):
+        new_terms = terms.model_copy(update={"periods": periods, "issued_at": current.as_of})
+        return HypothesisWatch(watch_id=digest(new_terms), terms=new_terms)
+
+    renewed = renew(decision.periods[2:4])
+    # Inject the earlier overlap as a candidate before the old window's last close.
+    early, early_source = _tracked_days(known_brief, old, [None])
+    overlap_terms = terms.model_copy(
+        update={"periods": decision.periods[1:3], "issued_at": early.as_of}
+    )
+    overlapping = HypothesisWatch(watch_id=digest(overlap_terms), terms=overlap_terms)
+    early = early.model_copy(
+        update={"index_decision": decision.model_copy(update={"watches": (overlapping,)})}
+    )
+    current = current.model_copy(
+        update={"index_decision": decision.model_copy(update={"watches": (renewed,)})}
+    )
+    before_end = reconcile_watches(
+        early, previous, early_source, None, input_change="NONE", data_revision="NONE"
+    )
+    assert [w.watch_id for w in before_end.watches] == [old.watch_id]
+    result = reconcile_watches(
+        current, previous, source, None, input_change="NONE", data_revision="NONE"
+    )
+    assert [(w.watch_id, w.state) for w in result.watches] == [
+        (old.watch_id, "INCOMPLETE"),
+        (renewed.watch_id, "WAITING"),
+    ]
+
+
+def test_live_sina_refresh_keeps_the_original_watch_receipt(known_brief, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from elliottwaver.brief import attach_previous
+    from elliottwaver.data.sina_provider import SinaProvider
+
+    base = known_brief
+    watch = base.brief.index_decision.watches[0]
+    price = base.brief.latest_price
+    _, next_source = _tracked_days(base, watch, [(price, price, price, timedelta())])
+
+    def mock_fetch(self, instrument, start, end, as_of, timeframe="1d"):
+        source = base.source if end == base.brief.market_asof else next_source
+        stamp = tuple(row.model_copy(update={"observed_at": as_of}) for row in source.raw_bars)
+        provenance = source.provenance.model_copy(
+            update={
+                "feed": "sina-index",
+                "provider": "sina",
+                "fetched_at": as_of,
+                "requested_end": end,
+            }
+        )
+        return source.model_copy(
+            update={"as_of": as_of, "bars": stamp, "raw_bars": stamp, "provenance": provenance}
+        )
+
+    monkeypatch.setattr(SinaProvider, "fetch", mock_fetch)
+    provider = SinaProvider(_settings().data)
+    dataset = []
+    for source in (base.source, next_source):
+        clock = source.as_of
+        symbol = source.instrument
+        data = provider.fetch(
+            symbol, source.bars[0].session_date, source.bars[-1].session_date, clock
+        )
+        dataset.append(
+            build_brief(
+                _request(data, live=True),
+                data,
+                _settings(),
+                include_weekly=False,
+                check_windows=False,
+                outlook_issued_at=clock,
+            )
+        )
+    first, next_day = dataset
+    assert first.brief.market_asof < next_day.brief.market_asof
+    new_by_key = {w.terms.count.continuity_key: w for w in next_day.brief.index_decision.watches}
+    match = next(
+        w for w in first.brief.index_decision.watches if w.terms.count.continuity_key in new_by_key
+    )
+    new = new_by_key[match.terms.count.continuity_key]
+    assert match.terms.count.references[0].known_at < new.terms.count.references[0].known_at
+    # The injected observation clocks are historical. Simulate the process clock too.
+    first = replace(first, brief=first.brief.model_copy(update={"generated_at": first.brief.as_of}))
+    folder = publish_brief(first, tmp_path, formats=(), clock=lambda: first.brief.as_of)
+    updated = attach_previous(
+        next_day,
+        first.brief,
+        str(folder),
+        previous_source=first.source,
+        current_source=next_day.source,
+    )
+    matches = [
+        w
+        for w in updated.brief.index_decision.watches
+        if w.terms.count.continuity_key == match.terms.count.continuity_key
+    ]
+    assert len(matches) == 1
+    assert matches[0].state == "WAITING" and matches[0].terms == match.terms
+    assert matches[0].origin_readable_at == first.brief.as_of
+
+
+def test_automatic_intraday_judgment_stays_visible_without_daily_plan(known_brief):
+    from elliottwaver.schemas.index_context import (
+        IndexContext,
+        IndexIntraday,
+        IntradayTrack,
+        IntradayVolume,
+    )
+
+    b = known_brief.brief
+    context = IndexIntraday(
+        selected_method="CLOSE",
+        policy_hash=digest("test"),
+        volume=IntradayVolume(status="NO_VOLUME"),
+        tracks=(
+            IntradayTrack(horizon="SHORT", status="NO_DAILY_PLAN"),
+            IntradayTrack(horizon="SWING", status="NO_DAILY_PLAN"),
+        ),
+    )
+    brief = b.model_copy(
+        update={
+            "timeframe": "15m",
+            "index_decision": None,
+            "index_guidance": None,
+            "index_context": IndexContext(
+                as_of=b.as_of, main_snapshot_id=b.input_snapshot_id, intraday=context
+            ),
+        }
+    )
+    output = StringIO()
+    render_brief_summary(
+        brief, is_index=True, automatic=True, console=Console(file=output, width=260)
+    )
+    assert "盘中主选" in output.getvalue()
+    assert "偏" in output.getvalue().split("盘中主选")[1].splitlines()[0]
+    assert (
+        "搜索" in output.getvalue().split("盘中主选")[1].splitlines()[0]
+        or "本次未报截断" in output.getvalue()
+    )
+
+
+def test_detailed_terminal_retains_offscreen_witness_and_watch_history(known_brief, capsys):
+    from elliottwaver.cli.console_render import render_brief
+    from elliottwaver.schemas.index_plan import RankedCountWitness
+
+    run = known_brief
+    old = run.brief.index_decision
+    w = old.watches[0].model_copy(update={"checked_snapshot": run.brief.input_snapshot_id})
+    witness = RankedCountWitness(
+        scenario_id="offscreen",
+        rank=4,
+        direction="UNKNOWN",
+        score=80,
+        coverage=0.8,
+        raw_pivot_ids=("hidden-witness-bar",),
+    )
+    brief = run.brief.model_copy(
+        update={
+            "index_decision": old.model_copy(
+                update={
+                    "competition": old.competition.model_copy(update={"unresolved": witness}),
+                    "watches": (w,),
+                }
+            ),
+            "cards": run.brief.cards[:1],
+        }
+    )
+    render_brief(brief, run.result)
+    reading = capsys.readouterr().out
+    assert "第 4 名" in reading and "hidden-witness-bar" in reading
+    assert "上次的观察" in reading and "仍在等待" in reading

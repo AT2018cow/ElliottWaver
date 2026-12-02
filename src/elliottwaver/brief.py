@@ -10,7 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from elliottwaver.brief_grouping import grouping_followups
-from elliottwaver.brief_reading import make_reading
+from elliottwaver.brief_reading import make_reading, observation_references
 from elliottwaver.data.adjustment import adjust_from_issuance, provider_price_scale
 from elliottwaver.data.calendar import load_calendar
 from elliottwaver.data.periods import (
@@ -36,7 +36,14 @@ from elliottwaver.engine.structure_identity import (
     classical_roles,
     classical_root_subtype,
     compare_plan_structure,
+    distinct_structure_ranks,
     plan_structure_evidence,
+)
+from elliottwaver.engine.structure_identity import (
+    count_key as _count_key,
+)
+from elliottwaver.engine.structure_identity import (
+    structure_key as _structure_key,
 )
 from elliottwaver.engine.target_confluence import attach_period_target_confluence
 from elliottwaver.engine.timeframe_link import link_timeframes
@@ -49,7 +56,12 @@ from elliottwaver.evaluation.outcomes import (
     target_hit,
 )
 from elliottwaver.forecast import forecasts_for_brief
-from elliottwaver.index_guidance import build_index_guidance, reconcile_index_guidance
+from elliottwaver.index_guidance import (
+    build_index_guidance,
+    compare_qualified_counts,
+    reconcile_index_guidance,
+)
+from elliottwaver.index_observations import issue_decision, reconcile_watches
 from elliottwaver.outlook import build_outlook
 from elliottwaver.schemas.brief import (
     Brief,
@@ -62,6 +74,7 @@ from elliottwaver.schemas.brief import (
     BriefReading,
     BriefWindow,
     BriefWindowComparison,
+    DecisionCount,
     GroupingAlternative,
     GroupingFollowup,
     GroupingReading,
@@ -88,53 +101,7 @@ class BriefRun:
     alternate_prepared: MarketDataBundle | None = None
     qualified: tuple[WaveScenario, ...] = ()
     ranked_before_display: tuple[WaveScenario, ...] = ()
-
-
-def _count_key(
-    scenario: WaveScenario, prepared: MarketDataBundle, symbol: str, timeframe: str
-) -> str:
-    endpoints = []
-    for wave in scenario.completed_waves:
-        index = wave.pivot.index
-        raw_id = (
-            prepared.raw_bars[index].bar_id
-            if 0 <= index < len(prepared.raw_bars)
-            else wave.pivot.extreme_bar_id
-        )
-        endpoints.append((wave.label, wave.pivot.kind, raw_id))
-    identity = [
-        symbol,
-        timeframe,
-        scenario.pattern_type,
-        scenario.stage,
-        scenario.pattern_direction,
-        endpoints,
-    ]
-    classical = scenario.structure is not None and (
-        scenario.structure.version == "classical_structure_v1"
-    )
-    if classical:
-        identity.append("classical_structure_v1")
-    elif scenario.variant is not None:
-        identity.append(scenario.variant)
-    return digest(identity)[:24]
-
-
-def _structure_key(
-    scenario: WaveScenario, prepared: MarketDataBundle, symbol: str, timeframe: str
-) -> str:
-    base = _count_key(scenario, prepared, symbol, timeframe)
-    if scenario.structure is None or scenario.structure.version != "classical_structure_v1":
-        return base
-    return digest(
-        [
-            base,
-            scenario.variant,
-            classical_root_subtype(scenario.structure),
-            sorted(classical_partition(scenario.structure).items()),
-            sorted(classical_roles(scenario.parent_options)),
-        ]
-    )[:24]
+    prior_pool_config_hashes: frozenset[str] = frozenset()
 
 
 def _difference(primary: WaveScenario, alternate: WaveScenario) -> str:
@@ -216,48 +183,79 @@ def _card(
 def _select_cards(result: AnalysisResult, prepared: MarketDataBundle) -> tuple[BriefCard, ...]:
     if not result.scenarios:
         return ()
-    symbol = result.instrument.canonical_symbol
-    timeframe = result.timeframe
     primary = result.scenarios[0]
     classical = (
         primary.structure is not None and primary.structure.version == "classical_structure_v1"
     )
-    primary_key = _structure_key(primary, prepared, symbol, timeframe)
-    cards = [
-        _card(
-            primary,
-            rank=1,
-            role="PRIMARY",
-            difference="主选",
-            structure_key=primary_key,
-            count_key=_count_key(primary, prepared, symbol, timeframe)
-            if primary.structure and primary.structure.version == "classical_structure_v1"
-            else None,
-        )
-    ]
-    seen = {primary_key}
-    for rank, scenario in enumerate(result.scenarios[1:], 2):
-        if len(cards) >= 3:
-            break
-        if not classical and scenario.degree != primary.degree:
-            continue
-        key = _structure_key(scenario, prepared, symbol, timeframe)
-        if key in seen:
-            continue
-        seen.add(key)
+    selected = distinct_structure_ranks(result.scenarios, prepared, same_degree=not classical)
+    cards = []
+    for rank, key in selected.items():
+        scenario = result.scenarios[rank - 1]
         cards.append(
             _card(
                 scenario,
                 rank=rank,
-                role="ALTERNATE",
-                difference=_difference(primary, scenario),
+                role="PRIMARY" if rank == 1 else "ALTERNATE",
+                difference="主选" if rank == 1 else _difference(primary, scenario),
                 structure_key=key,
-                count_key=_count_key(scenario, prepared, symbol, timeframe)
+                count_key=_count_key(
+                    scenario, prepared, result.instrument.canonical_symbol, result.timeframe
+                )
                 if scenario.structure and scenario.structure.version == "classical_structure_v1"
                 else None,
             )
         )
     return tuple(cards)
+
+
+def _decision_counts(request, context, prepared, source, brief, buffer, competition):
+    pool = context.qualified
+    ranks = distinct_structure_ranks(pool, prepared)
+    for witness in (competition.opposing, competition.unresolved):
+        if witness and witness.rank not in ranks:
+            row = pool[witness.rank - 1]
+            ranks[witness.rank] = _structure_key(row, prepared, brief.symbol, brief.timeframe)
+    cards = []
+    for rank in sorted(ranks):
+        row = pool[rank - 1]
+        cards.append(
+            _card(
+                row,
+                rank=rank,
+                role="PRIMARY" if rank == 1 else "ALTERNATE",
+                difference="主选" if rank == 1 else _difference(pool[0], row),
+                structure_key=ranks[rank],
+            )
+        )
+    refs = (
+        observation_references(
+            request, context.result, prepared, source, buffer, tuple(cards), context.projections
+        )
+        if brief.reading.market.state == "CHECKED"
+        else ()
+    )
+    return tuple(
+        DecisionCount(
+            scenario_id=c.scenario_id,
+            structure_key=c.structure_key,
+            rank=c.original_rank,
+            pattern=c.pattern_type,
+            stage=c.stage,
+            direction=c.next_leg_bias,
+            proof=c.structure.status if c.structure else None,
+            root_witnesses=tuple(
+                (point.bar_id, point.raw_confirmation_bar_id)
+                for node in c.structure.nodes
+                if node.node_id == c.structure.root_id
+                for point in node.points
+                if point.pivot.state in {"CONFIRMED", "SEED"}
+            )
+            if c.structure
+            else (),
+            references=tuple(r for r in refs if r.scenario_id == c.scenario_id),
+        )
+        for c in cards
+    )
 
 
 def _grouping_alternatives(
@@ -266,7 +264,14 @@ def _grouping_alternatives(
     qualified: tuple[WaveScenario, ...],
 ) -> tuple[GroupingAlternative, ...]:
     """Join exact extremes, not prices that happen to be equal on different bars."""
-    ranks = {item.scenario_id: i for i, item in enumerate(result.scenarios, 1)}
+    # A previously issued grouping can decide whether today's primary was an
+    # existing alternate. Keep that history independent of the reader's display limit.
+    motive_candidates = (
+        qualified[:20]
+        if prepared.instrument.asset_type == "INDEX" and result.timeframe == "1d"
+        else result.scenarios
+    )
+    ranks = {item.scenario_id: i for i, item in enumerate(motive_candidates, 1)}
 
     def usable(item: WaveScenario) -> bool:
         return bool(
@@ -287,7 +292,7 @@ def _grouping_alternatives(
         )
 
     tips = {}
-    for item in result.scenarios:
+    for item in motive_candidates:
         if (
             item.pattern_type == "IMPULSE"
             and item.stage in {"W3_DEVELOPING", "W5_DEVELOPING"}
@@ -1114,11 +1119,27 @@ def build_brief(
         if result.timeframe in {"1d", "1w"}
         else (),
     )
-    if (
-        settings.index_guidance.enabled
-        and prepared.instrument.asset_type == "INDEX"
-        and brief.timeframe == "1d"
-    ):
+    daily_index = prepared.instrument.asset_type == "INDEX" and brief.timeframe == "1d"
+    competition = (
+        compare_qualified_counts(context.qualified, prepared, settings.index_guidance)
+        if daily_index
+        else None
+    )
+    if daily_index and with_reading:
+        counts = _decision_counts(
+            request, context, prepared, analysis_source, brief, buffer, competition
+        )
+        decision = issue_decision(
+            brief,
+            prepared,
+            settings.index_guidance,
+            competition,
+            counts,
+            settings.index_guidance_policy_hash,
+            buffer,
+        )
+        brief = brief.model_copy(update={"index_decision": decision})
+    if settings.index_guidance.enabled and daily_index:
         projection = context.projections.get(cards[0].scenario_id) if cards else None
         guidance = build_index_guidance(
             brief,
@@ -1126,6 +1147,7 @@ def build_brief(
             context.qualified,
             indicators.atr,
             settings.index_guidance,
+            competition=competition,
             projected_zones=projection.zones if projection is not None else None,
             daily_buffer_minutes=buffer,
         )
@@ -1143,6 +1165,11 @@ def build_brief(
         alternate_prepared=alternate_prepared,
         qualified=context.qualified,
         ranked_before_display=context.ranked_before_display,
+        prior_pool_config_hashes=frozenset(
+            settings.computation_hash_at_display_limit(k) for k in range(1, 21)
+        )
+        if daily_index and classical
+        else frozenset(),
     )
 
 
@@ -1277,7 +1304,8 @@ class DecisionComparison:
 def _past_alternate(
     previous: Brief, current: BriefCard, followups: tuple[GroupingFollowup, ...]
 ) -> tuple[str, str] | None:
-    for card in previous.cards[1:]:
+    decision_counts = previous.index_decision.counts[1:] if previous.index_decision else ()
+    for card in (*decision_counts, *previous.cards[1:]):
         if card.structure_key == current.structure_key:
             return "CARD", card.scenario_id
     continuing = {item.scenario_id for item in followups if item.status in {"NO_HIT", "OBSERVED"}}
@@ -2070,6 +2098,7 @@ def attach_previous(
             "previous": True,
             "generated_at": True,
             "index_guidance": True,
+            "index_decision": True,
             "index_context": True,
             "schema_version": True,
             "reading": True,
@@ -2079,6 +2108,7 @@ def attach_previous(
         }
         if (
             previous.index_guidance.policy_hash == current.index_guidance.policy_hash
+            and previous.index_guidance.competition == current.index_guidance.competition
             and previous.index_guidance.sizing == current.index_guidance.sizing
             and previous.index_guidance.tool_status == current.index_guidance.tool_status
             and previous.model_dump(exclude=excluded) == current.model_dump(exclude=excluded)
@@ -2108,21 +2138,22 @@ def attach_previous(
         update={
             "previous": previous_info,
             "index_guidance": reconcile_index_guidance(
-                run.brief, previous, run.prepared, comparison
+                run.brief,
+                previous,
+                run.prepared,
+                comparison,
+                prior_config_hashes=run.prior_pool_config_hashes,
+            ),
+            "index_decision": reconcile_watches(
+                run.brief,
+                previous,
+                run.prepared,
+                previous_visible_at,
+                input_change=comparison.input_change,
+                data_revision=comparison.data_revision,
             ),
         }
     )
     brief_digest = digest(brief.model_dump(mode="json", exclude={"brief_digest", "generated_at"}))
     brief = brief.model_copy(update={"brief_digest": brief_digest})
-    return BriefRun(
-        brief=brief,
-        result=run.result,
-        prepared=run.prepared,
-        source=run.source,
-        weekly_result=run.weekly_result,
-        weekly_prepared=run.weekly_prepared,
-        alternate_result=run.alternate_result,
-        alternate_prepared=run.alternate_prepared,
-        qualified=run.qualified,
-        ranked_before_display=run.ranked_before_display,
-    )
+    return replace(run, brief=brief)

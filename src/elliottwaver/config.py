@@ -1,6 +1,7 @@
 """Validated configuration; credentials never enter the analysis fingerprint."""
 
 import os
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
@@ -149,7 +150,7 @@ class IndexGuidanceConfig(Section):
     def policy_hash(self) -> str:
         return self.policy_hash_for(DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES)
 
-    def policy_hash_for(self, daily_buffer_minutes: int) -> str:
+    def policy_hash_for(self, daily_buffer_minutes: int, *, previous_pool: bool = False) -> str:
         fields = {
             "short_sessions",
             "swing_sessions",
@@ -162,7 +163,17 @@ class IndexGuidanceConfig(Section):
             "near_tie_min_coverage",
         }
         return digest(
-            ["single-index-daily-v2", self.model_dump(include=fields), daily_buffer_minutes]
+            [
+                "single-index-daily-v2" if previous_pool else "single-index-daily-pool-v3",
+                self.model_dump(include=fields),
+                daily_buffer_minutes,
+            ]
+        )
+
+    def competing_score(self, primary: float, candidate: float, coverage: float) -> bool:
+        return coverage >= self.near_tie_min_coverage and (
+            abs(Decimal(str(primary)) - Decimal(str(candidate)))
+            <= Decimal(str(self.near_tie_score))
         )
 
 
@@ -200,7 +211,16 @@ class Settings(BaseSettings):
 
     @property
     def computation_hash(self) -> str:
-        analysis = self.analysis.model_dump()
+        top_k = (
+            AnalysisConfig.model_fields["top_k"].default
+            if self.analysis.engine_profile == "classical_v1"
+            else self.analysis.top_k
+        )
+        return self.computation_hash_at_display_limit(top_k)
+
+    def computation_hash_at_display_limit(self, top_k: int) -> str:
+        """Reconstruct a pre-pool archive identity using the same analytical settings."""
+        analysis = {**self.analysis.model_dump(), "top_k": top_k}
         search = self.search.model_dump()
         if self.search.classical_retention_policy == "first_seen":
             search.pop("classical_retention_policy")  # Keep existing archives comparable.

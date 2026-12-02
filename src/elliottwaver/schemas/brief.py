@@ -7,9 +7,9 @@ from pydantic import AwareDatetime, Field, model_validator
 
 from elliottwaver.schemas.classical_guidance import ClassicalGuidance
 from elliottwaver.schemas.index_context import IndexContext
-from elliottwaver.schemas.index_plan import IndexGuidance, PlanStructureEvidence
+from elliottwaver.schemas.index_plan import IndexCompetition, IndexGuidance, PlanStructureEvidence
 from elliottwaver.schemas.market import Contract, DailyFallbackAudit
-from elliottwaver.schemas.outlook import BriefOutlook
+from elliottwaver.schemas.outlook import BriefOutlook, OutlookPeriod
 from elliottwaver.schemas.wave import (
     Degree,
     DegreeEstimate,
@@ -37,6 +37,7 @@ from elliottwaver.schemas.wave import (
     wave_multiple_scope,
 )
 from elliottwaver.timeframes import Timeframe
+from elliottwaver.util import digest
 
 
 class BriefAnchor(Contract):
@@ -169,6 +170,205 @@ class ObservationReference(Contract):
     def advancing_condition(self):
         if self.advances_stage and self.condition.kind != "CONFIRMATION":
             raise ValueError("a static advance must cite a confirmation condition")
+        return self
+
+    def implies(self, other: "ObservationReference") -> bool:
+        a, b = self.condition, other.condition
+        if (self.timeframe, self.snapshot_id, a.coordinate_id, a.side, a.op[0]) != (
+            other.timeframe,
+            other.snapshot_id,
+            b.coordinate_id,
+            b.side,
+            b.op[0],
+        ):
+            return False
+        if a.price == b.price:
+            return a.op == b.op or len(a.op) == 1
+        return a.price > b.price if a.op.startswith(">") else a.price < b.price
+
+
+class DecisionCount(Contract):
+    scenario_id: str
+    structure_key: str
+    rank: int = Field(ge=1)
+    pattern: Pattern
+    stage: str
+    direction: Literal["UP", "DOWN", "UNKNOWN"]
+    proof: StructureStatus | None
+    root_witnesses: tuple[tuple[str, str | None], ...] = ()
+    references: tuple[ObservationReference, ...] = ()
+
+    @model_validator(mode="after")
+    def owned_references(self):
+        if any(r.scenario_id != self.scenario_id or r.timeframe != "1d" for r in self.references):
+            raise ValueError("observation belongs to a different count or timeframe")
+        return self
+
+    @property
+    def continuity_key(self) -> str:
+        # Routine refreshes can change the coordinate and re-stamp witness receipts.
+        # Re-observing the same still-active terms keeps the original clock.
+        # A changed price, operator, role, or confirmed witness starts a different watch.
+        return digest(
+            [
+                self.structure_key,
+                self.direction,
+                self.root_witnesses,
+                [
+                    (
+                        r.condition.kind,
+                        r.condition.side,
+                        r.condition.op,
+                        r.condition.price,
+                        r.advances_stage,
+                        r.extreme_raw_bar_id,
+                        r.confirmation_raw_bar_id,
+                    )
+                    for r in self.references
+                ],
+            ]
+        )
+
+
+class WatchTerms(Contract):
+    symbol: str
+    feed: str
+    adjustment: str
+    mode: Literal["LIVE", "FROZEN_DATA_REPLAY", "POINT_IN_TIME_REPLAY"]
+    retrospective: bool
+    policy_hash: str
+    origin_session: date
+    origin_snapshot: str
+    signal_raw_bar_id: str
+    issued_at: AwareDatetime
+    count: DecisionCount
+    short_sessions: int = Field(ge=1)
+    periods: tuple[OutlookPeriod, ...] = Field(min_length=1)
+    daily_buffer_minutes: int | None = Field(
+        ge=15, le=120, default=None, exclude_if=lambda v: v is None
+    )
+
+    @model_validator(mode="after")
+    def frozen_window(self):
+        if (
+            not self.count.references
+            or self.short_sessions > len(self.periods)
+            or self.periods[0].start_at < self.issued_at
+            or self.periods[0].end_session <= self.origin_session
+            or any(p.sessions != (p.end_session,) for p in self.periods)
+            or any(
+                a.end_at >= b.start_at for a, b in zip(self.periods, self.periods[1:], strict=False)
+            )
+            or any(
+                r.known_at > self.issued_at or r.condition.active_from > self.issued_at
+                for r in self.count.references
+            )
+        ):
+            raise ValueError("hypothesis requires witnessed conditions and full future sessions")
+        return self
+
+
+class WatchTouch(Contract):
+    reference_index: int = Field(ge=0)
+    session: date
+    raw_bar_id: str
+    observable_at: AwareDatetime
+
+
+WatchState = Literal[
+    "WAITING",
+    "TOUCHED",
+    "EXPIRED",
+    "AMBIGUOUS",
+    "INCOMPLETE",
+    "REVISED",
+    "NOT_COMPARABLE",
+    "POLICY_CHANGED",
+]
+
+
+class HypothesisWatch(Contract):
+    watch_id: str
+    terms: WatchTerms
+    state: WatchState = "WAITING"
+    short_state: WatchState = "WAITING"
+    touches: tuple[WatchTouch, ...] = ()
+    checked_through: date | None = None
+    checked_snapshot: str | None = None
+    origin_readable_at: AwareDatetime | None = None
+    first_gap_reason: (
+        Literal["SESSION_MISSING", "RECEIPT_NOT_AVAILABLE", "UNVERIFIED_BAR"] | None
+    ) = Field(None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def bound_evidence(self):
+        ends = {period.end_session: period.end_at for period in self.terms.periods}
+        if self.watch_id != digest(self.terms) or any(
+            h.reference_index >= len(self.terms.count.references)
+            or h.session not in ends
+            or h.observable_at < ends[h.session]
+            for h in self.touches
+        ):
+            raise ValueError("observation identity or hit outside its issuing terms")
+        if self.state in {"TOUCHED", "AMBIGUOUS"} and not self.touches:
+            raise ValueError("an observed change requires a source bar")
+        return self
+
+
+class DecisionEvent(Contract):
+    owner: str
+    reference_index: int = Field(ge=0)
+    # Each pair names the count and its own witnessed condition implied by this event.
+    implications: tuple[tuple[str, int], ...]
+
+
+class IndexDecision(Contract):
+    policy_hash: str
+    version: Literal["1.0"] = "1.0"
+    competition: IndexCompetition
+    counts: tuple[DecisionCount, ...]
+    short_sessions: int = Field(ge=1)
+    swing_sessions: int = Field(ge=1)
+    periods: tuple[OutlookPeriod, ...]
+    events: tuple[DecisionEvent, ...] = ()
+    watches: tuple[HypothesisWatch, ...] = ()
+
+    @model_validator(mode="after")
+    def complete_window(self):
+        if self.short_sessions > self.swing_sessions or (
+            self.periods and len(self.periods) != self.swing_sessions
+        ):
+            raise ValueError("decision horizons do not match their frozen sessions")
+        if len({w.watch_id for w in self.watches}) != len(self.watches):
+            raise ValueError("duplicate observation in history")
+        by_rank = {c.rank: c for c in self.counts}
+        refs = {c.scenario_id: c.references for c in self.counts}
+        if len(refs) != len(self.counts) or len(by_rank) != len(self.counts):
+            raise ValueError("duplicate decision rank or candidate")
+        for item in (
+            self.competition.primary,
+            self.competition.opposing,
+            self.competition.unresolved,
+        ):
+            if item and (
+                item.rank not in by_rank
+                or (by_rank[item.rank].scenario_id, by_rank[item.rank].direction)
+                != (item.scenario_id, item.direction)
+            ):
+                raise ValueError("decision count does not match its ranked witness")
+        anchors = {
+            (owner, i): ref
+            for owner, conditions in refs.items()
+            for i, ref in enumerate(conditions)
+        }
+        emitted = [(e.owner, e.reference_index) for e in self.events]
+        if len(emitted) != len(anchors) or set(emitted) != set(anchors):
+            raise ValueError("each frozen reference requires one observation event")
+        for event in self.events:
+            trigger = anchors[event.owner, event.reference_index]
+            implied = tuple(key for key, other in anchors.items() if trigger.implies(other))
+            if event.implications != implied:
+                raise ValueError("observation consequences do not follow the frozen inequalities")
         return self
 
 
@@ -456,9 +656,37 @@ class Brief(Contract):
     outlook: BriefOutlook | None = Field(None, exclude_if=lambda value: value is None)
     index_context: IndexContext | None = Field(None, exclude_if=lambda value: value is None)
     index_guidance: IndexGuidance | None = Field(None, exclude_if=lambda value: value is None)
+    index_decision: IndexDecision | None = Field(None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def scoped_reading(self):
+        if decision := self.index_decision:
+            if not self.reading or self.timeframe != "1d":
+                raise ValueError("index decision requires a daily evidence reading")
+            if any(
+                r.snapshot_id != self.input_snapshot_id
+                or r.price_coordinate_id != self.price_coordinate_id
+                or r.condition.coordinate_id != r.price_coordinate_id
+                or not r.known_at <= r.condition.active_from <= (self.evidence_as_of or self.as_of)
+                or self.reading.market.state != "CHECKED"
+                for c in decision.counts
+                for r in c.references
+            ):
+                raise ValueError("index count conditions outside the decision evidence")
+            if any(
+                (w.terms.symbol, w.terms.mode, w.terms.retrospective)
+                != (self.symbol, self.mode, self.retrospective)
+                for w in decision.watches
+            ):
+                raise ValueError("hypothesis belongs to another symbol or lineage")
+            if any(
+                h.observable_at > (self.evidence_as_of or self.as_of)
+                for watch in decision.watches
+                for h in watch.touches
+            ):
+                raise ValueError("observation touch lies beyond the evidence cutoff")
+            if self.index_guidance and self.index_guidance.competition != decision.competition:
+                raise ValueError("formal and observational readings use different pools")
         if self.reading is None:
             return self
         cutoff = self.evidence_as_of or self.as_of

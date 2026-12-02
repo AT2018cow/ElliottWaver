@@ -1,5 +1,6 @@
 """Local setup and defaults for the single-index CLI."""
 
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -29,6 +30,7 @@ INDEX_NAMES = {
     "000016.SH": "上证50",
     "000300.SH": "沪深300",
     "000688.SH": "科创50",
+    "000698.SH": "科创100",
     "000905.SH": "中证500",
     "000852.SH": "中证1000",
     "399001.SZ": "深证成指",
@@ -41,7 +43,7 @@ INDEX_NAMES = {
     "VIX": "标普500波动率指数",
 }
 DAILY_HELP = (
-    "直接输入代码即可分析，例如 elliottwaver 000688.SH。\n"
+    "输入指数简称或代码，例如 elliottwaver 科创50、elliottwaver 000688.SH。\n"
     "自动查看日线，交易中加入可用的盘中判断，并提示与上次的变化。"
 )
 INDEX_FEEDS = {
@@ -62,7 +64,21 @@ def daily_instrument(
     selected = symbol if symbol is not None else default_index
     if selected is None:
         raise InputError("请先运行 elliottwaver init 000688.SH，或在命令后指定指数代码。")
-    instrument = route_symbol(selected)
+    text = "".join(selected.split())
+    names = {name: code for code, name in INDEX_NAMES.items()}
+    names.update({"上证综指": "000001.SH", "沪指": "000001.SH", "纳指100": "NDX", "道指": "DJI"})
+    code = names.get(text, text)
+    if len(code) == 6 and code.isascii() and code.isdigit() and code.startswith("000"):
+        sh, sz = f"{code}.SH", f"{code}.SZ"
+        choices = f"{INDEX_NAMES.get(sh, '沪市指数')}（上海 {sh}）、深市股票（深圳 {sz}）"
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise InputError(f"请用完整代码选择标的 · {choices}")
+        print(f"请选择标的 · {choices}")
+        selected_code = input(f"输入 1 选择 {sh}，输入 2 选择 {sz}：").strip()
+        if selected_code not in {"1", "2"}:
+            raise InputError(f"请用完整代码选择标的 · {choices}")
+        code = sh if selected_code == "1" else sz
+    instrument = route_symbol(code)
     if (index_only or symbol is None) and instrument.asset_type != "INDEX":
         raise InputError(
             f"{instrument.canonical_symbol} 不是已支持的指数。沪市指数请带 .SH，例如 000688.SH。"
@@ -151,4 +167,4 @@ def init_index(symbol: str, *, config: str | Path | None = None, yes: bool = Fal
         atomic_write(LOCAL_CONFIG, yaml.safe_dump(values, allow_unicode=True, sort_keys=False))
     except OSError as exc:
         raise InputError(f"无法保存 {LOCAL_CONFIG} · {exc}") from exc
-    print("已保存。接下来可运行 elliottwaver brief、intraday 或 history。")
+    print("已保存。下次直接运行 elliottwaver 查看这个指数。")

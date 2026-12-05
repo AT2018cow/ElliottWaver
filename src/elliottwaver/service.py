@@ -8,6 +8,7 @@ from elliottwaver import CLASSICAL_RULES_ID, ENGINE_VERSION
 from elliottwaver.config import CLASSICAL_STRATIFIED_ID, Settings
 from elliottwaver.data.adjustment import adjust_to_basis, factor_price_digest
 from elliottwaver.data.alpaca_provider import INTRADAY_PARSER_VERSION
+from elliottwaver.data.calendar import anchor_session_date
 from elliottwaver.data.periods import as_weekly, available_pairs, background_bundle, bar_available
 from elliottwaver.data.quality import missing_intervals, proof_gap_times
 from elliottwaver.data.resample import weekly_bars
@@ -216,17 +217,25 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
         raise InputError(
             f"Snapshot timeframe {bundle.timeframe} does not match {request.timeframe}"
         )
-    instrument = route_symbol(request.symbol)
+    instrument = (
+        bundle.instrument
+        if bundle.instrument.continuous_calendar is not None
+        and request.symbol.strip().upper() == bundle.instrument.canonical_symbol
+        else route_symbol(request.symbol)
+    )
     if (
         instrument.canonical_symbol != bundle.instrument.canonical_symbol
         or instrument.market != bundle.instrument.market
     ):
         raise InputError("Snapshot security identity does not match the requested symbol")
+    anchor_session_date(request, bundle.instrument)
     if request.feed and request.feed != bundle.provenance.feed:
         raise InputError("Requested feed does not match the frozen snapshot feed")
     if request.mode == "POINT_IN_TIME_REPLAY":
         raise InputError("PIT replay is not certified; use explicitly labeled FROZEN_DATA_REPLAY")
     provenance = bundle.provenance
+    if request.mode == "LIVE" and provenance.frozen_source:
+        raise InputError("Continuous historical files require FROZEN_DATA_REPLAY")
     tushare_factors = provenance.provider == "tushare" and provenance.adjustment == "basis_date_qfq"
     observed_by = request.evidence_as_of
     if request.mode == "LIVE" and (version := _provider_receipt_version(bundle)) is not None:
@@ -235,6 +244,8 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
             and (not bundle.factors or any(p.known_at is None for p in bundle.factors))
         ):
             raise DataError("SOURCE_RECEIPT_UNVERIFIED: refresh the source before LIVE analysis")
+        observed_by = request.knowledge_cutoff
+    if request.mode == "LIVE" and instrument.continuous_calendar is not None:
         observed_by = request.knowledge_cutoff
     beyond_coverage = request.as_of > bundle.as_of
     if beyond_coverage and not request.allow_stale:
@@ -261,7 +272,12 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
     )
     context, raw_context = zip(*daily, strict=True) if daily else ((), ())
     if bundle.timeframe == "1w" and bundle.raw_daily_context:
-        complete = {bar.start_at for bar in weekly_bars(raw_context, bundle.sessions)}
+        complete = {
+            bar.start_at
+            for bar in weekly_bars(
+                raw_context, bundle.sessions, week_start=bundle.instrument.week_start
+            )
+        }
         pairs = tuple((bar, original) for bar, original in pairs if bar.start_at in complete)
         if not pairs:
             raise DataError("No complete weeks are available")
@@ -297,10 +313,18 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
             context = adjust_to_basis(raw_context, factors, basis_date=raw[-1].session_date)
             selected = {bar.start_at for bar in raw}
             bars = tuple(
-                bar for bar in weekly_bars(context, bundle.sessions) if bar.start_at in selected
+                bar
+                for bar in weekly_bars(
+                    context, bundle.sessions, week_start=bundle.instrument.week_start
+                )
+                if bar.start_at in selected
             )
             raw = tuple(
-                bar for bar in weekly_bars(raw_context, bundle.sessions) if bar.start_at in selected
+                bar
+                for bar in weekly_bars(
+                    raw_context, bundle.sessions, week_start=bundle.instrument.week_start
+                )
+                if bar.start_at in selected
             )
         else:
             bars = adjust_to_basis(raw, factors)
@@ -364,7 +388,13 @@ class AnalysisService:
         """Freeze the evidence clock separately from the requested market window."""
         if request.mode != "LIVE" or (
             self.settings.analysis.engine_profile != "classical_v1"
-            and (bundle is None or _provider_receipt_version(bundle) is None)
+            and (
+                bundle is None
+                or (
+                    _provider_receipt_version(bundle) is None
+                    and bundle.instrument.continuous_calendar is None
+                )
+            )
         ):
             return request
         if request.evidence_as_of is not None:
@@ -383,7 +413,9 @@ class AnalysisService:
         )
 
     def analyze_bundle(self, request: AnalysisRequest, bundle: MarketDataBundle) -> AnalysisResult:
-        request = self.with_receipt_cutoff(request)
+        request = self.with_receipt_cutoff(
+            request, bundle=bundle if bundle.instrument.continuous_calendar is not None else None
+        )
         return self.analyze_prepared(request, prepare_bundle(request, bundle))
 
     def analyze_prepared(

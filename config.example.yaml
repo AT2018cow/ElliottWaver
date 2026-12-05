@@ -1,6 +1,16 @@
 schema_version: 1
+# 注册连续交易品种。复制到本地配置，删除示例行前的注释再启用。
+# continuous_instruments:
+#   BTC-USD:
+#     adapter: coinbase
+#     venue: COINBASE
+#     product: BTC-USD
+#     quote_currency: USD
+#     tick_size: 0.01
+#     volume_unit: BTC
+#     intraday_history_days: 21
 analysis:
-  # 单指数日用 CLI 使用 classical_v1。个股和显式历史回放沿用其配置。
+  # 连续品种和单指数日用 CLI 使用 classical_v1。个股和旧指数显式回放沿用其配置。
   timeframe: 1d
   top_k: 3
   history_years: 5

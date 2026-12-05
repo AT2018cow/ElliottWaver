@@ -81,6 +81,20 @@ def test_classical_volume_gates_do_not_change_the_legacy_zero_volume_score():
     assert new.status == "UNAVAILABLE" and new.value is None
 
 
+@pytest.mark.parametrize(("fourth_volume", "expected"), [(None, None), (50, 0.5)])
+def test_legacy_score_skips_only_corrections_with_missing_volume(fourth_volume, expected):
+    original, pivots = make_pivots([100, 120, 108, 145, 132, 156])
+    bars = tuple(
+        row.model_copy(update={"volume": volume})
+        for row, volume in zip(original, (100, 100, None, 100, fourth_volume, 100), strict=True)
+    )
+    candidate = Candidate(IMPULSE, pivots, pivots[-1], 1, "COMPLETE", (), (1.0,))
+    result = score(candidate, bars, calculate(bars, period=3), volume_comparable=True)
+    (volume,) = (row for row in result.evidence if row.feature == "correction_volume")
+    assert volume.value == expected
+    assert volume.status == ("UNAVAILABLE" if expected is None else "AVAILABLE")
+
+
 def test_nonfinite_evidence_fails_before_unqualified_rows_can_be_elided():
     rows, pivots = make_pivots([100, 120, 110, 148, 140, 161])
     bars = tuple(rows)

@@ -2,11 +2,10 @@
 
 import math
 from dataclasses import dataclass, replace
-from datetime import date, datetime, time, timedelta
-from zoneinfo import ZoneInfo
+from datetime import date, datetime, timedelta
 
 from elliottwaver.data.adjustment import adjust_from_issuance, adjust_to_basis
-from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.calendar import load_calendar, session_label_cutoff, week_key
 from elliottwaver.data.periods import (
     available_pairs,
     bar_available,
@@ -96,16 +95,22 @@ class OutcomeWindow:
         )
 
 
-def period_dates(sessions: tuple[date, ...], *, weekly: bool) -> tuple[date, ...]:
+def period_dates(
+    sessions: tuple[date, ...], *, weekly: bool, week_start: int = 0
+) -> tuple[date, ...]:
     if not weekly:
         return sessions
-    return tuple({day.isocalendar()[:2]: day for day in sessions}.values())
+    return tuple({week_key(day, week_start): day for day in sessions}.values())
 
 
 def scheduled_dates(bundle: MarketDataBundle, decision: date, horizon: int) -> tuple[date, ...]:
     weekly = bundle.timeframe == "1w"
     sessions = bundle.sessions
-    dates = tuple(day for day in period_dates(sessions, weekly=weekly) if day > decision)
+    dates = tuple(
+        day
+        for day in period_dates(sessions, weekly=weekly, week_start=bundle.instrument.week_start)
+        if day > decision
+    )
     if len(dates) < horizon and bundle.provenance.provider != "synthetic_demo":
         from elliottwaver.data.calendar import load_calendar
 
@@ -116,7 +121,13 @@ def scheduled_dates(bundle: MarketDataBundle, decision: date, horizon: int) -> t
                 decision + timedelta(days=horizon * (9 if weekly else 3)),
             )
             sessions = tuple(sorted(set(sessions) | set(calendar.dates)))
-            dates = tuple(day for day in period_dates(sessions, weekly=weekly) if day > decision)
+            dates = tuple(
+                day
+                for day in period_dates(
+                    sessions, weekly=weekly, week_start=bundle.instrument.week_start
+                )
+                if day > decision
+            )
         except DataError:
             pass
     return dates[:horizon]
@@ -149,7 +160,7 @@ def outcome_window(
             cutoff = outcome_as_of
         else:
             through = outcome_as_of
-            cutoff = datetime.combine(through, time.max, ZoneInfo(bundle.instrument.timezone))
+            cutoff = session_label_cutoff(bundle.instrument, through)
 
         def visible(analysis, original):
             pairs = available_pairs(
@@ -178,7 +189,12 @@ def outcome_window(
             context = visible(daily, raw_daily)
             daily, raw_daily = zip(*context, strict=True) if context else ((), ())
             # A weekly high/low is not observable through an incomplete set of daily bars.
-            complete = {bar.session_date for bar in weekly_bars(raw_daily, bundle.sessions)}
+            complete = {
+                bar.session_date
+                for bar in weekly_bars(
+                    raw_daily, bundle.sessions, week_start=bundle.instrument.week_start
+                )
+            }
             bars = tuple(bar for bar in bars if bar.session_date in complete)
             raw = tuple(bar for bar in raw if bar.session_date in complete)
     observed_series = raw_daily if weekly and raw_daily else bars
@@ -199,10 +215,16 @@ def outcome_window(
             adjusted = adjust_to_basis(future, factors, basis_date=decision) if future else ()
         except DataError:
             adjusted = ()
-        bars = weekly_bars(adjusted, bundle.sessions) if weekly else adjusted
+        bars = (
+            weekly_bars(adjusted, bundle.sessions, week_start=bundle.instrument.week_start)
+            if weekly
+            else adjusted
+        )
         daily = adjusted if weekly else ()
         if weekly:
-            raw_for_range = weekly_bars(future, bundle.sessions)
+            raw_for_range = weekly_bars(
+                future, bundle.sessions, week_start=bundle.instrument.week_start
+            )
 
     def relevant(series):
         by_date = {}
@@ -260,10 +282,7 @@ def outlook_window(
     if isinstance(outcome_as_of, datetime):
         receipt_cutoff = outcome_as_of
     elif outcome_as_of is not None:
-        next_day = datetime.combine(
-            outcome_as_of + timedelta(days=1), time.min, ZoneInfo(bundle.instrument.timezone)
-        )
-        receipt_cutoff = next_day - timedelta(microseconds=1)
+        receipt_cutoff = session_label_cutoff(bundle.instrument, outcome_as_of)
     cutoff = min(bundle.as_of, receipt_cutoff)
     weekly = bundle.timeframe == "1w"
     qfq = bundle.provenance.adjustment == "basis_date_qfq"
@@ -359,7 +378,7 @@ def outlook_window(
     by_date = {bar.session_date: bar for bar in eligible}
     declared_weeks: dict[tuple[int, int], list[date]] = {}
     for day in bundle.sessions:
-        declared_weeks.setdefault(day.isocalendar()[:2], []).append(day)
+        declared_weeks.setdefault(week_key(day, bundle.instrument.week_start), []).append(day)
     bars: list[Bar | None] = []
     closing: list[Bar | None] = []
     source_ids: list[str | None] = []
@@ -367,7 +386,7 @@ def outlook_window(
     mismatches = set()
     for period in selected:
         day = period.end_session
-        declared = tuple(declared_weeks.get(day.isocalendar()[:2], ()))
+        declared = tuple(declared_weeks.get(week_key(day, bundle.instrument.week_start), ()))
         if not weekly:
             declared = (day,) if day in declared else ()
         if day <= observed and declared != period.sessions:
@@ -380,7 +399,11 @@ def outlook_window(
         closing.append(close_bar)
         if weekly:
             members = tuple(by_date[day] for day in period.sessions if day in by_date)
-            aggregates = weekly_bars(members, period.sessions) if members else ()
+            aggregates = (
+                weekly_bars(members, period.sessions, week_start=bundle.instrument.week_start)
+                if members
+                else ()
+            )
             bars.append(aggregates[0] if aggregates else None)
         else:
             bars.append(close_bar)
@@ -390,6 +413,7 @@ def outlook_window(
             raw_week = weekly_bars(
                 tuple(daily_pairs[d][1] for d in period.sessions),
                 period.sessions,
+                week_start=bundle.instrument.week_start,
             )
             source_ids.append(raw_week[0].bar_id if raw_week else None)
         else:
@@ -460,9 +484,21 @@ def live_legacy_window(
     if weekly:
         grouped = {}
         for session in following:
-            week = session.date.isocalendar()[:2]
-            friday = session.date + timedelta(days=4 - session.date.weekday())
-            if week != decision.isocalendar()[:2] and friday <= calendar.verified_through:
+            week = week_key(session.date, bundle.instrument.week_start)
+            last_weekday = (
+                (bundle.instrument.week_start - 1) % 7
+                if bundle.instrument.continuous_calendar
+                else 4
+            )
+            week_end = session.date + timedelta(
+                days=(last_weekday - session.date.weekday()) % 7
+                if bundle.instrument.continuous_calendar
+                else last_weekday - session.date.weekday()
+            )
+            if (
+                week != week_key(decision, bundle.instrument.week_start)
+                and week_end <= calendar.verified_through
+            ):
                 grouped.setdefault(week, []).append(session)
         members = tuple(grouped.values())[:horizon]
     else:
@@ -528,10 +564,7 @@ def intraday_outlook_window(
     if isinstance(outcome_as_of, datetime):
         receipt_cutoff = outcome_as_of
     elif outcome_as_of is not None:
-        next_day = datetime.combine(
-            outcome_as_of + timedelta(days=1), time.min, ZoneInfo(bundle.instrument.timezone)
-        )
-        receipt_cutoff = next_day - timedelta(microseconds=1)
+        receipt_cutoff = session_label_cutoff(bundle.instrument, outcome_as_of)
     bar_cutoff = min(bundle.as_of, receipt_cutoff)
     dates = tuple(period.end_session for period in selected)
     period_sessions = tuple(period.sessions for period in selected)

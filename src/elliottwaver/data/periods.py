@@ -4,7 +4,15 @@ from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from elliottwaver.data.calendar import Session, TradingCalendar, bar_window, load_calendar
+from elliottwaver.data.calendar import (
+    Session,
+    TradingCalendar,
+    bar_window,
+    instrument_bar_window,
+    intraday_delay,
+    load_calendar,
+    week_key,
+)
 from elliottwaver.data.resample import weekly_bars
 from elliottwaver.errors import DataError
 from elliottwaver.schemas.market import Bar, Instrument, MarketDataBundle, aggregate_range_source
@@ -34,6 +42,8 @@ def daily_window(
 ) -> tuple[datetime, datetime, datetime]:
     provenance = bundle.provenance
     market = bundle.instrument.market
+    if bundle.instrument.continuous_calendar is not None:
+        return instrument_bar_window(session, bundle.instrument, buffer)
     if (
         provenance.source_timeframe in TIMEFRAMES
         and provenance.source_timeframe.endswith("m")
@@ -113,12 +123,15 @@ def sina_auction_empty(opened: datetime) -> bool:
 def intraday_windows(session: Session, duration_minutes: int, *, auction_sparse=False):
     if duration_minutes < 1:
         raise ValueError("positive interval required")
-    segments = [(session.open_at, session.close_at)]
-    if session.break_start and session.break_end:
-        segments = [(session.open_at, session.break_start), (session.break_end, session.close_at)]
-    for start, end in segments:
+    span = timedelta(minutes=duration_minutes)
+    for start, end in session.trading_segments:
+        # Keep the source's normal clock grid through a continuous-market halt.
+        # A boundary bucket can have one trading fragment on either side.
         while start < end:
-            closed = min(start + timedelta(minutes=duration_minutes), end)
+            remaining = span
+            if session.active_segments is not None:
+                remaining -= (start - session.open_at) % span
+            closed = min(start + remaining, end)
             if not (auction_sparse and duration_minutes == 1 and sina_auction_empty(start)):
                 yield start, closed
             start = closed
@@ -130,7 +143,7 @@ def target_session(
     duration = minutes(timeframe)
     eligible = []
     if duration:
-        delay = timedelta(minutes=buffer_minutes if instrument.market == "US" else 0)
+        delay = intraday_delay(instrument, buffer_minutes)
         eligible = [
             s.date
             for s in calendar.sessions
@@ -140,18 +153,18 @@ def target_session(
     elif timeframe == "1w":
         groups = {}
         for s in calendar.sessions:
-            groups.setdefault(s.date.isocalendar()[:2], []).append(s)
+            groups.setdefault(week_key(s.date, instrument.week_start), []).append(s)
         eligible = [
             group[-1].date
             for group in groups.values()
             if group[-1].date <= end
-            and bar_window(group[-1], instrument.market, buffer_minutes)[2] <= as_of
+            and instrument_bar_window(group[-1], instrument, buffer_minutes)[2] <= as_of
         ]
     else:
         eligible = [
             s.date
             for s in calendar.sessions
-            if s.date <= end and bar_window(s, instrument.market, buffer_minutes)[2] <= as_of
+            if s.date <= end and instrument_bar_window(s, instrument, buffer_minutes)[2] <= as_of
         ]
     if not eligible:
         raise DataError("No completed available bar for this timeframe")
@@ -172,7 +185,7 @@ def expected_starts(
     duration = minutes(timeframe)
     if not duration:
         return ()
-    delay = timedelta(minutes=buffer_minutes if instrument.market == "US" else 0)
+    delay = intraday_delay(instrument, buffer_minutes)
     return tuple(
         opened
         for s in calendar.sessions
@@ -199,7 +212,7 @@ def aggregate_intraday(
         raise ValueError("intraday timeframe required")
     result = []
     i = 0
-    delay = timedelta(minutes=buffer_minutes if instrument.market == "US" else 0)
+    delay = intraday_delay(instrument, buffer_minutes)
     for session in calendar.sessions:
         for opened, closed in intraday_windows(session, duration):
             if closed + delay > as_of:
@@ -253,8 +266,8 @@ def aggregate_intraday(
 def as_weekly(bundle: MarketDataBundle) -> MarketDataBundle:
     if bundle.timeframe != "1d":
         raise DataError("Weekly aggregation requires daily input")
-    bars = weekly_bars(bundle.bars, bundle.sessions)
-    raw = weekly_bars(bundle.raw_bars, bundle.sessions)
+    bars = weekly_bars(bundle.bars, bundle.sessions, week_start=bundle.instrument.week_start)
+    raw = weekly_bars(bundle.raw_bars, bundle.sessions, week_start=bundle.instrument.week_start)
     if not bars:
         raise DataError("No complete weeks are available")
     provenance = bundle.provenance.model_copy(
@@ -265,7 +278,7 @@ def as_weekly(bundle: MarketDataBundle) -> MarketDataBundle:
     )
     groups = {}
     for day in bundle.sessions:
-        groups.setdefault(day.isocalendar()[:2], []).append(day)
+        groups.setdefault(week_key(day, bundle.instrument.week_start), []).append(day)
     zone = ZoneInfo(bundle.instrument.timezone)
     start_time = bundle.bars[0].start_at.astimezone(zone).timetz()
     expected = tuple(
@@ -352,10 +365,13 @@ def resample_bundle(
             by_session.setdefault(pair[0].session_date, []).append(pair)
 
         def daily_row(group, session):
+            available = max(bar.usable_at for bar in group)
+            if bundle.instrument.continuous_calendar is not None:
+                available = max(available, instrument_bar_window(session, bundle.instrument, 0)[2])
             return Bar(
                 start_at=session.open_at,
                 end_at=session.close_at,
-                available_at=max(bar.usable_at for bar in group),
+                available_at=available,
                 observed_at=max(bar.observed_at for bar in group),
                 session_date=session.date,
                 open=group[0].open,
@@ -373,6 +389,11 @@ def resample_bundle(
             )
 
         for session in calendar.sessions:
+            if (
+                bundle.instrument.continuous_calendar is not None
+                and instrument_bar_window(session, bundle.instrument, 0)[2] > cutoff
+            ):
+                continue
             windows = tuple(
                 intraday_windows(session, source_duration, auction_sparse=auction_sparse)
             )
@@ -429,6 +450,8 @@ def background_bundle(
         return resample_bundle(bundle, target_timeframe, as_of=as_of)
     pairs = available_pairs(bundle.daily_context, bundle.raw_daily_context, as_of)
     if not pairs:
+        if bundle.instrument.continuous_calendar is not None:
+            return resample_bundle(bundle, "1d", as_of=as_of)
         raise DataError("NATIVE_DAILY_UNAVAILABLE: 截止时刻没有可用的原生日线")
     bars, raw = zip(*pairs, strict=True)
     calendar = load_calendar(bundle.instrument, bars[0].session_date, bars[-1].session_date)

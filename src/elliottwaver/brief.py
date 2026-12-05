@@ -7,12 +7,11 @@ import re
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from elliottwaver.brief_grouping import grouping_followups
 from elliottwaver.brief_reading import make_reading, observation_references
 from elliottwaver.data.adjustment import adjust_from_issuance, provider_price_scale
-from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.calendar import load_calendar, session_date_at, week_key
 from elliottwaver.data.periods import (
     as_weekly,
     available_pairs,
@@ -373,8 +372,7 @@ def _window(
     if intraday:
         start_at = min(anchor_times) if anchor_times else prepared.bars[0].start_at
         end_at = prepared.bars[-1].end_at
-        zone = ZoneInfo(prepared.instrument.timezone)
-        start = start_at.astimezone(zone).date()
+        start = session_date_at(prepared.instrument, start_at)
         end = prepared.bars[-1].session_date
         bar_count = sum(1 for bar in prepared.bars if start_at <= bar.start_at <= end_at)
     else:
@@ -736,7 +734,7 @@ def build_brief(
     request = service.with_receipt_cutoff(request)
     advanced = settings.analysis.engine_profile != "classic_v4"
     classical = settings.analysis.engine_profile == "classical_v1"
-    with_reading = classical and source.instrument.asset_type == "INDEX"
+    with_reading = classical and source.instrument.asset_type in {"INDEX", "CONTINUOUS"}
     buffer = settings.data.delayed_access_buffer_minutes
     live_evidence = classical and request.mode == "LIVE"
     proof_at = request.knowledge_cutoff if live_evidence else request.as_of
@@ -1057,6 +1055,9 @@ def build_brief(
         brief_digest="",
         source_snapshot_id=source_snapshot_id,
         symbol=result.instrument.canonical_symbol,
+        continuous_instrument_id=(
+            result.instrument.instrument_id if result.instrument.continuous_calendar else None
+        ),
         as_of=request.as_of,
         evidence_as_of=result.evidence_as_of,
         mode=request.mode,
@@ -1728,7 +1729,9 @@ def _triggered_conditions(
     ):
         return (), (), None
     weekly = current.timeframe == "1w"
-    dates = period_dates(current_source.sessions, weekly=weekly)
+    dates = period_dates(
+        current_source.sessions, weekly=weekly, week_start=current_source.instrument.week_start
+    )
     horizon = sum(previous.market_asof < day <= current.market_asof for day in dates)
     if not horizon:
         return (), (), None
@@ -1811,9 +1814,9 @@ def _triggered_conditions(
     daily_pairs = {bar.session_date: (bar, raw) for bar, raw in zip(daily, raw_daily, strict=True)}
     period_sessions: dict[date, list[date]] = {day: [] for day in window.dates}
     if weekly:
-        by_week = {day.isocalendar()[:2]: day for day in window.dates}
+        by_week = {week_key(day, future_source.instrument.week_start): day for day in window.dates}
         for day in future_source.sessions:
-            if key := by_week.get(day.isocalendar()[:2]):
+            if key := by_week.get(week_key(day, future_source.instrument.week_start)):
                 period_sessions[key].append(day)
     else:
         period_sessions = {day: [day] for day in window.dates}
@@ -1847,7 +1850,6 @@ def _triggered_conditions(
     triggered: list[LevelCondition] = []
     events: list[dict] = []
     card = previous.cards[0]
-    zone = ZoneInfo(previous_source.instrument.timezone)
     issue = None
     if any(
         condition.coordinate_id != previous.price_coordinate_id for condition in card.conditions
@@ -1859,7 +1861,7 @@ def _triggered_conditions(
             continue
         missing = False
         for index, (day, bar) in enumerate(zip(window.dates, window.bars, strict=True)):
-            if day < active.astimezone(zone).date():
+            if day < session_date_at(previous_source.instrument, active):
                 continue
             source_bar = source_bars.get(day)
             period = times[day]

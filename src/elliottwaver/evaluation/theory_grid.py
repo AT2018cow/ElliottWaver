@@ -10,7 +10,7 @@ from typing import Literal
 import yaml
 from pydantic import AwareDatetime, Field, model_validator
 
-from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.calendar import load_calendar, week_key
 from elliottwaver.data.periods import bar_available, intraday_windows
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.schemas.market import Bar, Contract, MarketDataBundle
@@ -189,9 +189,9 @@ def _daily_slots(
     sessions = tuple(d for d in bundle.sessions if d >= bundle.bars[0].session_date)
     weeks: dict[tuple[int, int], list[date]] = defaultdict(list)
     for day in bundle.sessions:
-        weeks[day.isocalendar()[:2]].append(day)
+        weeks[week_key(day, bundle.instrument.week_start)].append(day)
     for i, day in enumerate(sessions):
-        week_days = weeks[day.isocalendar()[:2]]
+        week_days = weeks[week_key(day, bundle.instrument.week_start)]
         final_day = day == week_days[-1]
         week_pairs = tuple(by_date[d] for d in week_days if d in by_date)
         complete_week = final_day and len(week_pairs) == len(week_days)

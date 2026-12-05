@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "elliottwaver"
-version = "0.9.4"
-description = "Reproducible Elliott wave analysis for A-share and US equities"
+version = "1.0.0"
+description = "Reproducible Elliott wave analysis for exchange-session and continuous markets"
 readme = "README.md"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]

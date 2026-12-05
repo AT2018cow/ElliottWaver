@@ -12,7 +12,7 @@ from elliottwaver.config import IndexGuidanceConfig, Settings
 from elliottwaver.data.calendar import load_calendar
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.data.snapshots import SnapshotStore
-from elliottwaver.errors import InputError
+from elliottwaver.errors import DataError, InputError
 from elliottwaver.evaluation.decisions import evaluate_protocol, merge_evaluations
 from elliottwaver.evaluation.index_research import _check_intraday_witness
 from elliottwaver.evaluation.outcomes import close_band, live_legacy_window
@@ -310,6 +310,13 @@ def test_legacy_and_typed_settlements_require_verifiable_price_window(tmp_path, 
     control = evaluate("full", good, expected.end_at)
     assert control[typed_id]["outcome"] == "AMBIGUOUS_SAME_BAR"
     assert control[legacy_id]["outcome"] == "INVALIDATED_FIRST"
+
+    retrospective = good.model_copy(
+        update={"provenance": good.provenance.model_copy(update={"frozen_source": True})}
+    )
+    with pytest.raises(DataError, match="SETTLEMENT_SOURCE_RETROSPECTIVE"):
+        evaluate("retrospective", retrospective, expected.end_at)
+    assert all(not row["revisions"] for row in SettlementStore(root / "retrospective").rows())
 
     without_wick = Bar.model_validate(price.model_dump() | {"range_source": "COMPONENT_EXTREMA"})
     missing = source_for((*rows[:split], without_wick))

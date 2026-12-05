@@ -5,6 +5,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime
 from itertools import accumulate
 
+from elliottwaver.data.calendar import week_key
 from elliottwaver.data.periods import bar_available
 from elliottwaver.data.quality import proof_gap_times
 from elliottwaver.engine.zigzag import is_confirmed
@@ -68,7 +69,7 @@ class DegreeEstimator:
             else ()
         )
         self.week_ids = (
-            {bar.session_date.isocalendar()[:2] for bar in bundle.bars}
+            {week_key(bar.session_date, bundle.instrument.week_start) for bar in bundle.bars}
             if bundle.timeframe == "1w" and not bundle.expected_bar_starts
             else None
         )
@@ -111,7 +112,7 @@ class DegreeEstimator:
         if self.intraday and (not grid or grid[0] > first.start_at or grid[-1] < last.start_at):
             return None
         if self.week_ids is not None and any(
-            day.isocalendar()[:2] not in self.week_ids
+            week_key(day, bundle.instrument.week_start) not in self.week_ids
             for day in bundle.sessions[level_i : level_j + 1]
         ):
             return None

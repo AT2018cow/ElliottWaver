@@ -1,11 +1,17 @@
 """Verify market coverage and the historical witnesses behind static observation levels."""
 
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import NamedTuple
-from zoneinfo import ZoneInfo
 
-from elliottwaver.data.calendar import Session, TradingCalendar, load_calendar
+from elliottwaver.data.calendar import (
+    Session,
+    TradingCalendar,
+    intraday_delay,
+    load_calendar,
+    session_date_at,
+    week_key,
+)
 from elliottwaver.data.periods import (
     bar_available,
     coherent_bar_prices,
@@ -50,10 +56,10 @@ def _reading_calendar(source: MarketDataBundle, start: date, end: date) -> Tradi
     return calendar
 
 
-def _weeks(calendar: TradingCalendar) -> dict[tuple[int, int], list[Session]]:
+def _weeks(calendar: TradingCalendar, week_start: int) -> dict[tuple[int, int], list[Session]]:
     weeks: dict[tuple[int, int], list[Session]] = {}
     for row in calendar.sessions:
-        weeks.setdefault(row.date.isocalendar()[:2], []).append(row)
+        weeks.setdefault(week_key(row.date, week_start), []).append(row)
     return weeks
 
 
@@ -81,7 +87,7 @@ def _expected_interval(
     request: AnalysisRequest, source: MarketDataBundle, prepared: MarketDataBundle, buffer: int
 ) -> _ExpectedInterval | None:
     instrument = prepared.instrument
-    through = request.end or request.as_of.astimezone(ZoneInfo(instrument.timezone)).date()
+    through = request.end or session_date_at(instrument, request.as_of)
     last = prepared.raw_bars[-1]
     duration = minutes(request.timeframe)
     calendar = _reading_calendar(source, min(last.session_date, through), through)
@@ -89,12 +95,11 @@ def _expected_interval(
         return None
     cap = request.bar_end_at or request.as_of
     sessions = calendar.sessions
-    market = instrument.market
-    delay = timedelta(minutes=buffer if market == "US" else 0)
+    delay = intraday_delay(instrument, buffer)
     if request.timeframe == "1w":
         if not sessions or sessions[-1].date <= through:
             return None  # Cannot prove that the end of the final week is present.
-        for week in reversed(_weeks(calendar).values()):
+        for week in reversed(_weeks(calendar, instrument.week_start).values()):
             last_session = week[-1]
             if last_session.date > through:
                 continue
@@ -149,7 +154,11 @@ def _observation_coverage(
     """Validate only intervals actually used as observation witnesses."""
     calendar = _reading_calendar(source, bundle.bars[0].session_date, bundle.bars[-1].session_date)
     sessions = {row.date: row for row in calendar.sessions} if calendar is not None else {}
-    weeks = _weeks(calendar) if calendar is not None and bundle.timeframe == "1w" else {}
+    weeks = (
+        _weeks(calendar, bundle.instrument.week_start)
+        if calendar is not None and bundle.timeframe == "1w"
+        else {}
+    )
     duration = minutes(bundle.timeframe)
     checked: dict[int, bool] = {}
 
@@ -172,7 +181,7 @@ def _observation_coverage(
                 if interval is not None:
                     wanted = _ExpectedInterval(interval)
             elif bundle.timeframe == "1w":
-                week = weeks.get(session.date.isocalendar()[:2])
+                week = weeks.get(week_key(session.date, bundle.instrument.week_start))
                 if week and calendar is not None and calendar.sessions[-1].date > week[-1].date:
                     wanted = _week_interval(week, bundle, buffer)
             else:

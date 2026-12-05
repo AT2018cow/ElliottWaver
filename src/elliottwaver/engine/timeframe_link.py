@@ -11,6 +11,7 @@ from math import isclose
 
 from elliottwaver.compound_grammar import compound_variants
 from elliottwaver.data.adjustment import adjust_to_basis, provider_price_scale
+from elliottwaver.data.calendar import week_key
 from elliottwaver.data.periods import bar_available, has_unverified_ranges
 from elliottwaver.data.quality import proof_gap_times
 from elliottwaver.engine.component_bounds import (
@@ -241,13 +242,14 @@ def _point_indices(
     by_week,
     schedule,
     as_of: datetime,
+    week_start: int = 0,
 ) -> tuple[int, ...]:
     if not 0 <= pivot.index < len(weekly_bars):
         return ()
     bar = weekly_bars[pivot.index]
     if bar.usable_at > as_of:
         return ()
-    key = bar.session_date.isocalendar()[:2]
+    key = week_key(bar.session_date, week_start)
     indices = by_week.get(key, ())
     if not indices or tuple(aligned_daily[i].session_date for i in indices) != tuple(schedule[key]):
         return ()
@@ -306,19 +308,20 @@ def link_timeframes(
     aligned, scale = _weekly_on_daily_basis(
         daily_bundle, weekly_bundle, as_of=as_of if classical else None, live=live
     )
+    week_start = weekly_bundle.instrument.week_start
     by_week: dict[tuple, list[int]] = defaultdict(list)
     schedule: dict[tuple, list] = defaultdict(list)
     visible_set = set()
     for index, (bar, raw) in enumerate(zip(daily_bundle.bars, daily_bundle.raw_bars, strict=True)):
         ready = bar_available(bar, raw, True) if live else bar.usable_at
         if ready <= as_of:
-            key = bar.session_date.isocalendar()[:2]
+            key = week_key(bar.session_date, week_start)
             by_week[key].append(index)
             visible_set.add(bar.session_date)
     for day in weekly_bundle.sessions:
-        schedule[day.isocalendar()[:2]].append(day)
+        schedule[week_key(day, week_start)].append(day)
     expected_weeks = tuple(sorted(schedule))
-    present_weeks = tuple(bar.session_date.isocalendar()[:2] for bar in weekly_bundle.bars)
+    present_weeks = tuple(week_key(bar.session_date, week_start) for bar in weekly_bundle.bars)
     checked_structures: dict[str, str | None] = {}
     weekly_members = (
         {
@@ -419,6 +422,7 @@ def link_timeframes(
                     by_week,
                     schedule,
                     as_of,
+                    week_start,
                 )
                 if scale is not None
                 else ()

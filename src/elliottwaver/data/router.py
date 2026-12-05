@@ -1,9 +1,53 @@
 """Syntax routing is separate from provider-verified security identity."""
 
 import re
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 from elliottwaver.errors import InputError
 from elliottwaver.schemas.market import Instrument, asset_type_for
+from elliottwaver.util import digest
+
+if TYPE_CHECKING:
+    from elliottwaver.config import ContinuousInstrumentConfig
+
+
+def configured_instrument(
+    symbol: str, registry: Mapping[str, "ContinuousInstrumentConfig"]
+) -> Instrument:
+    code = symbol.strip().upper()
+    if (spec := registry.get(code)) is None:
+        return route_symbol(symbol)
+    identity_parts = [
+        spec.adapter,
+        spec.venue,
+        spec.product,
+        spec.quote_currency,
+        spec.tick_size,
+        spec.volume_unit,
+        spec.calendar,
+        spec.source_id,
+    ]
+    if spec.uses_plugin:
+        identity_parts.append(("plugin-options-v1", spec.options))
+    identity = digest(identity_parts)
+    return Instrument(
+        instrument_id=f"CONTINUOUS:{identity}",
+        input_symbol=code,
+        canonical_symbol=code,
+        provider_symbol=spec.product,
+        market="CONTINUOUS",
+        exchange=spec.venue,
+        currency=spec.quote_currency,
+        timezone="UTC",
+        name=spec.name,
+        tick_size=spec.tick_size,
+        continuous_calendar=spec.calendar,
+    )
+
+
+def continuous_feed(adapter: str, instrument: Instrument) -> str:
+    return f"{adapter}-{instrument.instrument_id.split(':', 1)[1]}"
 
 
 def route_symbol(symbol: str) -> Instrument:

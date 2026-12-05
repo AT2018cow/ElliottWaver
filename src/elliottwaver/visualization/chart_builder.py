@@ -342,7 +342,8 @@ def svg_chart(result: AnalysisResult, bundle: MarketDataBundle, scenario_index=0
         color = "#27896e" if bar.close >= bar.open else "#c55864"
         if bar.range_source != "OHLC" or bundle.raw_bars[i].range_source != "OHLC":
             axes[0].scatter(i, bar.close, color="#777777", s=10)
-            axes[1].bar(i, bar.volume, color="#777777", width=0.7)
+            if bar.volume is not None:
+                axes[1].bar(i, bar.volume, color="#777777", width=0.7)
             continue
         axes[0].vlines(i, bar.low, bar.high, color=color, linewidth=0.8)
         axes[0].add_patch(
@@ -353,7 +354,8 @@ def svg_chart(result: AnalysisResult, bundle: MarketDataBundle, scenario_index=0
                 color=color,
             )
         )
-        axes[1].bar(i, bar.volume, color=color, width=0.7)
+        if bar.volume is not None:
+            axes[1].bar(i, bar.volume, color=color, width=0.7)
     x = list(range(first, len(bars)))
     axes[2].plot(x, indicators.dif[first:], label="DIF")
     axes[2].plot(x, indicators.dea[first:], label="DEA")
@@ -492,30 +494,22 @@ def render_html(result: AnalysisResult, bundle: MarketDataBundle, renderer="plot
         ):
             details = "".join(f"<li>{html.escape(line)}</li>" for line in multiples)
             notice += f"<details><summary>{title} · 已完结浪段比例对照</summary><ul>{details}</ul></details>\n"
-        if evidence := classical_channel_lines(
-            scenario.classical_guidance, result.instrument.canonical_symbol
-        ):
+        if evidence := classical_channel_lines(scenario.classical_guidance, result.instrument):
             details = "".join(f"<li>{html.escape(line)}</li>" for line in evidence)
             notice += (
                 f"<details><summary>{title} · 越轨观察</summary><ul>{details}</ul></details>\n"
             )
-        if thrust := triangle_thrust_lines(
-            scenario.classical_guidance, result.instrument.canonical_symbol
-        ):
+        if thrust := triangle_thrust_lines(scenario.classical_guidance, result.instrument):
             details = "".join(f"<li>{html.escape(line)}</li>" for line in thrust)
             notice += (
                 f"<details><summary>{title} · 短推观察</summary><ul>{details}</ul></details>\n"
             )
-        if timing := wave_timing_lines(
-            scenario.classical_guidance, result.instrument.canonical_symbol
-        ):
+        if timing := wave_timing_lines(scenario.classical_guidance, result.instrument):
             details = "".join(f"<li>{html.escape(line)}</li>" for line in timing)
             notice += (
                 f"<details><summary>{title} · 时间观察</summary><ul>{details}</ul></details>\n"
             )
-        if character := wave_character_lines(
-            scenario.classical_guidance, result.instrument.canonical_symbol
-        ):
+        if character := wave_character_lines(scenario.classical_guidance, result.instrument):
             details = "".join(f"<li>{html.escape(line)}</li>" for line in character)
             notice += (
                 f"<details><summary>{title} · 浪位观察</summary><ul>{details}</ul></details>\n"

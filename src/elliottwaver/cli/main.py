@@ -54,7 +54,7 @@ from elliottwaver.data.daily_readiness import (
 )
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.data.quality import missing_intervals
-from elliottwaver.data.router import route_symbol
+from elliottwaver.data.router import configured_instrument, continuous_feed
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.data.workflow import fetch_bundle
 from elliottwaver.engine.templates import TEMPLATES
@@ -69,7 +69,7 @@ from elliottwaver.evaluation.replay import replay
 from elliottwaver.forecast import ModelRegistry, load_model
 from elliottwaver.history import HistoryStore, base_lineage_key
 from elliottwaver.schemas.brief import Brief
-from elliottwaver.schemas.market import AnalysisRequest, Instrument
+from elliottwaver.schemas.market import AnalysisRequest, Instrument, MarketDataBundle
 from elliottwaver.service import AnalysisService, engine_rules_version, prepare_bundle
 from elliottwaver.settlement import SettlementStore, support_matrix
 from elliottwaver.timeframes import TIMEFRAMES, Timeframe, normalize_timeframe
@@ -136,8 +136,7 @@ def _anchor(value):
     moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
     if moment.tzinfo is None:
         raise ValueError("anchor timestamp must include a timezone")
-    moment = moment.astimezone(UTC)
-    return moment.date(), moment
+    return None, moment.astimezone(UTC)
 
 
 def _effective_daily_rules(
@@ -147,6 +146,30 @@ def _effective_daily_rules(
     if superseded:
         Console(stderr=True).print(LEGACY_INDEX_ENGINE_NOTICE, markup=False)
     return effective
+
+
+def _instrument_for_snapshot(symbol, settings, source=None):
+    code = symbol.strip().upper()
+    if source is not None and source.instrument.continuous_calendar is not None:
+        if source.instrument.canonical_symbol != code:
+            raise InputError("Snapshot instrument does not match the requested continuous symbol")
+        if code in settings.continuous_instruments:
+            current = configured_instrument(code, settings.continuous_instruments)
+            if current.instrument_id != source.instrument.instrument_id:
+                raise InputError(
+                    "Snapshot instrument differs from the currently configured continuous source"
+                )
+        return source.instrument
+    return configured_instrument(symbol, settings.continuous_instruments)
+
+
+def _fetched_request(request, bundle, explicit_cutoff):
+    if bundle.provenance.frozen_source:
+        update = {"mode": "FROZEN_DATA_REPLAY"}
+        if not explicit_cutoff:
+            update["as_of"] = bundle.bars[-1].usable_at
+        return request.model_copy(update=update)
+    return request
 
 
 def _refresh_report_entry(output: Path) -> None:
@@ -194,7 +217,9 @@ def run_analyze(
     timeframe=None,
 ):
     settings = load_settings(daily_config_path(config))
-    instrument = route_symbol(symbol)
+    store = SnapshotStore(settings.cache.directory)
+    bundle = store.load(snapshot) if snapshot else None
+    instrument = _instrument_for_snapshot(symbol, settings, bundle)
     settings = _effective_daily_rules(settings, instrument, frozen=bool(snapshot or as_of or end))
     if subwave_depth is not None and subwave_depth not in {0, 1, 2}:
         raise InputError("--subwave-depth must be 0, 1, or 2")
@@ -208,11 +233,9 @@ def run_analyze(
                 "search": settings.search.model_copy(update={"max_subwave_depth": subwave_depth})
             }
         )
-    store = SnapshotStore(settings.cache.directory)
     if offline and not snapshot:
         raise InputError("--offline requires --snapshot <snapshot-id>")
     if snapshot:
-        bundle = store.load(snapshot)
         cutoff = (
             parse_as_of(
                 as_of, instrument, datetime.now(UTC), settings.data.delayed_access_buffer_minutes
@@ -244,6 +267,7 @@ def run_analyze(
     service = AnalysisService(settings)
     if not snapshot:
         bundle = fetch_bundle(request, settings, refresh=refresh)
+        request = _fetched_request(request, bundle, as_of)
         request = service.with_receipt_cutoff(request, datetime.now(UTC), bundle=bundle)
     bundle = prepare_bundle(request, bundle)
     store.save(bundle)
@@ -318,9 +342,10 @@ def _run_brief_core(
     model_registry=None,
     timeframe="auto",
     settings: Settings | None = None,
+    snapshot_bundle: MarketDataBundle | None = None,
 ):
     if settings is None:
-        settings = load_settings(Path(config) if config else None)
+        settings = load_settings(daily_config_path(config))
     if subwave_depth is not None and subwave_depth not in {0, 1, 2}:
         raise InputError("--subwave-depth must be 0, 1, or 2")
     if subwave_depth is not None:
@@ -330,10 +355,14 @@ def _run_brief_core(
             }
         )
     store = SnapshotStore(settings.cache.directory)
-    instrument = route_symbol(symbol)
     if offline and not snapshot:
         raise InputError("--offline requires --snapshot <snapshot-id>")
-    source = store.load(snapshot) if snapshot else None
+    source = snapshot_bundle
+    if source is None and snapshot:
+        source = store.load(snapshot)
+    instrument = _instrument_for_snapshot(symbol, settings, source)
+    if instrument.continuous_calendar is not None:
+        settings = _effective_daily_rules(settings, instrument, frozen=True)
     if as_of:
         cutoff = parse_as_of(
             as_of,
@@ -370,6 +399,8 @@ def _run_brief_core(
     )
     if source is None:
         source = fetch_bundle(request, settings, refresh=refresh)
+        request = _fetched_request(request, source, as_of)
+        cutoff = request.as_of
         request = AnalysisService(settings).with_receipt_cutoff(
             request, datetime.now(UTC), bundle=source
         )
@@ -392,7 +423,9 @@ def _run_brief_core(
         symbol=source.instrument.canonical_symbol,
     )
     try:
-        if model:
+        if source.instrument.continuous_calendar is not None:
+            model_issue = "该连续品种暂无已验证的概率模型" if model else None
+        elif model:
             model_data = load_model(Path(model), operational=True)
             if not ModelRegistry._compatible(model_data, **filters):
                 model_data = None
@@ -590,7 +623,7 @@ def _show_previous_daily(
 @guarded
 def run_automatic(symbol: str, *, config: Path | None = None) -> None:
     settings = load_settings(daily_config_path(config))
-    instrument = daily_instrument(symbol, settings.default_index)
+    instrument = daily_instrument(symbol, settings.default_index, settings=settings)
     settings = with_index_feed_defaults(settings, instrument)
     settings = _effective_daily_rules(settings, instrument)
     console = Console()
@@ -645,7 +678,7 @@ def run_automatic(symbol: str, *, config: Path | None = None) -> None:
         if intraday == "AVAILABLE":
             show_period("15m")
         elif intraday == "AWAITING_BAR":
-            console.print("盘中行情待更新 · 今天首根完整 15 分钟 K 线尚未到可用时间。")
+            console.print("盘中行情待更新 · 本交易时段首根 15 分钟 K 线尚未到可用时间。")
         else:
             console.print("当前为非交易时段。")
     finally:
@@ -686,7 +719,15 @@ def run_brief(
     details=False,
 ):
     settings = load_settings(daily_config_path(config))
-    instrument = daily_instrument(symbol, settings.default_index)
+    if snapshot and symbol is not None:
+        saved = SnapshotStore(settings.cache.directory).load(snapshot)
+    else:
+        saved = None
+    instrument = (
+        _instrument_for_snapshot(symbol, settings, saved)
+        if saved is not None and saved.instrument.continuous_calendar is not None
+        else daily_instrument(symbol, settings.default_index, settings=settings)
+    )
     settings = with_index_feed_defaults(settings, instrument)
     settings = _effective_daily_rules(settings, instrument, frozen=bool(snapshot or as_of or end))
     formats = _brief_formats(format, settings)
@@ -717,6 +758,7 @@ def run_brief(
         model=model,
         model_registry=model_registry,
         timeframe=timeframe,
+        snapshot_bundle=saved,
     )
     if json_output:
         print(canonical_json(run.brief))
@@ -739,7 +781,7 @@ def run_brief(
     return output
 
 
-def _read_watchlist(path):
+def _read_watchlist(path, settings: Settings | None = None):
     entries = []
     seen = set()
     try:
@@ -751,7 +793,9 @@ def _read_watchlist(path):
         if not value or value.startswith("#"):
             continue
         try:
-            symbol = route_symbol(value).canonical_symbol
+            symbol = configured_instrument(
+                value, settings.continuous_instruments if settings else {}
+            ).canonical_symbol
         except InputError as exc:
             entries.append((value, exc))
             continue
@@ -787,7 +831,7 @@ def run_watchlist(
         raise InputError("--workers must be 1, 2, 4, or 8")
     if retry_delay < 0:
         raise InputError("--retry-delay must be non-negative")
-    entries = _read_watchlist(file)
+    entries = _read_watchlist(file, load_settings(daily_config_path(config)))
 
     def run_one(entry):
         symbol, route_error = entry
@@ -1132,7 +1176,7 @@ def run_history(
     json_output=False,
 ):
     settings = load_settings(daily_config_path(config))
-    instrument = daily_instrument(symbol, settings.default_index)
+    instrument = daily_instrument(symbol, settings.default_index, settings=settings)
     daily_history = symbol is None and mode is None
     lineage = False if daily_history else None
     mode_value = {"live": "LIVE", "frozen": "FROZEN_DATA_REPLAY"}.get(mode, mode)
@@ -1152,6 +1196,15 @@ def run_history(
         mode=mode_value,
         timeframe=timeframe_value,
         retrospective=lineage,
+        **(
+            {
+                "feed": continuous_feed(
+                    settings.continuous_instruments[canonical].adapter, instrument
+                )
+            }
+            if instrument.continuous_calendar is not None
+            else {}
+        ),
     )
     records = []
     for row in rows:
@@ -1167,7 +1220,7 @@ def run_history(
                     "last_bar_end_at": brief.last_bar_end_at.isoformat()
                     if brief.last_bar_end_at
                     else None,
-                    "last_bar_local": market_time_text(brief.last_bar_end_at, brief.symbol)
+                    "last_bar_local": market_time_text(brief.last_bar_end_at, brief)
                     if brief.last_bar_end_at
                     else None,
                     "last_bar_id": brief.last_bar_id,
@@ -1377,7 +1430,7 @@ def run_fetch(
         settings = long_term_settings(settings)
     elif large_degree:
         settings = large_degree_settings(settings)
-    instrument = route_symbol(symbol)
+    instrument = configured_instrument(symbol, settings.continuous_instruments)
     cutoff = parse_as_of(
         as_of, instrument, datetime.now(UTC), settings.data.delayed_access_buffer_minutes
     )
@@ -1391,6 +1444,11 @@ def run_fetch(
         timeframe=timeframe or settings.analysis.timeframe,
     )
     bundle = fetch_bundle(request, settings, refresh=refresh)
+    effective = _fetched_request(request, bundle, as_of)
+    if effective.as_of != request.as_of:
+        bundle = prepare_bundle(effective, bundle)
+        SnapshotStore(settings.cache.directory).save(bundle)
+    request = effective
     print(
         canonical_json(
             {
@@ -1462,8 +1520,10 @@ def run_replay(
     config=None,
     allow_gaps=False,
 ):
-    settings = load_settings(Path(config) if config else None)
+    settings = load_settings(daily_config_path(config))
     bundle = SnapshotStore(settings.cache.directory).load(snapshot)
+    if bundle.instrument.continuous_calendar is not None:
+        settings = _effective_daily_rules(settings, bundle.instrument, frozen=True)
     destination = Path(output)
     # Stream into a temporary artifact before switching the selected generation.
     import os

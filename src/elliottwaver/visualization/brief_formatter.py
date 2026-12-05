@@ -427,8 +427,8 @@ def relation_evidence(brief: Brief, *, terminal: bool = False) -> tuple[str, ...
     lines = []
     for item in brief.wave_relations:
         guidance = (
-            classical_channel_lines(item.classical_guidance, brief.symbol)
-            + triangle_thrust_lines(item.classical_guidance, brief.symbol)
+            classical_channel_lines(item.classical_guidance, brief)
+            + triangle_thrust_lines(item.classical_guidance, brief)
             + guideline_target_lines(item.classical_guidance, limit=1)
             + correction_ratio_lines(item.classical_guidance)
         )
@@ -484,8 +484,7 @@ def relation_evidence(brief: Brief, *, terminal: bool = False) -> tuple[str, ...
             f"{parent_label}{parent} · {wave} · {child_label}{child}"
             f" · {status_text(item.status)}{child_role} · {reason}"
             + (
-                " · 子结构低一级 · 可核 "
-                + market_time_text(item.relative_degree.known_at, brief.symbol)
+                " · 子结构低一级 · 可核 " + market_time_text(item.relative_degree.known_at, brief)
                 if item.relative_degree is not None
                 else ""
             )
@@ -597,7 +596,7 @@ def _other_triangle_timing(brief: Brief, result: AnalysisResult | None) -> tuple
         if scenario.scenario_id not in cards
         and (guide := scenario.classical_guidance)
         and guide.triangle_apices
-        for line in wave_timing_lines(guide, brief.symbol)
+        for line in wave_timing_lines(guide, brief)
     )
 
 
@@ -630,17 +629,17 @@ def _window_details(brief: Brief) -> tuple[str, ...]:
         lines.append(f"信号栏实际接收 {brief.last_bar_observed_at.isoformat()}")
     if window.start_at is not None and window.end_at is not None:
         lines.append(
-            f"精确范围 {market_time_text(window.start_at, brief.symbol)} 至 "
-            f"{market_time_text(window.end_at, brief.symbol)}"
+            f"精确范围 {market_time_text(window.start_at, brief)} 至 "
+            f"{market_time_text(window.end_at, brief)}"
         )
     if brief.last_bar_end_at is not None:
         available = (
-            market_time_text(brief.last_bar_available_at, brief.symbol)
+            market_time_text(brief.last_bar_available_at, brief)
             if brief.last_bar_available_at is not None
             else "未记录"
         )
         lines.append(
-            f"最后一根已完成 K 线 {market_time_text(brief.last_bar_end_at, brief.symbol)}"
+            f"最后一根已完成 K 线 {market_time_text(brief.last_bar_end_at, brief)}"
             f" · 可用 {available}"
         )
     if window.primary_pattern_start:
@@ -1155,6 +1154,7 @@ def publish_brief(
                         bar_end=run.prepared.bars[-1].end_at,
                         as_of=run.brief.as_of,
                         retrospective=run.brief.retrospective,
+                        continuous=run.brief.continuous_instrument_id is not None,
                     ),
                     "files": files,
                 }

@@ -1,8 +1,8 @@
 # ElliottWaver 中文使用手册
 
-本手册覆盖 ElliottWaver 0.9.4 及 0.9 系列日常分析。自 0.9.0 起，单指数日用入口默认采用经典规则。0.9.4 增加指数简称、日周和盘中的统一阅读入口，以及短线与波段观察的跨日复核。既有主源继续使用，备用源自动回退默认关闭。[0.9.4 安装包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.4) · [升级速览](#upgrade-from-08) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
+本手册覆盖 ElliottWaver 1.0.0 的日常分析。单指数日用入口默认采用经典规则，支持指数简称、日周和盘中的统一阅读入口，以及短线与波段观察的跨日复核。1.0.0 支持配置连续交易品种，并处理日内计划停市。 [升级到 1.0.0](#upgrade-to-100) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
-ElliottWaver 从股票和指数的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
+ElliottWaver 从股票、指数和已配置的连续交易品种的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
 
 ## 单指数快速入门
 
@@ -33,6 +33,7 @@ ElliottWaver 从股票和指数的 K 线中识别波浪候选，给出规则检�
 目录：
 
 - [单指数快速入门](#单指数快速入门)
+- [连续交易品种](#continuous-instruments)
 - [从 0.8.0 升级到 0.9 系列](#upgrade-from-08)
 - [1. 先运行起来](#1-先运行起来)
 - [2. 安装与环境检查](#2-安装与环境检查)
@@ -52,6 +53,96 @@ ElliottWaver 从股票和指数的 K 线中识别波浪候选，给出规则检�
 - [10. 配置与批量处理](#10-配置与批量处理)
 - [11. 常用参数速查](#11-常用参数速查)
 - [12. 常见问题](#12-常见问题)
+
+<a id="continuous-instruments"></a>
+
+## 连续交易品种
+
+在 `config.local.yaml` 的 `continuous_instruments` 中登记品种后，日常输入 `elliottwaver BTC-USD` 即可。正常交易期间先生成日线简报，再尝试生成 15 分钟简报。两种周期分别与同源历史比较，从 `reports/BTC-USD/index.html` 可以查看归档。用 `elliottwaver history BTC-USD` 列出本地历史，用 `elliottwaver analyze BTC-USD --timeframe 1w` 查看周线数浪。连续品种沿用经典规则、结构证据、日周或盘中背景、推进和失效条件。指数专用预案、成分股背景和已校准概率的支持范围见状态文档。 [实现与验收状态](IMPLEMENTATION_STATUS.md)
+
+### Coinbase Exchange 公共行情
+
+把以下内容合并到本地配置。`product` 写交易所给出的产品 ID，`tick_size` 写价格最小变动单位。适配器取数前会检查产品 ID、币种和价格步长。示例使用公开接口，无需 API 密钥。添加同一交易所的新产品只需要再登记一项。 [产品元数据](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-single-product) · [K 线接口](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles)
+
+```yaml
+continuous_instruments:
+  BTC-USD:
+    adapter: coinbase
+    venue: COINBASE
+    product: BTC-USD
+    quote_currency: USD
+    tick_size: 0.01
+    volume_unit: BTC
+  ETH-USD:
+    adapter: coinbase
+    venue: COINBASE
+    product: ETH-USD
+    quote_currency: USD
+    tick_size: 0.01
+    volume_unit: ETH
+```
+
+全天候品种默认以 UTC 00:00 划分日线，周线从周一开始，覆盖周末。可配置 `calendar.day_start_utc_hour`、`calendar.week_start`（周一为 0，周日为 6）、`calendar.delay_seconds` 和 `calendar.closed_dates`。整日停市用会话起始日登记。已登记停市从期望网格中排除，其他缺栏按数据缺口处理。跨午夜的日线仍使用开盘所在日期作为会话标签。带时区的 `--anchor` 按所在会话判定是否落在 `--start` 和 `--end` 之间。连续品种的日期型 `--as-of` 取该会话完成并达到名义可用的时刻，精确截止时间请带时区。历史查询中的源标识会随产品、场所、数据口径或日历配置变化。
+
+Coinbase 支持 `1m`、`5m`、`15m`、`60m` 和 UTC 原生日线，`30m`、非 UTC 午夜日线和周线由完整子栏生成。`intraday_history_days` 默认是 21 天。日线和周线回看范围使用 `analysis.history_years`，细粒度源的聚合读取受 100,000 根源栏上限约束。程序根据所请求时段内的停市边界选择源周期。实时重复扫描复用历史缓存，并补取已知缺栏和更新时间靠后的 K 线。需重新检查全部请求范围时，在 `brief`、`analyze` 或 `data fetch` 中加 `--refresh`。
+
+### 日内计划停市
+
+在品种的 `calendar` 中登记一次性停市或重复维护时段。区间包含停市起点，复市时刻进入下一交易时段。`planned_halts` 接受带时区的绝对时间。`recurring_halts` 使用 UTC 钟点与起始日的 UTC 星期编号，结束钟点比起点早时跨到次日。适用日期含首尾两日。交易所使用夏令时或调整交易时段时，可按公告分别登记适用日期段。
+
+```yaml
+calendar:
+  planned_halts:
+    - start_at: '2025-01-08T00:07:00Z'
+      end_at: '2025-01-08T00:20:00Z'
+  recurring_halts:
+    - start_utc: '22:00'
+      end_utc: '23:00'
+      weekdays: [0, 1, 2, 3, 4]
+      effective_from: '2025-01-01'
+      effective_through: '2025-02-28'
+```
+
+停市前后的 K 线保留原来的时钟网格。上例 15 分钟线的两个边界栏分别覆盖 00:00–00:07 和 00:20–00:30，必须有精确匹配的源栏或完整的更细周期源栏。停市期间自动入口显示日线，复市后等首根栏达到可用时间才运行盘中分析。应有栏仍未收到时，实时报告保留缺栏状态。聚合日线保留名义收盘时间，计入当天全部可交易子栏。
+
+### 导入任意连续品种
+
+CSV 示例自带品种代码和数据口径配置，价格必须为正数。`start_at` 使用带时区的 ISO 8601 时间，表示 K 线的起点，通过 `options.timeframe` 推算常规结束时间。停市切断的原生栏，应另填带时区的 `end_at`，并给出实际交易片段的 OHLC。成交量列可省略或留空。填写 `volume_unit` 后，有实测量的区间可参与量能分析。只提供收盘时，四个价格都填收盘价并将 `range_source` 标为 `CLOSE_ONLY`。含临时栏的文件可用 `is_final=false` 将对应行排除。
+
+```yaml
+continuous_instruments:
+  DEMO-24H:
+    adapter: csv
+    venue: EXAMPLE
+    product: EXAMPLE-PRODUCT
+    quote_currency: USD
+    tick_size: 0.01
+    source_id: example-ohlc-v1
+    options:
+      path: data/example-15m.csv
+      timeframe: 15m
+```
+
+```csv
+start_at,open,high,low,close,volume
+2025-01-04T00:00:00Z,100,102,99,101,
+2025-01-04T00:15:00Z,101,103,100,102,
+```
+
+相对路径以配置文件所在目录为准。上面两行只演示格式，实际分析需提供足够历史数据。细周期可合成较粗周期，日线文件可再合成周线。CSV 输出标记为冻结数据回放，默认按文件中最新可用的完整栏生成对应周期报告。多个数据版本需要独立历史时，使用不同的 `source_id` 或新代码。运行 `elliottwaver data fetch DEMO-24H --timeframe 1d` 保存快照，再使用 `elliottwaver replay <快照ID>` 逐栏回放。
+
+### 接入另一个行情服务
+
+实现 [`ContinuousAdapter`](../src/elliottwaver/data/continuous_adapters.py) 并通过安装包的 `elliottwaver.continuous_adapters` 入口点注册。入口点工厂接受 `instrument, spec, data`，返回声明了 `native_timeframes`、`parser_version` 和 `historical_only` 的适配器。`candles(timeframe, start, end)` 返回以 UTC 可换算时间标记的 `Candle`，查询区间是左闭右开。在线适配器需核对实际产品、排除仍可能变化的临时栏，并记录各批响应的实际收到时间。只提供回顾数据时设置 `historical_only = True`，这类数据只用于冻结回放的分析和核销。例如在数据包的 `pyproject.toml` 注册入口点，再用 `adapter: example` 登记品种。
+
+```toml
+[project.entry-points."elliottwaver.continuous_adapters"]
+example = "my_market_data.elliott:make_adapter"
+```
+
+第三方适配器必须配置非机密的 `source_id`，例如 `public-spot-v1`。`source_id` 和公开 `options` 一起区分行情、缓存和历史。认证凭证由适配器从环境读取。若环境配置或供应商权限变化会切换上游行情，应同步更新 `source_id`。
+
+交易日历、缺栏检查、完整子栏聚合、快照和分析由 EliotBot 处理。适配器提供停市边界的短栏时，在 `Candle.end_at` 写入源数据证明的结束时间。计划停市按配置维护，临时中断或未登记的交易日历变化须结合来源核对。
 
 <a id="upgrade-from-08"></a>
 
@@ -126,6 +217,10 @@ python3 -m venv .venv
 
 ### 从已有安装升级
 
+<a id="upgrade-to-100"></a>
+
+从 0.9.4 升级到 1.0.0 时，可继续使用已有的日常命令和配置文件。保留原缓存与报告目录可继续通过历史索引读回旧快照、简报和发行回执。旧发行记录仍按保存的条件和时点核对。新装第三方连续行情适配器时，按文档填写 `source_id` 并将上游选择写入公开 `options`。换源后的历史按新的行情身份记录。 [版本说明](../CHANGELOG.md#release-100) · [配置与接入](#continuous-instruments)
+
 0.6.0 起项目更名为 **ElliottWaver**：Python 包为 `elliottwaver`，CLI 命令为 `elliottwaver`，环境变量前缀为 `ELLIOTTWAVER_`，默认快照目录为 `.cache/elliottwaver/`。旧版 `eliot` 命令和 `ELIOT_` 环境变量不再保留兼容别名。
 
 已有 `.venv` 并通过源码安装时，从更新后的源码目录重新安装。
@@ -140,19 +235,19 @@ python3 -m venv .venv
 
 ### 从发布 Wheel 安装
 
-从 [GitHub Release v0.9.4](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.4) 下载 `elliottwaver-0.9.4-py3-none-any.whl` 和同名 `.sha256` 文件，放在同一目录。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。
+从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.0.0 的文件名为例，也可使用本地交付的同名验收包。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
 
 ```bash
 python3 -m venv .venv
-sha256sum -c elliottwaver-0.9.4-py3-none-any.whl.sha256
-.venv/bin/python -m pip install './elliottwaver-0.9.4-py3-none-any.whl[cn,us]'
+sha256sum -c elliottwaver-1.0.0-py3-none-any.whl.sha256
+.venv/bin/python -m pip install './elliottwaver-1.0.0-py3-none-any.whl[cn,us]'
 .venv/bin/elliottwaver --version
 .venv/bin/elliottwaver demo --symbol 600519.SH
 ```
 
 单市场安装可选择 `[cn]` 或 `[us]`。用源码包可运行 `scripts/` 中的研究、回放和验收脚本。开发和测试用 `-e '.[dev,cn,us]'`。
 
-如果之前装过同样标为 0.9.4 的本地预览 wheel，且所需依赖已安装，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-0.9.4-py3-none-any.whl` 替换预览包。已使用源码可编辑安装且已更新到发布版本的环境不必换装 wheel。
+如果之前装过同样标为 1.0.0 的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.0.0-py3-none-any.whl` 更新。
 
 ### 完全免费、无需 API Key
 

@@ -273,9 +273,9 @@ class SettlementStore:
     def register_brief(self, brief: Brief, report_path: Path) -> int:
         """Insert pending keys for a brief; existing keys are left untouched."""
         report_path = report_path.resolve()
-        brief, _ = read_brief_report(report_path, expected_digest=brief.brief_digest)
+        brief, result = read_brief_report(report_path, expected_digest=brief.brief_digest)
         published_at = read_issuance(report_path, brief)
-        asset_type = route_symbol(brief.symbol).asset_type
+        asset_type = result.instrument.asset_type
         forecasts = {
             (item.event_id, item.scenario_id or brief.symbol): item for item in brief.forecasts
         }
@@ -466,11 +466,17 @@ class SettlementStore:
         self, brief: Brief, report_path: Path, source_bundle: MarketDataBundle
     ) -> list[dict]:
         brief, result = read_brief_report(Path(report_path), expected_digest=brief.brief_digest)
+        if brief.mode == "LIVE" and source_bundle.provenance.frozen_source:
+            raise DataError("SETTLEMENT_SOURCE_RETROSPECTIVE: live outcomes require live evidence")
         readable_at = read_issuance(Path(report_path), brief) if brief.mode == "LIVE" else None
         if (
             source_bundle.instrument.canonical_symbol != brief.symbol
             or source_bundle.provenance.feed != brief.feed
             or source_bundle.provenance.adjustment != brief.adjustment
+            or (
+                brief.continuous_instrument_id is not None
+                and source_bundle.instrument.instrument_id != brief.continuous_instrument_id
+            )
         ):
             raise DataError("SETTLEMENT_SOURCE_MISMATCH")
         settlement_snapshot_id = source_bundle.snapshot_id
@@ -760,12 +766,17 @@ def support_matrix(
     cohorts = list(summary["cohorts"].values()) if "cohorts" in summary else [summary]
     when = at or datetime.now(UTC)
     tests, test_evidence = _support_tests(test_receipts, when)
-    instrument = route_symbol(brief.symbol) if brief is not None else None
+    instrument = (
+        route_symbol(brief.symbol)
+        if brief is not None and brief.continuous_instrument_id is None
+        else None
+    )
     active = {}
     applicable = {}
     if (
         registry is not None
         and brief is not None
+        and instrument is not None
         and not brief.retrospective
         and when >= brief.as_of
     ):
@@ -836,6 +847,7 @@ def support_matrix(
                     reasons = entry.get("reasons") or []
                     context_matches = (
                         brief is not None
+                        and instrument is not None
                         and instrument.asset_type == asset_type
                         and brief.timeframe == timeframe
                     )

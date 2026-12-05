@@ -25,7 +25,7 @@ from elliottwaver.schemas.brief import (
 from elliottwaver.schemas.classical_guidance import ClassicalGuidance, WaveMultiple
 from elliottwaver.schemas.index_context import IntradayTrack
 from elliottwaver.schemas.index_plan import IndexTrack
-from elliottwaver.schemas.market import asset_type_for
+from elliottwaver.schemas.market import Instrument, asset_type_for
 from elliottwaver.schemas.outlook import OutlookCase
 from elliottwaver.schemas.wave import (
     AnalysisResult,
@@ -236,7 +236,7 @@ def degree_text(candidate: BriefCard | WaveScenario) -> str:
     return text
 
 
-def observation_scope_text(scope: WaveObservationScope, symbol: str) -> str:
+def observation_scope_text(scope: WaveObservationScope, symbol: str | Brief | Instrument) -> str:
     purpose = {
         "FAST_MARKET_DETAIL": "快市细看，核对日内摆动，不替代日线判断",
         "DAILY_SWINGS": "日线摆动，用独立证据核对较长趋势中的位置",
@@ -801,6 +801,10 @@ def mode_text(value: str) -> str:
 
 
 def feed_text(value: str) -> str:
+    source, _, identity = value.rpartition("-")
+    if source and len(identity) == 64 and all(ch in "0123456789abcdef" for ch in identity):
+        label = {"coinbase": "Coinbase Exchange", "csv": "CSV"}.get(source, source)
+        return f"{label} · {identity[:8]}"
     return {
         "sina": "新浪个股行情",
         "sina-index": "新浪指数行情",
@@ -837,13 +841,19 @@ def adjustment_text(value: str) -> str:
     }.get(value, value)
 
 
-def _market_zone(symbol: str) -> ZoneInfo:
+def _market_zone(symbol: str | Brief | Instrument) -> ZoneInfo:
+    if isinstance(symbol, Instrument):
+        return ZoneInfo(symbol.timezone)
+    if isinstance(symbol, Brief):
+        if symbol.continuous_instrument_id is not None:
+            return ZoneInfo("UTC")
+        symbol = symbol.symbol
     if symbol.endswith((".SH", ".SZ", ".BJ")):
         return ZoneInfo("Asia/Shanghai")
     return ZoneInfo("America/New_York")
 
 
-def market_time_text(value: datetime, symbol: str) -> str:
+def market_time_text(value: datetime, symbol: str | Brief | Instrument) -> str:
     return value.astimezone(_market_zone(symbol)).strftime("%Y-%m-%d %H:%M %Z")
 
 
@@ -1049,7 +1059,9 @@ def guideline_target_lines(
     return tuple(lines)
 
 
-def wave_timing_lines(evidence: ClassicalGuidance | None, symbol: str) -> tuple[str, ...]:
+def wave_timing_lines(
+    evidence: ClassicalGuidance | None, symbol: str | Brief | Instrument
+) -> tuple[str, ...]:
     if evidence is None:
         return ()
     zone = _market_zone(symbol)
@@ -1112,7 +1124,9 @@ _CHARACTER_UNAVAILABLE = {
 }
 
 
-def wave_character_lines(evidence: ClassicalGuidance | None, symbol: str) -> tuple[str, ...]:
+def wave_character_lines(
+    evidence: ClassicalGuidance | None, symbol: str | Brief | Instrument
+) -> tuple[str, ...]:
     if evidence is None:
         return ()
     lines = []
@@ -1183,7 +1197,9 @@ def wave_character_lines(evidence: ClassicalGuidance | None, symbol: str) -> tup
     return tuple(lines)
 
 
-def classical_channel_lines(evidence: ClassicalGuidance | None, symbol: str) -> tuple[str, ...]:
+def classical_channel_lines(
+    evidence: ClassicalGuidance | None, symbol: str | Brief | Instrument
+) -> tuple[str, ...]:
     if evidence is None or evidence.version != "classical_guidance_v2":
         return ()
     roles = {"REDRAW_UPPER": "推动浪平行轨", "ENDING_DIAGONAL": "终结楔形 1–3 轨"}
@@ -1214,7 +1230,9 @@ def classical_channel_lines(evidence: ClassicalGuidance | None, symbol: str) -> 
     return tuple(lines)
 
 
-def triangle_thrust_lines(evidence: ClassicalGuidance | None, symbol: str) -> tuple[str, ...]:
+def triangle_thrust_lines(
+    evidence: ClassicalGuidance | None, symbol: str | Brief | Instrument
+) -> tuple[str, ...]:
     thrust = evidence.triangle_thrust if evidence is not None else None
     if thrust is None:
         return ()
@@ -1261,7 +1279,7 @@ def zigzag_ambiguity_lines(result: AnalysisResult | None) -> tuple[str, ...]:
         return ()
     lines = ["仅凭这些 K 线不能判定先后或起始方向，未据此确认转折。"]
     for row in rows[-6:]:
-        session = market_time_text(row.bar_end_at, result.instrument.canonical_symbol)
+        session = market_time_text(row.bar_end_at, result.instrument)
         lines.append(f"{session} · 原始栏 {row.bar_id} · 可见 {row.known_at.isoformat()}")
         for conflict in row.conflicts:
             description = (
@@ -1305,8 +1323,8 @@ def outlook_heading(brief: Brief) -> str | None:
         return None
     if outlook.status == "AVAILABLE" and outlook.periods:
         if outlook.horizon_unit == "BARS":
-            first = market_time_text(outlook.periods[0].start_at, brief.symbol)
-            last = market_time_text(outlook.periods[-1].end_at, brief.symbol)
+            first = market_time_text(outlook.periods[0].start_at, brief)
+            last = market_time_text(outlook.periods[-1].end_at, brief)
             return (
                 f"短期观察 · 后续 {horizon_text(outlook.horizon, outlook.horizon_unit)}"
                 f" · {first} 至 {last}"
@@ -1402,10 +1420,10 @@ def summary_cards(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
         if evidence := card.classical_guidance:
             lines += guideline_target_lines(evidence, limit=2)
             lines += correction_ratio_lines(evidence)
-            lines += wave_timing_lines(evidence, brief.symbol)
-            lines += wave_character_lines(evidence, brief.symbol)
-            lines += classical_channel_lines(evidence, brief.symbol)
-            lines += triangle_thrust_lines(evidence, brief.symbol)
+            lines += wave_timing_lines(evidence, brief)
+            lines += wave_character_lines(evidence, brief)
+            lines += classical_channel_lines(evidence, brief)
+            lines += triangle_thrust_lines(evidence, brief)
             if card.pattern_type == "TRIANGLE" and card.stage == "COMPLETE":
                 if any(
                     item.clause == "G10" and item.status == "PROVISIONAL"
@@ -1552,7 +1570,7 @@ def _proof_gap_reading(card: BriefCard) -> str:
     return ""
 
 
-def _market_line(view: Brief | BriefPeriod, symbol: str) -> str:
+def _market_line(view: Brief | BriefPeriod, symbol: str | Brief | Instrument) -> str:
     label = timeframe_text(view.timeframe)
     if view.reading is None:
         return f"{label}截至 {view.market_asof}，覆盖未记录"
@@ -1820,9 +1838,9 @@ def opening_reading(brief: Brief) -> tuple[str, ...]:
         ):
             return ()
     other = brief.weekly or brief.background
-    market = f"行情 · {_market_line(brief, brief.symbol)} · {brief_feed_text(brief)}"
+    market = f"行情 · {_market_line(brief, brief)} · {brief_feed_text(brief)}"
     if other is not None:
-        market += " · " + _market_line(other, brief.symbol)
+        market += " · " + _market_line(other, brief)
 
     groups = _reading_groups(brief)
     scenarios = _scenario_groups(brief, groups)
@@ -1975,7 +1993,7 @@ def observation_evidence_lines(brief: Brief) -> tuple[str, ...]:
     return tuple(
         f"{names[ref.scenario_id]} · {_STATIC_LEVELS[ref.condition.kind]} "
         f"{condition_price_text(ref.condition)} · {ref.condition.reason} · "
-        f"可核时间 {market_time_text(ref.known_at, brief.symbol)} · "
+        f"可核时间 {market_time_text(ref.known_at, brief)} · "
         f"原始端点栏 {ref.extreme_raw_bar_id} ／ 确认栏 {ref.confirmation_raw_bar_id}"
         for ref in brief.reading.observation_references
     )
@@ -2014,10 +2032,10 @@ def history_reading(brief: Brief) -> str | None:
 def comparison_text(brief: Brief) -> tuple[str, ...]:
     lines = []
     if scope := brief.observation_scope:
-        lines.append(observation_scope_text(scope, brief.symbol))
+        lines.append(observation_scope_text(scope, brief))
     for period in (brief.weekly, brief.background):
         if period is not None and (scope := period.observation_scope) is not None:
-            lines.append("对照 · " + observation_scope_text(scope, brief.symbol))
+            lines.append("对照 · " + observation_scope_text(scope, brief))
     if cross := brief.cross_timeframe:
         background = brief.weekly or brief.background
         pending_proof = (
@@ -2274,12 +2292,12 @@ def guidance_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
                 f"指数追价上限 {price_text(plan.max_entry_index_price)}"
             )
             lines.append(
-                f"最迟触发 {market_time_text(plan.activation_deadline, brief.symbol)} · "
+                f"最迟触发 {market_time_text(plan.activation_deadline, brief)} · "
                 + (f"持有到期 {obs.due_session}" if obs.due_session else "触发会话计为持有第 1 日")
             )
             if plan.activation_receipt_deadline is not None:
-                nominal = market_time_text(plan.activation_nominal_available_at, brief.symbol)
-                receipt = market_time_text(plan.activation_receipt_deadline, brief.symbol)
+                nominal = market_time_text(plan.activation_nominal_available_at, brief)
+                receipt = market_time_text(plan.activation_receipt_deadline, brief)
                 lines.append(f"最后一场日栏名义可用 {nominal} · 收件截止 {receipt}")
             lines.append(
                 "失效 "
@@ -2457,7 +2475,9 @@ def index_context_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], .
             title = f"{row.label} 浪同向广度" if breadth else f"浪 {row.label} 成分代理量"
             if row.status == "OBSERVED":
                 number = f"{row.value:.1%}" if breadth else f"{row.value:.3g} 倍（不是指数原生量）"
-                number += f" · {row.samples[0].source} · 可核 {market_time_text(row.known_at, brief.symbol)}"
+                number += (
+                    f" · {row.samples[0].source} · 可核 {market_time_text(row.known_at, brief)}"
+                )
             else:
                 number = f"不可用 · {labels[row.status]}"
             if row.coverage is not None:
@@ -2480,9 +2500,9 @@ def index_context_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], .
             for row in window.events:
                 kind = "指数调样" if row.kind == "REBALANCE" else "业绩披露"
                 lines.append(
-                    f"{row.symbol} {kind} · {market_time_text(row.window_timestamp(brief.as_of), brief.symbol)}"
+                    f"{row.symbol} {kind} · {market_time_text(row.window_timestamp(brief.as_of), brief)}"
                 )
         if next_open := context.events[0].next_open_at:
-            lines.append(f"下次开市 {market_time_text(next_open, brief.symbol)}")
+            lines.append(f"下次开市 {market_time_text(next_open, brief)}")
         sections.append(("持有期已知事件", tuple(lines)))
     return tuple(sections)

@@ -2,9 +2,11 @@
 
 **从一份可以复核的行情，得到一份说得清依据、也经得起事后核对的艾略特波浪分析。**
 
-ElliottWaver 是本地运行的波浪分析与研究工具，覆盖沪深个股、沪深京指数、美股个股与 ETF，以及 SPX、NDX 等原生美股指数。日常输入一个代码就能看中文简报。需要追查判断时，可以继续查看完整规则、历史变化、原始行情和冻结回放。
+ElliottWaver 是面向人工中短线分析的本地艾略特波浪工具，覆盖沪深个股、沪深京指数、美股个股与 ETF、SPX 和 NDX 等原生美股指数，以及已配置的连续交易品种。日常输入一个代码就能看中文简报，也可查阅完整规则、历史变化、原始行情和冻结回放。
 
-**当前发布版 v0.9.4**｜[下载安装包](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.4) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md) · [发布验收](docs/reviews/v0.9.4-release-validation.md)
+**ElliottWaver 1.0.0**｜[已发布的安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-100) · [验收记录](docs/reviews/v1.0.0-release-validation.md)
+
+连续交易品种登记一次后即可输入代码分析，可用 Coinbase Exchange 公共行情、标准 CSV 或第三方行情适配器。[连续交易品种使用与接入](docs/USER_GUIDE.md#continuous-instruments)
 
 [快速开始](#快速开始) · [数浪与证据](#数浪与证据) · [市场与行情](#市场与行情) · [快照回放与核销](#快照回放与核销) · [研究与验收](#研究与验收)
 
@@ -23,7 +25,7 @@ ElliottWaver 是本地运行的波浪分析与研究工具，覆盖沪深个股�
 
 ### 安装
 
-需要 Python 3.11 或更高版本。正式发布验收使用 Linux 与 Python 3.12。建议从 [发布页](https://github.com/AT2018cow/ElliottWaver/releases/tag/v0.9.4) 下载 wheel 和同名 `.sha256`，按[安装与校验步骤](docs/USER_GUIDE.md#从发布-wheel-安装)操作。从仓库安装也可以：
+需要 Python 3.11 或更高版本。发行包验收使用 Linux 与 Python 3.12。可从已发布版本下载 wheel 和同名 `.sha256`，也可从仓库安装。[安装与校验步骤](docs/USER_GUIDE.md#从发布-wheel-安装) · [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
 
 ```bash
 python3 -m venv .venv
@@ -99,6 +101,7 @@ python3 -m venv .venv
 | 沪深京指数，如 `000688.SH`、`399001.SZ`、`899050.BJ` | 新浪无复权指数日线，北交所只列已支持的指数，不把个股列入覆盖范围 | 指数分钟线不走新浪，可配置 Tencent 或有权限的 Tushare，实际覆盖以对应标的与来源为准 |
 | 美股个股与 ETF，如 `AAPL`、`SPY` | Alpaca 或免费 Yahoo，保留来源与复权口径 | Alpaca 默认 SIP，也可明确指定 IEX，权限不足不会自动切换。Yahoo 可免 Token 使用 |
 | 原生美股指数，如 `SPX`、`NDX`、`DJI`、`RUT`、`VIX` | 独立路由，可选 Yahoo 或授权 Massive，不能用 ETF 替代指数 | 支持相应来源的盘中行情。指数没有可比成交量时明确留空或标记不可比 |
+| 连续交易品种，如 `BTC-USD` 或自定义代码 | Coinbase Exchange、历史 CSV 或第三方适配器。日界、周界与计划停市按品种配置 | 自动生成可用的日线和 15 分钟简报，按品种与行情来源查历史。 [配置与接入](docs/USER_GUIDE.md#continuous-instruments) |
 
 主周期为 `1m / 5m / 15m / 30m / 60m / 1d / 1w`，`1h` 等同于 `60m`。行情按交易所会话处理节假日、提前收盘、夏令时和午休，只取已完成、可用的栏。美股原生日线的可用时点与常规交易时段收盘分开。周线只聚合完整周。允许未知缺口继续分析时，受影响的规则和触价不会因此取得证据。备用源自动回退默认关闭。
 
@@ -163,9 +166,9 @@ LATER_SNAPSHOT='填写覆盖到期会话的快照 ID'
 - **指数信号与 ETF 成交分开研究。** 指数点位只负责判定信号，ETF 模拟使用自身开盘、报价、现金、费用和风险约束。支持固定与分批退出比较及延迟压力，不把盘中信号当作当场可成交，也不把冻结或合成成交当作实盘成交回报。 [ETF 回放与影子研究](docs/protocols/README.md#单指数-etf-执行研究)
 - **盲标与人工复核。** 可从报告导出案例，分别做独立判读、一致性评分与端点规则核对。报告会保留无候选、歧义和待证样本，方便审查数浪规则在什么地方容易分歧。 [盲标工具](docs/USER_GUIDE.md#49-盲标导出与一致性评分)
 
-**v0.9.4 发布源码通过 1,896 项离线测试。** 验收覆盖规则、行情时点、日周及盘中关系、历史、核销、回放和工件校验。最终 wheel 已隔离安装验证。测试、冻结样本与部分数据源的真实样本分别记录，这些证据不代表预测胜率、自然到栏 SLA 或自动回退可用性。 [v0.9.4 发布验收](docs/reviews/v0.9.4-release-validation.md) · [完整验收索引](docs/reviews/README.md)
+验收记录涵盖离线回归、隔离安装、旧归档读回、真实停市回放和连续品种的周末简报。 [1.0.0 验收](docs/reviews/v1.0.0-release-validation.md) · [完整验收索引](docs/reviews/README.md)
 
-日常命令不变，升级无需迁移旧报告或发行回执。新引擎使用 `projection-v6`，旧校准模型不会用于新版实时概率。跨版本或改配置后若出现 `CONFIG_CHANGED`，不要直接当成行情换浪。想比较同一套规则下的演进，应固定来源、复权、引擎和配置后重跑。 [升级与历史对比](docs/USER_GUIDE.md#upgrade-from-08)
+从 0.9.4 升级可沿用日常命令和原来的快照、报告及发行回执。第三方连续行情适配器的 `source_id` 按升级说明登记。跨版本比较时，保留原来源、复权、引擎和配置，便于归因。 [升级到 1.0.0](docs/USER_GUIDE.md#upgrade-to-100)
 
 ### 开发与技术资料
 

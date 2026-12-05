@@ -3,12 +3,12 @@
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import PackageNotFoundError, version
-from zoneinfo import ZoneInfo
 
 from elliottwaver.config import Settings
 from elliottwaver.data.alpaca_provider import INTRADAY_PARSER_VERSION, AlpacaProvider
 from elliottwaver.data.baostock_provider import BaoStockProvider
-from elliottwaver.data.calendar import latest_analyzable, load_calendar
+from elliottwaver.data.calendar import anchor_session_date, latest_analyzable, load_calendar
+from elliottwaver.data.continuous import fetch_continuous
 from elliottwaver.data.daily_readiness import DailyBarUnavailable, DailySourceFailed
 from elliottwaver.data.index_daily_backup import alternate_daily_snapshot
 from elliottwaver.data.massive_provider import MassiveIndexProvider
@@ -19,7 +19,7 @@ from elliottwaver.data.periods import (
     target_session,
 )
 from elliottwaver.data.quality import stale_intraday_error
-from elliottwaver.data.router import route_symbol
+from elliottwaver.data.router import configured_instrument
 from elliottwaver.data.sina_provider import SinaProvider
 from elliottwaver.data.snapshots import SERIES_FIELDS, SnapshotStore
 from elliottwaver.data.source_cache import SourceBlockStore, compatible_provider_basis
@@ -38,16 +38,14 @@ from elliottwaver.util import digest
 def fetch_bundle(
     request: AnalysisRequest, settings: Settings, *, refresh=False, provider=None
 ) -> MarketDataBundle:
-    instrument = route_symbol(request.symbol)
+    instrument = configured_instrument(request.symbol, settings.continuous_instruments)
+    if instrument.continuous_calendar is not None:
+        return fetch_continuous(request, settings, instrument, refresh=refresh, adapter=provider)
     end = request.end or request.as_of.date()
     start = end - timedelta(days=366 * settings.analysis.history_years)
     if request.start:
         start = min(start, request.start - timedelta(days=settings.analysis.warmup_bars * 2))
-    anchor_day = (
-        request.anchor_at.astimezone(ZoneInfo(instrument.timezone)).date()
-        if request.anchor_at
-        else request.anchor
-    )
+    anchor_day = anchor_session_date(request, instrument)
     if anchor_day:
         start = min(start, anchor_day - timedelta(days=settings.analysis.warmup_bars * 2))
     calendar = load_calendar(instrument, start, end)

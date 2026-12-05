@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
-from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.calendar import load_calendar, week_key
 from elliottwaver.data.periods import intraday_windows, uses_sparse_sina_auction
 from elliottwaver.engine.projector import Projection
 from elliottwaver.evaluation.events import INTRADAY_EVENTS
@@ -109,12 +109,12 @@ def _schedule(
                 for _, session in selected
             )
         else:
-            current_week = market_asof.isocalendar()[:2]
+            current_week = week_key(market_asof, prepared.instrument.week_start)
             groups: list[tuple[tuple[int, int], list]] = []
             for session in calendar.sessions:
                 if session.date <= market_asof:
                     continue
-                week = session.date.isocalendar()[:2]
+                week = week_key(session.date, prepared.instrument.week_start)
                 if week == current_week:
                     continue
                 if groups and groups[-1][0] == week:

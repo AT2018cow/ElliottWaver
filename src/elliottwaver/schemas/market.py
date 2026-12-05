@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -7,7 +7,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 from elliottwaver.timeframes import Timeframe, normalize_timeframe
 from elliottwaver.util import digest
 
-Market = Literal["CN", "US"]
+Market = Literal["CN", "US", "CONTINUOUS"]
+AssetType = Literal["EQUITY", "INDEX", "CONTINUOUS"]
 PriceRangeSource = Literal["OHLC", "CLOSE_ONLY", "COMPONENT_EXTREMA", "AGGREGATED_UNVERIFIED"]
 WICK_UNVERIFIED = "UNVERIFIED_OHLC_RANGE"
 
@@ -21,8 +22,10 @@ class Contract(BaseModel):
 US_INDEX_SYMBOLS = {"SPX", "NDX", "DJI", "RUT", "VIX"}
 
 
-def asset_type_for(market: str, canonical_symbol: str) -> Literal["EQUITY", "INDEX"]:
+def asset_type_for(market: str, canonical_symbol: str) -> AssetType:
     """Derive the asset class from the exchange code without changing snapshots."""
+    if market == "CONTINUOUS":
+        return "CONTINUOUS"
     if market == "US":
         return "INDEX" if canonical_symbol in US_INDEX_SYMBOLS else "EQUITY"
     if market != "CN":
@@ -37,6 +40,73 @@ def asset_type_for(market: str, canonical_symbol: str) -> Literal["EQUITY", "IND
     return "EQUITY"
 
 
+class PlannedHalt(Contract):
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+
+    @field_validator("start_at", "end_at")
+    @classmethod
+    def utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.end_at <= self.start_at:
+            raise ValueError("planned halt end must follow its start")
+        return self
+
+
+class RecurringHalt(Contract):
+    start_utc: time
+    end_utc: time
+    weekdays: tuple[Literal[0, 1, 2, 3, 4, 5, 6], ...] = Field(tuple(range(7)), min_length=1)
+    effective_from: date | None = None
+    effective_through: date | None = None
+
+    @field_validator("start_utc", "end_utc")
+    @classmethod
+    def utc_clock(cls, value: time) -> time:
+        if value.tzinfo is not None:
+            raise ValueError("recurring halt clock times are already UTC")
+        return value
+
+    @field_validator("weekdays")
+    @classmethod
+    def ordered_weekdays(cls, value):
+        return tuple(sorted(set(value)))
+
+    @model_validator(mode="after")
+    def valid_schedule(self):
+        if self.start_utc == self.end_utc:
+            raise ValueError("recurring halt start and end must differ")
+        if (
+            self.effective_from
+            and self.effective_through
+            and self.effective_from > self.effective_through
+        ):
+            raise ValueError("recurring halt effective dates are reversed")
+        return self
+
+
+class ContinuousCalendar(Contract):
+    day_start_utc_hour: int = Field(0, ge=0, le=23)
+    week_start: int = Field(0, ge=0, le=6)
+    delay_seconds: int = Field(0, ge=0, le=3600)
+    closed_dates: tuple[date, ...] = ()
+    planned_halts: tuple[PlannedHalt, ...] = Field((), exclude_if=lambda value: not value)
+    recurring_halts: tuple[RecurringHalt, ...] = Field((), exclude_if=lambda value: not value)
+
+    @field_validator("closed_dates")
+    @classmethod
+    def ordered_closures(cls, value):
+        return tuple(sorted(set(value)))
+
+    @field_validator("planned_halts", "recurring_halts")
+    @classmethod
+    def ordered_halts(cls, value):
+        return tuple(sorted(set(value), key=lambda rule: rule.model_dump_json()))
+
+
 class Instrument(Contract):
     instrument_id: str
     input_symbol: str
@@ -49,10 +119,25 @@ class Instrument(Contract):
     name: str = ""
     tick_size: float = Field(0.01, gt=0)
     identity_verified: bool = False
+    continuous_calendar: ContinuousCalendar | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def calendar_scope(self):
+        if (self.market == "CONTINUOUS") != (self.continuous_calendar is not None):
+            raise ValueError("continuous instruments must declare their calendar")
+        if self.market == "CONTINUOUS" and self.timezone != "UTC":
+            raise ValueError("continuous instruments use UTC timestamps")
+        return self
 
     @property
-    def asset_type(self) -> Literal["EQUITY", "INDEX"]:
+    def asset_type(self) -> AssetType:
         return asset_type_for(self.market, self.canonical_symbol)
+
+    @property
+    def week_start(self) -> int:
+        return self.continuous_calendar.week_start if self.continuous_calendar else 0
 
 
 class Bar(Contract):
@@ -63,7 +148,7 @@ class Bar(Contract):
     high: float = Field(gt=0)
     low: float = Field(gt=0)
     close: float = Field(gt=0)
-    volume: float = Field(ge=0)
+    volume: float | None = Field(ge=0)
     amount: float | None = Field(None, ge=0)
     available_at: AwareDatetime | None = None
     observed_at: AwareDatetime
@@ -188,6 +273,7 @@ class Provenance(Contract):
     known_suspensions: tuple[date, ...] = ()
     warnings: tuple[str, ...] = ()
     daily_fallback: DailyFallbackAudit | None = Field(None, exclude_if=lambda value: value is None)
+    frozen_source: bool = Field(False, exclude_if=lambda value: not value)
 
     @model_validator(mode="after")
     def fallback_source(self):
@@ -334,13 +420,12 @@ class AnalysisRequest(Contract):
             raise ValueError("start cannot follow end")
         if self.bar_end_at is not None and self.bar_end_at > self.as_of:
             raise ValueError("the requested bar interval has not ended at the cutoff")
-        anchor_day = self.anchor_at.date() if self.anchor_at else self.anchor
-        if self.anchor and self.anchor_at and self.anchor != self.anchor_at.date():
-            raise ValueError("anchor date and timestamp disagree")
-        if anchor_day and self.start and anchor_day < self.start:
-            raise ValueError("anchor cannot precede start")
-        if anchor_day and self.end and anchor_day > self.end:
-            raise ValueError("anchor cannot follow end")
+        # A timestamp cannot be compared with session-date bounds until routing.
+        if self.anchor_at is None and self.anchor is not None:
+            if self.start and self.anchor < self.start:
+                raise ValueError("anchor cannot precede start")
+            if self.end and self.anchor > self.end:
+                raise ValueError("anchor cannot follow end")
         return self
 
     @property

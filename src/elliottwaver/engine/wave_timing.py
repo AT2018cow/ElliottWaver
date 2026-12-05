@@ -7,6 +7,7 @@ from fractions import Fraction
 from math import exp, isfinite, log, ulp
 from zoneinfo import ZoneInfo
 
+from elliottwaver.data.calendar import continuous_session_open, session_date_at, week_key
 from elliottwaver.data.periods import bar_available
 from elliottwaver.data.quality import proof_gap_times
 from elliottwaver.schemas.classical_guidance import (
@@ -45,10 +46,6 @@ def nth_session_after(sessions: Sequence[date], anchor: date, offset: int) -> da
     return ordered[position + offset] if position + offset < len(ordered) else None
 
 
-def _week(day: date) -> tuple[int, int]:
-    return day.isocalendar()[:2]
-
-
 class TimingClock:
     """Only compare observations on one continuous and visible timing axis."""
 
@@ -70,8 +67,8 @@ class TimingClock:
         zone = ZoneInfo(bundle.instrument.timezone)
         self.day = max(
             bundle.bars[last].session_date,
-            market_at.astimezone(zone).date(),
-            as_of.astimezone(zone).date(),
+            session_date_at(bundle.instrument, market_at),
+            session_date_at(bundle.instrument, as_of),
         )
         last_day = bundle.bars[last].session_date
         # The snapshot can legitimately precede the request. If a complete
@@ -79,26 +76,32 @@ class TimingClock:
         # not a forecastable ordinal grid.
         if bundle.timeframe == "1w":
             self.current_grid = not any(
-                _week(last_day) < _week(day) < _week(self.day) for day in bundle.sessions
+                self.week(last_day) < self.week(day) < self.week(self.day)
+                for day in bundle.sessions
             )
         else:
             i = bisect_right(bundle.sessions, last_day)
             self.current_grid = i >= len(bundle.sessions) or bundle.sessions[i] >= self.day
         gaps = proof_gap_times(bundle) if gaps is None else gaps
         if bundle.timeframe == "1w":
-            seen = {_week(bar.session_date) for bar in bundle.bars[: last + 1]}
+            seen = {self.week(bar.session_date) for bar in bundle.bars[: last + 1]}
             first_week, last_week = (
-                _week(bundle.bars[0].session_date),
-                _week(bundle.bars[last].session_date),
+                self.week(bundle.bars[0].session_date),
+                self.week(bundle.bars[last].session_date),
             )
             absent = tuple(
-                datetime.combine(day, time.min, zone)
+                continuous_session_open(bundle.instrument, day)
+                if bundle.instrument.continuous_calendar
+                else datetime.combine(day, time.min, zone)
                 for day in bundle.sessions
-                if first_week <= (key := _week(day)) <= last_week and key not in seen
+                if first_week <= (key := self.week(day)) <= last_week and key not in seen
             )
             gaps = tuple(sorted({*gaps, *absent}))
         self.gaps = gaps
         self._anchors: dict[tuple[int, str], tuple[date, str, datetime] | None] = {}
+
+    def week(self, day: date) -> tuple[int, int]:
+        return week_key(day, self.bundle.instrument.week_start)
 
     def continuous(self, first: int, last: int) -> bool:
         bars = self.bundle.bars
@@ -118,12 +121,12 @@ class TimingClock:
     def _weekly_date(self, anchor: GuidelineAnchor, kind: str) -> tuple[date, str, datetime] | None:
         bundle = self.bundle
         bar, raw = bundle.bars[anchor.bar_index], bundle.raw_bars[anchor.bar_index]
-        key = _week(bar.session_date)
-        expected = tuple(day for day in bundle.sessions if _week(day) == key)
+        key = self.week(bar.session_date)
+        expected = tuple(day for day in bundle.sessions if self.week(day) == key)
         rows = tuple(
             (daily, original)
             for daily, original in zip(bundle.daily_context, bundle.raw_daily_context, strict=True)
-            if _week(daily.session_date) == key
+            if self.week(daily.session_date) == key
         )
         if (
             not rows

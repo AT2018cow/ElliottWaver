@@ -1,6 +1,7 @@
 """Validated configuration; credentials never enter the analysis fingerprint."""
 
 import os
+import re
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal
@@ -9,15 +10,48 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from elliottwaver.data.router import route_symbol
 from elliottwaver.errors import InputError
 from elliottwaver.schemas.classical_guidance import GuidelineId
 from elliottwaver.schemas.index_plan import IndexSizingInput
+from elliottwaver.schemas.market import ContinuousCalendar
 from elliottwaver.timeframes import Timeframe, normalize_timeframe
-from elliottwaver.util import digest
+from elliottwaver.util import canonical_json, digest
 
 
 class Section(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, frozen=True)
+
+
+class ContinuousInstrumentConfig(Section):
+    adapter: str = Field(pattern=r"^[a-z][a-z0-9_-]*$", max_length=40)
+    venue: str = Field(min_length=1)
+    product: str = Field(min_length=1)
+    source_id: str = ""
+    quote_currency: str = Field(pattern=r"^[A-Z][A-Z0-9]{1,15}$")
+    tick_size: float = Field(gt=0)
+    volume_unit: str = Field(default="unknown", min_length=1)
+    name: str = ""
+    calendar: ContinuousCalendar = Field(default_factory=ContinuousCalendar)
+    intraday_history_days: int = Field(21, ge=1, le=90)
+    options: dict[str, object] = Field(default_factory=dict)
+
+    @property
+    def uses_plugin(self) -> bool:
+        return self.adapter not in {"coinbase", "csv"}
+
+    @model_validator(mode="after")
+    def plugin_source_id(self):
+        if self.uses_plugin:
+            if not self.source_id.strip():
+                raise ValueError("third-party continuous adapters require a non-secret source_id")
+            try:
+                canonical_json(self.options)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "third-party continuous adapter options must be serializable"
+                ) from exc
+        return self
 
 
 class AnalysisConfig(Section):
@@ -196,6 +230,7 @@ class Settings(BaseSettings):
     )
     schema_version: Literal[1] = 1
     default_index: str | None = None
+    continuous_instruments: dict[str, ContinuousInstrumentConfig] = Field(default_factory=dict)
     analysis: AnalysisConfig = Field(default_factory=AnalysisConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     scoring: ScoringConfig = Field(default_factory=ScoringConfig)
@@ -204,6 +239,22 @@ class Settings(BaseSettings):
     index_guidance: IndexGuidanceConfig = Field(default_factory=IndexGuidanceConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
+
+    @field_validator("continuous_instruments")
+    @classmethod
+    def valid_continuous_symbols(cls, value):
+        for code in value:
+            if re.fullmatch(r"[A-Z0-9][A-Z0-9_.-]{0,39}", code) is None:
+                raise ValueError(f"invalid continuous instrument code {code!r}")
+            try:
+                existing = route_symbol(code)
+            except InputError:
+                continue
+            if existing.asset_type == "INDEX" or existing.market == "CN":
+                raise ValueError(
+                    f"continuous instrument code {code!r} conflicts with {existing.instrument_id}"
+                )
+        return value
 
     @property
     def index_guidance_policy_hash(self) -> str:
@@ -295,7 +346,11 @@ def settings_from_values(values: dict) -> Settings:
         env = Settings()
         override = {k: env.model_dump()[k] for k in env.model_fields_set}
         for key, value in override.items():
-            if isinstance(value, dict) and isinstance(values.get(key), dict):
+            if (
+                isinstance(value, dict)
+                and isinstance(values.get(key), dict)
+                and key != "continuous_instruments"
+            ):
                 fields = getattr(env, key).model_fields_set
                 value = {**values[key], **{f: value[f] for f in fields}}
             values[key] = value
@@ -305,7 +360,22 @@ def settings_from_values(values: dict) -> Settings:
 
 
 def load_settings(path: Path | None = None) -> Settings:
-    return settings_from_values(read_settings_values(path))
+    settings = settings_from_values(read_settings_values(path))
+    if path is None:
+        return settings
+    instruments = {}
+    for symbol, spec in settings.continuous_instruments.items():
+        if spec.adapter == "csv" and isinstance(spec.options.get("path"), str):
+            spec = spec.model_copy(
+                update={
+                    "options": {
+                        **spec.options,
+                        "path": str(path.resolve().parent / spec.options["path"]),
+                    }
+                }
+            )
+        instruments[symbol] = spec
+    return settings.model_copy(update={"continuous_instruments": instruments})
 
 
 def alpaca_credentials() -> tuple[SecretStr, SecretStr]:

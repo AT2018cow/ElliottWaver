@@ -56,8 +56,10 @@ def select_anchor_details(
         )
     background_raw = ()
     if bundle.timeframe == "1d":
-        background = weekly_bars(bars, bundle.sessions)
-        background_raw = weekly_bars(bundle.raw_bars, bundle.sessions)
+        background = weekly_bars(bars, bundle.sessions, week_start=bundle.instrument.week_start)
+        background_raw = weekly_bars(
+            bundle.raw_bars, bundle.sessions, week_start=bundle.instrument.week_start
+        )
     elif bundle.timeframe == "1w":
         background = weekly_bars(bundle.daily_context, bundle.sessions, monthly=True)
         background_raw = weekly_bars(bundle.raw_daily_context, bundle.sessions, monthly=True)

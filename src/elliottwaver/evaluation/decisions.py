@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 from elliottwaver.brief import BriefRun, build_brief, compare_decisions
 from elliottwaver.config import Settings
 from elliottwaver.data.adjustment import provider_price_scale
+from elliottwaver.data.calendar import session_date_at
 from elliottwaver.data.periods import as_weekly, sina_auction_empty, uses_sparse_sina_auction
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.engine.indicators import calculate
@@ -192,12 +193,11 @@ def _decision_bars(bundle: MarketDataBundle, grid: dict, timeframe: str):
         bars = [bar for bar in bundle.bars if start <= bar.session_date <= end]
         if grid.get("cadence") == "EVERY_BAR":
             step = int(grid.get("step", 1))
-            zone = ZoneInfo(bundle.instrument.timezone)
             sparse = uses_sparse_sina_auction(bundle.instrument, timeframe, bundle.provenance.feed)
             schedule = [
                 opened
                 for opened in bundle.expected_bar_starts
-                if start <= opened.astimezone(zone).date() <= end
+                if start <= session_date_at(bundle.instrument, opened) <= end
                 and not (sparse and sina_auction_empty(opened))
             ]
             observed = {bar.start_at: bar for bar in bars}
@@ -212,7 +212,9 @@ def _decision_bars(bundle: MarketDataBundle, grid: dict, timeframe: str):
             calendar = load_calendar(bundle.instrument, start, end)
             sessions = tuple(sorted(set(sessions) | set(calendar.dates)))
     dates = period_dates(
-        sessions, weekly=timeframe == "1w" or grid["cadence"] == "LAST_SESSION_OF_WEEK"
+        sessions,
+        weekly=timeframe == "1w" or grid["cadence"] == "LAST_SESSION_OF_WEEK",
+        week_start=bundle.instrument.week_start,
     )
     by_date = {bar.session_date: bar for bar in bundle.bars}
     return [(day, by_date.get(day)) for day in dates if start <= day <= end]

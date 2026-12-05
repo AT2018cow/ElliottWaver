@@ -61,7 +61,7 @@ def markdown_report(result: AnalysisResult) -> str:
         f"行情截止：{result.market_asof}；周期：{result.timeframe}；来源：{result.feed}；调整口径：{result.adjustment}。",
         f"数据模式：`{result.mode}`；决策截止：`{result.as_of.isoformat()}`。",
         *(
-            [observation_scope_text(result.observation_scope, result.instrument.canonical_symbol)]
+            [observation_scope_text(result.observation_scope, result.instrument)]
             if result.observation_scope
             else []
         ),
@@ -181,9 +181,7 @@ def markdown_report(result: AnalysisResult) -> str:
                 "",
                 *(f"- {line}" for line in structure_evidence(scenario.structure)),
             ]
-        if channel := classical_channel_lines(
-            scenario.classical_guidance, result.instrument.canonical_symbol
-        ):
+        if channel := classical_channel_lines(scenario.classical_guidance, result.instrument):
             lines += ["", "### 越轨观察", "", *(f"- {line}" for line in channel)]
         if references := guideline_target_lines(
             scenario.classical_guidance
@@ -201,17 +199,11 @@ def markdown_report(result: AnalysisResult) -> str:
             lines += ["", "### 浪级协调性", "", *(f"- {line}" for line in appearance)]
         if retracements := retracement_lines(scenario.classical_guidance):
             lines += ["", "### 回撤区域参考", "", *(f"- {line}" for line in retracements)]
-        if thrust := triangle_thrust_lines(
-            scenario.classical_guidance, result.instrument.canonical_symbol
-        ):
+        if thrust := triangle_thrust_lines(scenario.classical_guidance, result.instrument):
             lines += ["", "### 三角形短推观察", "", *(f"- {line}" for line in thrust)]
-        if timing := wave_timing_lines(
-            scenario.classical_guidance, result.instrument.canonical_symbol
-        ):
+        if timing := wave_timing_lines(scenario.classical_guidance, result.instrument):
             lines += ["", "### 时间观察", "", *(f"- {line}" for line in timing)]
-        if character := wave_character_lines(
-            scenario.classical_guidance, result.instrument.canonical_symbol
-        ):
+        if character := wave_character_lines(scenario.classical_guidance, result.instrument):
             lines += ["", "### 浪位观察", "", *(f"- {line}" for line in character)]
         lines += ["", *[f"- {warning}" for warning in scenario.warnings]]
     if summary := impulse_detail_summary(result):
@@ -287,6 +279,7 @@ def read_analysis_archive(directory: Path) -> tuple[AnalysisResult, datetime]:
                     market_asof=result.market_asof,
                     bar_end=bar_end,
                     as_of=result.as_of,
+                    continuous=result.instrument.continuous_calendar is not None,
                 )
             )
         ):
@@ -390,6 +383,7 @@ def publish_report(
                         market_asof=result.market_asof,
                         bar_end=bundle.bars[-1].end_at,
                         as_of=result.as_of,
+                        continuous=result.instrument.continuous_calendar is not None,
                     ),
                     "files": files,
                 }

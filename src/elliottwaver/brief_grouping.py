@@ -4,7 +4,7 @@ from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from elliottwaver.data.adjustment import adjust_from_issuance, provider_price_scale
-from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.calendar import continuous_session_open, load_calendar, session_date_at
 from elliottwaver.data.periods import as_weekly, intraday_windows
 from elliottwaver.data.quality import proof_gap_times
 from elliottwaver.errors import DataError
@@ -22,8 +22,7 @@ def _intraday_gaps(
     starts = tuple(gap for gap in proof_gap_times(bundle) if gap + step > start and gap < end)
     if not starts:
         return ()
-    zone = ZoneInfo(bundle.instrument.timezone)
-    first, last = (stamp.astimezone(zone).date() for stamp in (starts[0], starts[-1]))
+    first, last = (session_date_at(bundle.instrument, stamp) for stamp in (starts[0], starts[-1]))
     try:
         calendar = load_calendar(bundle.instrument, first, last)
     except DataError:
@@ -94,7 +93,9 @@ def _followup_bars(
         latest = as_weekly(latest)
     horizon = sum(
         previous.market_asof < day <= current.market_asof
-        for day in period_dates(latest.sessions, weekly=weekly)
+        for day in period_dates(
+            latest.sessions, weekly=weekly, week_start=latest.instrument.week_start
+        )
     )
     if not horizon:
         return (), ()
@@ -118,12 +119,17 @@ def _followup_bars(
     pairs = []
     for day, priced in zip(window.dates, window.bars, strict=True):
         if (raw := raw_by_day.get(day)) is None:
-            gaps.append(
-                (
-                    datetime.combine(day, time.min, zone),
-                    datetime.combine(day + timedelta(days=1), time.min, zone),
-                )
+            opened = (
+                continuous_session_open(latest.instrument, day)
+                if latest.instrument.continuous_calendar is not None
+                else datetime.combine(day, time.min, zone)
             )
+            closed = (
+                opened + timedelta(days=1)
+                if latest.instrument.continuous_calendar is not None
+                else datetime.combine(day + timedelta(days=1), time.min, zone)
+            )
+            gaps.append((opened, closed))
         else:
             pairs.append((raw, priced))
     return tuple(pairs), tuple(gaps)

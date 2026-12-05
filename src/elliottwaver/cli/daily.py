@@ -1,17 +1,16 @@
 """Local setup and defaults for the single-index CLI."""
 
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 import yaml
 
 from elliottwaver.config import Settings, read_settings_values, settings_from_values
-from elliottwaver.data.calendar import load_calendar
-from elliottwaver.data.periods import target_session
-from elliottwaver.data.router import route_symbol
+from elliottwaver.data.calendar import intraday_delay, load_calendar, session_date_at
+from elliottwaver.data.periods import intraday_windows, target_session
+from elliottwaver.data.router import configured_instrument
 from elliottwaver.errors import InputError
 from elliottwaver.schemas.market import Instrument
 from elliottwaver.util import atomic_write
@@ -59,7 +58,11 @@ def daily_config_path(config: str | Path | None) -> Path | None:
 
 
 def daily_instrument(
-    symbol: str | None, default_index: str | None = None, *, index_only: bool = False
+    symbol: str | None,
+    default_index: str | None = None,
+    *,
+    index_only: bool = False,
+    settings: Settings | None = None,
 ) -> Instrument:
     selected = symbol if symbol is not None else default_index
     if selected is None:
@@ -78,7 +81,7 @@ def daily_instrument(
         if selected_code not in {"1", "2"}:
             raise InputError(f"请用完整代码选择标的 · {choices}")
         code = sh if selected_code == "1" else sz
-    instrument = route_symbol(code)
+    instrument = configured_instrument(code, settings.continuous_instruments if settings else {})
     if (index_only or symbol is None) and instrument.asset_type != "INDEX":
         raise InputError(
             f"{instrument.canonical_symbol} 不是已支持的指数。沪市指数请带 .SH，例如 000688.SH。"
@@ -103,25 +106,48 @@ def daily_index_rules(
     profile = DAILY_INDEX_ENGINE_PROFILE
     if (
         profile is None
-        or instrument.asset_type != "INDEX"
-        or frozen
+        or instrument.asset_type not in {"INDEX", "CONTINUOUS"}
+        or (frozen and instrument.asset_type == "INDEX")
         or settings.analysis.engine_profile == profile
     ):
         return settings, False
     explicit = "engine_profile" in settings.analysis.model_fields_set
     return settings.model_copy(
         update={"analysis": settings.analysis.model_copy(update={"engine_profile": profile})}
-    ), explicit
+    ), explicit and instrument.asset_type == "INDEX"
 
 
 def intraday_availability(
     instrument: Instrument, now: datetime, buffer_minutes: int
 ) -> Literal["CLOSED", "AWAITING_BAR", "AVAILABLE"]:
-    day = now.astimezone(ZoneInfo(instrument.timezone)).date()
+    day = session_date_at(instrument, now)
     calendar = load_calendar(instrument, day, day)
     session = next((item for item in calendar.sessions if item.date == day), None)
     if session is None or not session.open_at <= now < session.close_at:
         return "CLOSED"
+    if policy := instrument.continuous_calendar:
+        if not (policy.planned_halts or policy.recurring_halts or policy.closed_dates):
+            return "AVAILABLE"
+        segment = next(
+            ((start, end) for start, end in session.trading_segments if start <= now < end),
+            None,
+        )
+        if segment is None:
+            return "CLOSED"
+        if segment[0] == session.open_at:
+            yesterday = day - timedelta(days=1)
+            if any(
+                row.date == yesterday and row.trading_segments[-1][1] == session.open_at
+                for row in calendar.sessions
+            ):
+                return "AVAILABLE"
+        delay = intraday_delay(instrument, buffer_minutes)
+        if not any(
+            opened >= segment[0] and closed + delay <= now
+            for opened, closed in intraday_windows(session, 15)
+        ):
+            return "AWAITING_BAR"
+        return "AVAILABLE"
     if (
         session.break_start is not None
         and session.break_end is not None

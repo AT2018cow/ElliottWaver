@@ -600,6 +600,7 @@ class Brief(Contract):
     brief_digest: str
     source_snapshot_id: str
     symbol: str
+    continuous_instrument_id: str | None = Field(None, exclude_if=lambda value: value is None)
     as_of: AwareDatetime
     evidence_as_of: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     mode: str

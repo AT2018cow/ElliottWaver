@@ -32,7 +32,7 @@ def _volume_mean(bars: Sequence[Bar]) -> float:
     # Retain the established mean arithmetic for complete native series.
     if not values:
         return 0.0
-    return float(np.mean(values)) if all(v > 0 for v in values) else math.nan
+    return float(np.mean(values)) if all(v is not None and v > 0 for v in values) else math.nan
 
 
 class ScoringRanges:
@@ -158,7 +158,9 @@ def _score(
         data = bars[span]
         # Classic drafts verify positive source volume. Keep the legacy estimator
         # unchanged so archived model and replay identities retain their meaning.
-        return float(np.mean([bar.volume for bar in data])) if data else 0.0
+        return (
+            float(np.mean(np.asarray([bar.volume for bar in data], dtype=float))) if data else 0.0
+        )
 
     def peak(j: int) -> float:
         span = segment(j)
@@ -288,9 +290,9 @@ def _score(
         for j in (2, 4):
             if j < len(points):
                 base = mean_volume(j - 1)
-                if base > 0 and (ranges is None or math.isfinite(base)):
+                if base > 0 and math.isfinite(base):
                     correction = mean_volume(j)
-                    if ranges is None or math.isfinite(correction):
+                    if math.isfinite(correction):
                         correction_ratios.append(correction / base)
     vr = float(np.mean(correction_ratios)) if correction_ratios else None
     add(

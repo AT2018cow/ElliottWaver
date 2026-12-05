@@ -4,7 +4,7 @@ import fcntl
 import html
 import json
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
@@ -47,6 +47,7 @@ def catalog_metadata(
     bar_end: datetime,
     as_of: datetime,
     retrospective: bool = False,
+    continuous: bool = False,
 ) -> dict:
     return {
         "timeframe": timeframe,
@@ -57,6 +58,7 @@ def catalog_metadata(
         "bar_end": bar_end,
         "as_of": as_of,
         "retrospective": retrospective,
+        **({"continuous": True} if continuous else {}),
     }
 
 
@@ -74,6 +76,7 @@ class ReportLink:
     file: Path
     business_id: str
     checksum: str
+    continuous: bool = False
 
     @property
     def operational(self) -> bool:
@@ -97,6 +100,7 @@ def _read_link(directory: Path, kind: str) -> ReportLink | None:
         if (
             not all(isinstance(info[key], str) for key in ("timeframe", "feed", "mode", "status"))
             or not isinstance(info["retrospective"], bool)
+            or not isinstance(info.get("continuous", False), bool)
             or not isinstance(business_id, str)
             or not isinstance(files, dict)
         ):
@@ -136,6 +140,7 @@ def _read_link(directory: Path, kind: str) -> ReportLink | None:
             file,
             business_id,
             files[file.name],
+            info.get("continuous", False),
         )
     except (OSError, ValueError, TypeError, KeyError):
         return None
@@ -197,6 +202,7 @@ def _verified_link(entry: ReportLink, symbol: str, feature: dict[str, str] | Non
             and brief.market_asof == entry.market_asof
             and brief.last_bar_end_at == entry.bar_end
             and brief.as_of == entry.as_of
+            and (result.instrument.continuous_calendar is not None) == entry.continuous
         )
         if (
             valid
@@ -220,6 +226,7 @@ def _verified_link(entry: ReportLink, symbol: str, feature: dict[str, str] | Non
             and result.market_asof == entry.market_asof
             and result.as_of == entry.as_of
             and bar_end == entry.bar_end
+            and (result.instrument.continuous_calendar is not None) == entry.continuous
         )
     except DataError:
         return False
@@ -232,7 +239,9 @@ def _table(entries: list[ReportLink], symbol_dir: Path) -> str:
         period = timeframe_text(entry.timeframe)
         href = quote(entry.file.relative_to(symbol_dir).as_posix())
         data_at = (
-            market_time_text(entry.bar_end, symbol_dir.name)
+            entry.bar_end.astimezone(UTC).strftime("%Y-%m-%d %H:%M %Z")
+            if entry.timeframe.endswith("m") and entry.continuous
+            else market_time_text(entry.bar_end, symbol_dir.name)
             if entry.timeframe.endswith("m")
             else entry.market_asof.isoformat()
         )

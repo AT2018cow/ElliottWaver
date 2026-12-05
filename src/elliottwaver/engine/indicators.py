@@ -36,7 +36,7 @@ def calculate(bars: Sequence[Bar], period: int = 14) -> Indicators:
     close = np.asarray([b.close for b in bars])
     high = np.asarray([b.high for b in bars])
     low = np.asarray([b.low for b in bars])
-    volume = np.asarray([b.volume for b in bars])
+    volume = np.asarray([b.volume for b in bars], dtype=float)
     previous = np.concatenate((close[:1], close[:-1]))
     tr = np.maximum(high - low, np.maximum(abs(high - previous), abs(low - previous)))
     atr = np.full(len(bars), np.nan)

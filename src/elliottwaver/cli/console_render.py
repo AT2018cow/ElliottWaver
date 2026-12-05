@@ -87,9 +87,7 @@ def render_result(result: AnalysisResult) -> None:
     if result.evidence_as_of is not None:
         console.print(f"实时证据截止 {result.evidence_as_of.isoformat()}", markup=False)
     if scope := result.observation_scope:
-        console.print(
-            observation_scope_text(scope, result.instrument.canonical_symbol), markup=False
-        )
+        console.print(observation_scope_text(scope, result.instrument), markup=False)
     for index, scenario in enumerate(result.scenarios, 1):
         zone = scenario.target_zones[0] if scenario.target_zones else None
         target = target_range_text(zone) if zone else "暂无目标"
@@ -196,14 +194,14 @@ def _summary_lines(
         if budget_note:
             yield budget_note
     if not opening and brief.last_bar_end_at is not None:
-        end = market_time_text(brief.last_bar_end_at, brief.symbol)
+        end = market_time_text(brief.last_bar_end_at, brief)
         if intraday:
             current = next((item for item in intraday.inputs if item.timeframe == "15m"), None)
             visible_by = (
                 max(brief.as_of, brief.generated_at) if brief.mode == "LIVE" else brief.as_of
             )
             if current and current.last_bar_usable_at <= visible_by:
-                end += f" · 可见 {market_time_text(current.last_bar_usable_at, brief.symbol)}"
+                end += f" · 可见 {market_time_text(current.last_bar_usable_at, brief)}"
         yield f"最近完整 K 线 {end}"
     if not opening and brief.status in {"STALE_DATA", "INSUFFICIENT_DATA"}:
         for issue in brief.issues:
@@ -239,14 +237,14 @@ def _summary_lines(
             if plan := track.plan:
                 target = plan.targets[0]
                 if obs.state in {"WAITING", "NEAR"}:
-                    deadline = market_time_text(plan.activation_deadline, brief.symbol)
+                    deadline = market_time_text(plan.activation_deadline, brief)
                     distance = track.trigger_distance_points
                     distance_text = f" · 距门槛 {distance:+.3f} 点" if distance is not None else ""
                     yield (
                         f"  触发条件 {condition_price_text(plan.trigger)}{distance_text} · 最迟 {deadline}"
                     )
                     if plan.activation_receipt_deadline is not None:
-                        receipt = market_time_text(plan.activation_receipt_deadline, brief.symbol)
+                        receipt = market_time_text(plan.activation_receipt_deadline, brief)
                         yield f"  最后一场日栏收件截止 {receipt}"
                     if automatic and plan.periods[0].start_at > brief.as_of:
                         yield f"  {plan.periods[0].end_session} 起观察"
@@ -262,7 +260,7 @@ def _summary_lines(
             for transition in track.transitions:
                 if transition.from_state is not None:
                     change = PLAN_REASON_TEXT.get(transition.reason, transition.reason)
-                    when = market_time_text(transition.observable_at, brief.symbol)
+                    when = market_time_text(transition.observable_at, brief)
                     yield f"  本次变化 · {when} · {change}"
     elif intraday:
         yield f"60 分钟背景 · {direction_text(intraday.background_bias)}"
@@ -357,18 +355,17 @@ def render_brief(
         console.print(f"实时证据截止 {brief.evidence_as_of.isoformat()}", markup=False)
     if intraday:
         console.print(
-            f"市场时间 {market_time_text(brief.as_of, brief.symbol)} · "
-            f"决策截止 {brief.as_of.isoformat()}",
+            f"市场时间 {market_time_text(brief.as_of, brief)} · 决策截止 {brief.as_of.isoformat()}",
             markup=False,
         )
         if brief.last_bar_end_at is not None:
             available = (
-                market_time_text(brief.last_bar_available_at, brief.symbol)
+                market_time_text(brief.last_bar_available_at, brief)
                 if brief.last_bar_available_at is not None
                 else "未记录"
             )
             console.print(
-                f"最后一根已完成 K 线 {market_time_text(brief.last_bar_end_at, brief.symbol)}"
+                f"最后一根已完成 K 线 {market_time_text(brief.last_bar_end_at, brief)}"
                 f" · 可用 {available}",
                 markup=False,
             )

@@ -69,7 +69,7 @@ def decision_evidence(brief: Brief) -> tuple[str, ...]:
             lines.append(
                 f"{_name(count)}{PATTERN[count.pattern]} · 日线{condition_price_text(ref.condition)}后{consequence(ref)}"
                 f" · 极值栏 {ref.extreme_raw_bar_id} · 确认栏 {ref.confirmation_raw_bar_id}"
-                f" · 确认可见 {market_time_text(ref.known_at, brief.symbol)}"
+                f" · 确认可见 {market_time_text(ref.known_at, brief)}"
             )
     return tuple(lines)
 
@@ -119,7 +119,7 @@ def watch_history(brief: Brief) -> tuple[str, ...]:
                 ref = count.references[h.reference_index]
                 details.append(f"{condition_price_text(ref.condition)}，{consequence(ref)}")
             line += f" · {w.touches[0].session} " + "、".join(details)
-            line += " · 证据可见 " + market_time_text(w.touches[0].observable_at, brief.symbol)
+            line += " · 证据可见 " + market_time_text(w.touches[0].observable_at, brief)
         elif w.checked_through:
             line += f" · 连续核至 {w.checked_through}"
         lines.append(line)
@@ -195,7 +195,7 @@ def decision_reading(brief: Brief) -> tuple[str, ...]:
         state, reason = plan_status_reading(brief, track) if track else ("", "正式预案未启用")
         if plan and track.observation.state in {"WAITING", "NEAR", "TRIGGERED"}:
             due = track.observation.due_session
-            deadline = market_time_text(plan.activation_deadline, brief.symbol)
+            deadline = market_time_text(plan.activation_deadline, brief)
             conditions = "、".join(condition_price_text(c) for c in plan.invalidations)
             lines.append(
                 f"{title} · {question} · {plan.decision_session} 冻结预案{state} · {condition_price_text(plan.trigger)} · "
@@ -207,13 +207,13 @@ def decision_reading(brief: Brief) -> tuple[str, ...]:
         else:
             reason = f"原预案{state}，{reason}" if plan else reason
             lines.append(f"{title} {length} 个交易日 · {question} · 观察至 {end} · {reason}")
-    lines.append("行情 · " + _market_line(brief, brief.symbol))
+    lines.append("行情 · " + _market_line(brief, brief))
     return (*lines, *_ambiguity_notes(brief))
 
 
 def intraday_update(brief: Brief) -> tuple[str, ...]:
     when = (
-        market_time_text(brief.last_bar_end_at, brief.symbol)
+        market_time_text(brief.last_bar_end_at, brief)
         if brief.last_bar_end_at
         else str(brief.market_asof)
     )
@@ -231,7 +231,7 @@ def intraday_update(brief: Brief) -> tuple[str, ...]:
             "60 分钟背景 · "
             + direction_text(context.background_bias)
             + (
-                f" · 截至 {market_time_text(background.last_bar_end_at, brief.symbol)}"
+                f" · 截至 {market_time_text(background.last_bar_end_at, brief)}"
                 if background
                 else " · 可用时段待核"
             )
@@ -239,9 +239,7 @@ def intraday_update(brief: Brief) -> tuple[str, ...]:
         for track in context.tracks:
             line = intraday_track_text(track)
             if track.parent_visible_at:
-                line += (
-                    f" · 日线预案可见于 {market_time_text(track.parent_visible_at, brief.symbol)}"
-                )
+                line += f" · 日线预案可见于 {market_time_text(track.parent_visible_at, brief)}"
             result.append(line)
     else:
         result.append(
@@ -254,7 +252,7 @@ def intraday_update(brief: Brief) -> tuple[str, ...]:
         )
         result.append("盘中预案跟踪未启用")
     if brief.reading:
-        result.append(_market_line(brief, brief.symbol))
+        result.append(_market_line(brief, brief))
     if prior := history_reading(brief):
         result.append("与上次盘中相比 · " + prior)
     return (*result, *_ambiguity_notes(brief))

@@ -2,19 +2,22 @@ from collections import defaultdict
 from collections.abc import Sequence
 from datetime import date
 
+from elliottwaver.data.calendar import week_key
 from elliottwaver.schemas.market import Bar, aggregate_range_source
 
 
-def weekly_bars(bars: Sequence[Bar], sessions: Sequence[date], *, monthly=False) -> tuple[Bar, ...]:
+def weekly_bars(
+    bars: Sequence[Bar], sessions: Sequence[date], *, monthly=False, week_start: int = 0
+) -> tuple[Bar, ...]:
     groups = defaultdict(list)
     expected = defaultdict(set)
     for day in sessions:
-        expected[(day.year, day.month) if monthly else day.isocalendar()[:2]].add(day)
+        expected[(day.year, day.month) if monthly else week_key(day, week_start)].add(day)
     for bar in bars:
         groups[
             (bar.session_date.year, bar.session_date.month)
             if monthly
-            else bar.session_date.isocalendar()[:2]
+            else week_key(bar.session_date, week_start)
         ].append(bar)
     result = []
     for key, group in sorted(groups.items()):
@@ -37,7 +40,9 @@ def weekly_bars(bars: Sequence[Bar], sessions: Sequence[date], *, monthly=False)
                 high=max(b.high for b in group),
                 low=min(b.low for b in group),
                 range_source=aggregate_range_source(group),
-                volume=sum(b.volume for b in group),
+                volume=sum(b.volume for b in group)
+                if all(b.volume is not None for b in group)
+                else None,
                 amount=sum(b.amount for b in group)
                 if all(b.amount is not None for b in group)
                 else None,

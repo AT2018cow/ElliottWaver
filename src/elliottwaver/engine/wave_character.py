@@ -8,7 +8,7 @@ from math import isfinite
 from statistics import median
 from zoneinfo import ZoneInfo
 
-from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.calendar import continuous_session_open, load_calendar, week_key
 from elliottwaver.data.periods import bar_available
 from elliottwaver.data.quality import proof_gap_times
 from elliottwaver.engine.degree import DEGREE_RANK
@@ -48,7 +48,7 @@ class WaveCharacterTape:
         if bundle.timeframe == "1w":
 
             def week(day):
-                return day.isocalendar()[:2]
+                return week_key(day, bundle.instrument.week_start)
 
             seen = {week(bar.session_date) for bar in bundle.bars}
             first, last = bundle.bars[0].session_date, bundle.bars[-1].session_date
@@ -58,7 +58,9 @@ class WaveCharacterTape:
                     {
                         *gaps,
                         *(
-                            datetime.combine(day, time.min, zone)
+                            continuous_session_open(bundle.instrument, day)
+                            if bundle.instrument.continuous_calendar
+                            else datetime.combine(day, time.min, zone)
                             for day in bundle.sessions
                             if first <= day <= last and week(day) not in seen
                         ),
@@ -84,10 +86,9 @@ class WaveCharacterTape:
             return (None,) * len(bars)
         per_day = {}
         for session in calendar.sessions:
-            active = session.close_at - session.open_at
-            if session.break_start is not None and session.break_end is not None:
-                active -= session.break_end - session.break_start
-            per_day[session.date] = int(active.total_seconds() // 60)
+            per_day[session.date] = int(
+                sum((end - start).total_seconds() for start, end in session.trading_segments) // 60
+            )
         if bundle.timeframe == "1d":
             return tuple(per_day.get(bar.session_date) for bar in bars)
         result = []

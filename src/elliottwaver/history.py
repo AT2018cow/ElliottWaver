@@ -588,9 +588,13 @@ class HistoryStore:
         limit: int = 50,
         retrospective: bool | None = None,
         visible_by: datetime | None = None,
+        feed: str | None = None,
     ) -> list[dict]:
         clauses = ["symbol = ?"]
         values: list[object] = [symbol]
+        if feed is not None:
+            clauses.append("feed = ?")
+            values.append(feed)
         if as_of is not None:
             clauses.append("market_asof <= ?")
             values.append(as_of.isoformat())

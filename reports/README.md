@@ -55,6 +55,7 @@
 | `cn-triangle-experiment/`、`cn-triangle-experiment-allow-gaps/`、`cn-triangle-experiment-followup/` | A 股三角形子浪固定样本试跑、缺口敏感性和后续预检。 | [试跑结果](../docs/reviews/2026-11-18-cn-triangle-experiment-results.md) · [后续对照](../docs/reviews/2026-11-18-cn-triangle-experiment-followup-results.md) |
 | `cn-triangle-classic-v6/`、`cn-triangle-classic-v6-reviewed/` | 经典三角形 v6 独立实验及复核。 | [v6 实验记录](../docs/reviews/2026-11-18-cn-triangle-classic-v6.md) |
 | `roadmap-repair-2026/`、`us-acceptance/` | 路线图修复的决策和模型校验产物，以及美股行情来源和分析工作流的验收产物。 | [路线图修复](../docs/reviews/2026-11-19-roadmap-repair.md) · [美股验收](../docs/reviews/2026-11-20-us-equity-acceptance.md) |
+| `audit-evidence/ba9d0ae/` | `ba9d0ae` 独立审查与修复的本地复现输入、输出、测试台账及发行核验材料。保留了原临时目录的完整副本，副本内原指向同一目录的符号链接已改为相对路径。部分历史记录中的绝对路径仍指向原来的 `/tmp/elliottwaver-audit-ba9d0ae/`。 | [独立审查索引](../docs/reviews/ba9d0ae-full-audit/README.md) |
 
 本机还留有少量辅助结果，查阅时以目录内的协议和清单为准。
 

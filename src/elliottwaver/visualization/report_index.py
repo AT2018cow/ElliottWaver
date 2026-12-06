@@ -262,7 +262,7 @@ def _table(entries: list[ReportLink], symbol_dir: Path) -> str:
     )
 
 
-def write_report_index(symbol_dir: Path) -> Path:
+def write_report_index(symbol_dir: Path, *, current_report: Path | None = None) -> Path:
     archive = symbol_dir / "archive"
     with (archive / ".index.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -286,15 +286,25 @@ def write_report_index(symbol_dir: Path) -> Path:
         other = {}
         seen = set()
         older = []
+        current = None
+        current_report = current_report.resolve() if current_report is not None else None
         for entry in entries:
             key = (entry.kind, entry.timeframe)
+            if entry.continuous:
+                key = (*key, entry.feed)
             featured, featured_key = (
                 (live, key) if entry.operational else (other, (*key, entry.label))
             )
-            recent_key = (entry.kind, entry.label, entry.business_id)
+            recent_key = (entry.kind, entry.label, entry.feed, entry.business_id)
             is_featured = featured_key not in featured
+            is_current = (
+                entry.continuous
+                and current_report is not None
+                and entry.file.parent.resolve() == current_report
+            )
             # Check every displayed link, but skip the older archives beyond the recent list.
-            if recent_key in seen or (not is_featured and len(older) == 20):
+            seen_before = recent_key in seen
+            if not is_current and (seen_before or (not is_featured and len(older) == 20)):
                 continue
             spotlight = None
             if is_featured:
@@ -308,12 +318,17 @@ def write_report_index(symbol_dir: Path) -> Path:
                     spotlight = replay_feature
             if not _verified_link(entry, symbol_dir.name, spotlight):
                 continue
+            if is_current:
+                current = entry
+            if seen_before:
+                continue
             seen.add(recent_key)
             if is_featured:
                 featured[featured_key] = entry
-            else:
+            elif len(older) < 20:
                 older.append(entry)
-        sections = [feature[period] for period in ("1d", "15m") if period in feature]
+        sections = ["<h2>本次报告</h2>" + _table([current], symbol_dir)] if current else []
+        sections.extend(feature[period] for period in ("1d", "15m") if period in feature)
         if live:
             sections.append("<h2>最新实时报告</h2>" + _table(list(live.values()), symbol_dir))
         if other:

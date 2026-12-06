@@ -190,7 +190,18 @@ def test_missing_or_late_prefix_does_not_backdate_branch_invalidation(grouping_p
             update={"mode": "LIVE", "evidence_as_of": evidence_at, "last_bar_observed_at": at}
         )
         comparison = compare_decisions(
+            previous_live,
+            current_live,
+            previous_source=before.source,
+            current_source=delayed,
+            previous_visible_at=previous_live.as_of,
+        )
+        unissued = compare_decisions(
             previous_live, current_live, previous_source=before.source, current_source=delayed
+        )
+        assert all(
+            item.status == "NOT_COMPARABLE" and not item.hits
+            for item in unissued.grouping_followups
         )
         flat = comparison.grouping_followups[1]
         if evidence_at == at:

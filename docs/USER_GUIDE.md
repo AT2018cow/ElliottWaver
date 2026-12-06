@@ -1,6 +1,6 @@
 # ElliottWaver 中文使用手册
 
-本手册覆盖 ElliottWaver 1.0.0 的日常分析。单指数日用入口默认采用经典规则，支持指数简称、日周和盘中的统一阅读入口，以及短线与波段观察的跨日复核。1.0.0 支持配置连续交易品种，并处理日内计划停市。 [升级到 1.0.0](#upgrade-to-100) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
+本手册覆盖 ElliottWaver 1.0.1 的日常分析。单指数日用入口默认采用经典规则，支持指数简称、日周和盘中的统一阅读入口，以及短线与波段观察的跨日复核。连续交易品种可配置日内计划停市。 [升级到 1.0.1](#upgrade-to-101) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
 ElliottWaver 从股票、指数和已配置的连续交易品种的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
 
@@ -60,6 +60,8 @@ ElliottWaver 从股票、指数和已配置的连续交易品种的 K 线中识�
 
 在 `config.local.yaml` 的 `continuous_instruments` 中登记品种后，日常输入 `elliottwaver BTC-USD` 即可。正常交易期间先生成日线简报，再尝试生成 15 分钟简报。两种周期分别与同源历史比较，从 `reports/BTC-USD/index.html` 可以查看归档。用 `elliottwaver history BTC-USD` 列出本地历史，用 `elliottwaver analyze BTC-USD --timeframe 1w` 查看周线数浪。连续品种沿用经典规则、结构证据、日周或盘中背景、推进和失效条件。指数专用预案、成分股背景和已校准概率的支持范围见状态文档。 [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
+连续品种的首页顶部显示已验证的「本次报告」，其余最新报告按来源、周期和模式列出。切换来源后，即使替换来源的数据截止较早，也能在顶部直接打开本次输出。`history` 仍只查询当前来源，旧来源报告可在同一首页浏览。
+
 ### Coinbase Exchange 公共行情
 
 把以下内容合并到本地配置。`product` 写交易所给出的产品 ID，`tick_size` 写价格最小变动单位。适配器取数前会检查产品 ID、币种和价格步长。示例使用公开接口，无需 API 密钥。添加同一交易所的新产品只需要再登记一项。 [产品元数据](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-single-product) · [K 线接口](https://docs.cdp.coinbase.com/api-reference/exchange-api/rest-api/products/get-product-candles)
@@ -104,6 +106,8 @@ calendar:
 ```
 
 停市前后的 K 线保留原来的时钟网格。上例 15 分钟线的两个边界栏分别覆盖 00:00–00:07 和 00:20–00:30，必须有精确匹配的源栏或完整的更细周期源栏。停市期间自动入口显示日线，复市后等首根栏达到可用时间才运行盘中分析。应有栏仍未收到时，实时报告保留缺栏状态。聚合日线保留名义收盘时间，计入当天全部可交易子栏。
+
+如果开盘起就停市，日线和周线的新观察窗从第一段可交易时间算起。停市期间发行并不会跳过尚未开始交易的整场。比较盘中条件时，只有落在条件生效期内的缺栏才会使首次触达待核。上例缺失的 00:00–00:07 栏，不影响 00:10 才生效的条件。
 
 ### 导入任意连续品种
 
@@ -217,6 +221,10 @@ python3 -m venv .venv
 
 ### 从已有安装升级
 
+<a id="upgrade-to-101"></a>
+
+从 1.0.0 升级至 1.0.1，命令、配置及报告和快照格式不变。保持原缓存与报告路径即可读回旧档，无需迁移历史库。新简报和重算使用修正后的时点和核销口径，旧报告和回执不会被回写。 [1.0.1 版本说明](../CHANGELOG.md#release-101)
+
 <a id="upgrade-to-100"></a>
 
 从 0.9.4 升级到 1.0.0 时，可继续使用已有的日常命令和配置文件。保留原缓存与报告目录可继续通过历史索引读回旧快照、简报和发行回执。旧发行记录仍按保存的条件和时点核对。新装第三方连续行情适配器时，按文档填写 `source_id` 并将上游选择写入公开 `options`。换源后的历史按新的行情身份记录。 [版本说明](../CHANGELOG.md#release-100) · [配置与接入](#continuous-instruments)
@@ -235,19 +243,19 @@ python3 -m venv .venv
 
 ### 从发布 Wheel 安装
 
-从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.0.0 的文件名为例，也可使用本地交付的同名验收包。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
+从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.0.1 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
 
 ```bash
 python3 -m venv .venv
-sha256sum -c elliottwaver-1.0.0-py3-none-any.whl.sha256
-.venv/bin/python -m pip install './elliottwaver-1.0.0-py3-none-any.whl[cn,us]'
+sha256sum -c elliottwaver-1.0.1-py3-none-any.whl.sha256
+.venv/bin/python -m pip install './elliottwaver-1.0.1-py3-none-any.whl[cn,us]'
 .venv/bin/elliottwaver --version
 .venv/bin/elliottwaver demo --symbol 600519.SH
 ```
 
 单市场安装可选择 `[cn]` 或 `[us]`。用源码包可运行 `scripts/` 中的研究、回放和验收脚本。开发和测试用 `-e '.[dev,cn,us]'`。
 
-如果之前装过同样标为 1.0.0 的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.0.0-py3-none-any.whl` 更新。
+如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.0.1-py3-none-any.whl` 更新。
 
 ### 完全免费、无需 API Key
 
@@ -558,6 +566,8 @@ A 股老指数/老股票原始数据可到 1990/1991 年；引擎日历从 **199
 4. **核对原始字段。** 显式指定快照、`--as-of` 或 `--end` 的人读报告显示「使用已保存行情回放」，JSON 的模式为 `FROZEN_DATA_REPLAY`。事件 ID、状态码、未展示候选及完整搜索诊断可从 `brief.json` 和 `daily.json` 查到。只需要终端和 JSON 时，可以加 `--format json`。
 
 短期事件包括 `ADVANCE_FIRST_5D_V1`、`OUTLOOK_TARGET_FIRST_5D_V1`、周线对应版本，以及盘中 `ADVANCE_FIRST_{1M,5M,15M,30M,60M}_5B_V1` 和 `OUTLOOK_TARGET_FIRST_*_5B_V1`。周线另可核销 `CLOSE_BAND_2W_V1`。没有 `outlook` 字段的旧报告保持原事件清单；旧盘中报告若带周线 `2W` 观察窗，结算返回「旧观察窗与主周期不匹配」。发行、离线回放和 `settle` 使用同一组冻结交易期、价格坐标和观测截止；周中发行只从下一个完整周开始计算，日线发行跳过发行时已经开盘的会话，盘中发行只取 `start_at >= issued_at` 的主周期时隙。
+
+LIVE 历史只从上一简报实际可读后判断触达。缺发行回执或现有影线跨过发行边界时，不把它当成确定的首次触达。不复权快照的分析栏与原始栏报告的价格有冲突时，日周及盘中冻结窗口不会用该栏作确定核销。原始栏仅有收盘价时，仍可核对双方一致的收盘条件，但不能证实影线触达。
 
 `--no-weekly` 和 `--no-window-check` 分别关闭摘要的周线背景和换窗复核。主周期候选的终端摘要有规则状态计数，网页可展开「规则复核」，Markdown 列出各规则和实测值。规则状态沿用当次分析的 `PASS / FAIL / PENDING`，分别表示通过、违反和证据不足。结构化规则字段位于同目录的 `daily.json`。导出文件和目录见[找到并查看报告](#5-找到并查看报告)。
 

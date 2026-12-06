@@ -4,7 +4,7 @@
 
 ElliottWaver 是面向人工中短线分析的本地艾略特波浪工具，覆盖沪深个股、沪深京指数、美股个股与 ETF、SPX 和 NDX 等原生美股指数，以及已配置的连续交易品种。日常输入一个代码就能看中文简报，也可查阅完整规则、历史变化、原始行情和冻结回放。
 
-**ElliottWaver 1.0.0**｜[已发布的安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-100) · [验收记录](docs/reviews/v1.0.0-release-validation.md)
+**ElliottWaver 1.0.1**｜[已发布的安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-101) · [验收记录](docs/reviews/v1.0.1-release-validation.md)
 
 连续交易品种登记一次后即可输入代码分析，可用 Coinbase Exchange 公共行情、标准 CSV 或第三方行情适配器。[连续交易品种使用与接入](docs/USER_GUIDE.md#continuous-instruments)
 
@@ -166,9 +166,9 @@ LATER_SNAPSHOT='填写覆盖到期会话的快照 ID'
 - **指数信号与 ETF 成交分开研究。** 指数点位只负责判定信号，ETF 模拟使用自身开盘、报价、现金、费用和风险约束。支持固定与分批退出比较及延迟压力，不把盘中信号当作当场可成交，也不把冻结或合成成交当作实盘成交回报。 [ETF 回放与影子研究](docs/protocols/README.md#单指数-etf-执行研究)
 - **盲标与人工复核。** 可从报告导出案例，分别做独立判读、一致性评分与端点规则核对。报告会保留无候选、歧义和待证样本，方便审查数浪规则在什么地方容易分歧。 [盲标工具](docs/USER_GUIDE.md#49-盲标导出与一致性评分)
 
-验收记录涵盖离线回归、隔离安装、旧归档读回、真实停市回放和连续品种的周末简报。 [1.0.0 验收](docs/reviews/v1.0.0-release-validation.md) · [完整验收索引](docs/reviews/README.md)
+1.0.1 修正连续品种的停市观察窗、来源切换，以及共用的首次触达和核销证据检查。 [1.0.1 验收](docs/reviews/v1.0.1-release-validation.md) · [完整验收索引](docs/reviews/README.md)
 
-从 0.9.4 升级可沿用日常命令和原来的快照、报告及发行回执。第三方连续行情适配器的 `source_id` 按升级说明登记。跨版本比较时，保留原来源、复权、引擎和配置，便于归因。 [升级到 1.0.0](docs/USER_GUIDE.md#upgrade-to-100)
+从 1.0.0 升级不需要迁移快照、报告或发行回执。重新分析时，条件时间和证据错误可能得到纠正，不应把这种差异直接归因于市场变化。 [升级到 1.0.1](docs/USER_GUIDE.md#upgrade-to-101)
 
 ### 开发与技术资料
 

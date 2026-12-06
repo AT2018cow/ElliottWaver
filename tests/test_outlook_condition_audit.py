@@ -577,6 +577,13 @@ def test_typed_intraday_close_is_usable_without_a_verified_raw_wick():
     outcome = evaluate_outlook_event(spec, both_close, window)
     assert outcome.status == "CONFIRMED_FIRST" and outcome.bar_id == raw.bar_id
 
+    # Missing wicks can be tolerated for a close gate, a conflicting close cannot.
+    conflict = bundle.model_copy(
+        update={"raw_bars": (raw.model_copy(update=dict(open=152, high=152, low=152, close=152)),)}
+    )
+    window = intraday_outlook_window(conflict, bar.session_date, (period,), 1)
+    assert evaluate_outlook_event(spec, both_close, window).status == "INCOMPLETE_DATA"
+
 
 @pytest.mark.parametrize("unverified", (False, True))
 def test_typed_weekly_wicks_require_the_raw_range_of_all_frozen_sessions(unverified):

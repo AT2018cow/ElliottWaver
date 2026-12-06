@@ -4,8 +4,8 @@ from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from elliottwaver.data.adjustment import adjust_from_issuance, provider_price_scale
-from elliottwaver.data.calendar import continuous_session_open, load_calendar, session_date_at
-from elliottwaver.data.periods import as_weekly, intraday_windows
+from elliottwaver.data.calendar import continuous_session_open
+from elliottwaver.data.periods import as_weekly, intraday_gap_bounds
 from elliottwaver.data.quality import proof_gap_times
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import condition_hit
@@ -20,22 +20,11 @@ def _intraday_gaps(
 ) -> tuple[tuple[datetime, datetime], ...]:
     step = timedelta(minutes=duration)
     starts = tuple(gap for gap in proof_gap_times(bundle) if gap + step > start and gap < end)
-    if not starts:
-        return ()
-    first, last = (session_date_at(bundle.instrument, stamp) for stamp in (starts[0], starts[-1]))
-    try:
-        calendar = load_calendar(bundle.instrument, first, last)
-    except DataError:
-        ends = {}
-    else:
-        ends = {
-            a: b
-            for session in calendar.sessions
-            if first <= session.date <= last
-            for a, b in intraday_windows(session, duration)
-        }
-    slots = tuple((gap, min(ends.get(gap, gap + step), end)) for gap in starts)
-    return tuple((opened, closed) for opened, closed in slots if closed > start)
+    return tuple(
+        (opened, min(closed, end))
+        for opened, closed in intraday_gap_bounds(bundle, starts)
+        if closed > start
+    )
 
 
 def _followup_bars(
@@ -142,6 +131,7 @@ def grouping_followups(
     latest: MarketDataBundle | None,
     *,
     comparable: bool,
+    previous_visible_at: datetime | None,
 ) -> tuple[GroupingFollowup, ...]:
     """Only the named branch's own price evidence can invalidate that branch."""
     if not previous.grouping_alternatives:
@@ -150,12 +140,14 @@ def grouping_followups(
         previous.as_of,
         previous.evidence_as_of or previous.as_of,
         previous.last_bar_end_at or previous.as_of,
-        previous.outlook.issued_at if previous.outlook else previous.as_of,
+        (previous.outlook.issued_at if previous.outlook else None) or previous.as_of,
+        previous_visible_at or previous.as_of,
     )
     witness = (
         _followup_bars(previous, current, original, latest, start)
         if comparable
         and previous.mode == current.mode
+        and (previous.mode != "LIVE" or previous_visible_at is not None)
         and previous.retrospective == current.retrospective
         and original
         and latest

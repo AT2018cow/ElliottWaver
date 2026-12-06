@@ -8,6 +8,8 @@ import yaml
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
+import elliottwaver.brief as brief_module
+from elliottwaver.brief import build_brief, compare_decisions
 from elliottwaver.cli.daily import intraday_availability
 from elliottwaver.cli.main import _anchor, app
 from elliottwaver.config import Settings
@@ -20,10 +22,20 @@ from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.data.workflow import fetch_bundle
 from elliottwaver.engine.span_selector import select_anchor_details
 from elliottwaver.errors import DataError, InputError, SourceError
-from elliottwaver.evaluation.outcomes import intraday_outlook_window, outlook_window
+from elliottwaver.evaluation.events import EVENT_SPECS
+from elliottwaver.evaluation.outcomes import (
+    evaluate_outlook_event,
+    intraday_outlook_window,
+    outlook_window,
+)
+from elliottwaver.history import HistoryStore
 from elliottwaver.outlook import _periods
 from elliottwaver.schemas.market import AnalysisRequest
+from elliottwaver.schemas.outlook import OutlookCase, OutlookCondition
+from elliottwaver.schemas.wave import LevelCondition
 from elliottwaver.service import prepare_bundle
+from elliottwaver.visualization.brief_formatter import publish_brief, read_brief_report
+from elliottwaver.visualization.report_index import report_entry, write_report_index
 
 SYMBOL = "DEMO-24H"
 
@@ -301,6 +313,295 @@ def test_non_monday_week_flows_through_forecast_windows_and_settlement(tmp_path)
         audit_conditions=True,
     )
     assert settled.bars[0] == weekly.bars[-1]
+
+
+@pytest.mark.parametrize(("timeframe", "end_day", "next_end_day"), [("1d", 13, 14), ("1w", 19, 26)])
+def test_opening_halt_delays_first_trade_without_losing_daily_or_weekly_evidence(
+    tmp_path, timeframe, end_day, next_end_day
+):
+    opens, resume = at(13), at(13, 1)
+    settings = Settings(
+        **settings_values(
+            tmp_path,
+            calendar={"planned_halts": [{"start_at": opens, "end_at": resume}]},
+            options={"path": str(tmp_path / "prices.csv"), "timeframe": "1d"},
+        )
+    )
+    write_prices(tmp_path / "prices.csv", [at(day) for day in range(6, 27)])
+    req = AnalysisRequest(
+        symbol=SYMBOL, as_of=at(27), timeframe=timeframe, mode="FROZEN_DATA_REPLAY"
+    )
+    source = fetch_bundle(req, settings)
+    previous = prepare_bundle(req.model_copy(update={"as_of": opens}), source)
+    day = date(2025, 1, 12)
+    for issued, expected in (
+        (opens, end_day),
+        (at(13, 0, 10), end_day),
+        (resume, end_day),
+        (resume + timedelta(seconds=1), next_end_day),
+    ):
+        periods, _, _ = _periods(previous, day, timeframe, issued)
+        assert periods[0].end_session == date(2025, 1, expected)
+        if expected == end_day:
+            assert periods[0].start_at == resume
+    periods, _, _ = _periods(previous, day, timeframe, at(13, 0, 10))
+    result = outlook_window(source, day, periods, 1, audit_conditions=True)
+    (bar,) = result.bars
+    assert result.period_starts == (resume,)
+    assert bar.start_at == opens
+    assert bar.session_date == date(2025, 1, end_day)
+    assert result.source_bar_ids == (bar.bar_id,)
+    old = periods[0].model_copy(update={"start_at": opens})
+    assert outlook_window(source, day, (old,), 1, audit_conditions=True).bars == (bar,)
+
+
+@pytest.mark.parametrize("timeframe", ["1d", "15m"])
+@pytest.mark.parametrize(
+    ("analysis_high", "raw_high", "expected"),
+    [(170, 120, "INCOMPLETE_DATA"), (170, 170, "CONFIRMED_FIRST"), (120, 120, "EXPIRED")],
+)
+def test_typed_outlook_requires_coherent_unadjusted_raw_wick(
+    tmp_path, timeframe, analysis_high, raw_high, expected
+):
+    is_daily = timeframe == "1d"
+    span = candle_span(timeframe)
+    start = at(11)
+    path = tmp_path / "prices.csv"
+    settings = Settings(
+        **settings_values(tmp_path, options={"path": str(path), "timeframe": timeframe})
+    )
+    write_prices(path, [start - span + i * span for i in range(6)])
+    req = AnalysisRequest(
+        symbol=SYMBOL, as_of=start + 5 * span, timeframe=timeframe, mode="FROZEN_DATA_REPLAY"
+    )
+    bundle = fetch_bundle(req, settings)
+    decision = bundle.bars[0].session_date
+    previous = prepare_bundle(req.model_copy(update={"as_of": start}), bundle)
+    periods, _, _ = _periods(previous, decision, timeframe)
+    a, raw = bundle.bars[1], bundle.raw_bars[1]
+    edited = bundle.model_copy(
+        update={
+            "bars": (
+                bundle.bars[0],
+                a.model_copy(update={"high": analysis_high}),
+                *bundle.bars[2:],
+            ),
+            "raw_bars": (
+                bundle.raw_bars[0],
+                raw.model_copy(update={"high": raw_high}),
+                *bundle.raw_bars[2:],
+            ),
+        }
+    )
+    store = SnapshotStore(tmp_path / "verified")
+    source = store.load(store.save(edited))
+    coordinate = source.provenance.price_coordinate_id
+    case = OutlookCase(
+        scenario_id="checked",
+        structure_key="checked",
+        slot="PRIMARY",
+        advance_direction="UP",
+        condition_audit_version="typed-v1",
+        conditions=(
+            OutlookCondition(
+                role="ADVANCE",
+                condition=LevelCondition(
+                    kind="CONFIRMATION",
+                    side="HIGH",
+                    op=">=",
+                    price=150,
+                    coordinate_id=coordinate,
+                    active_from=start,
+                    reason="advance",
+                ),
+            ),
+            OutlookCondition(
+                role="INVALIDATION",
+                condition=LevelCondition(
+                    kind="INVALIDATION",
+                    side="LOW",
+                    op="<",
+                    price=50,
+                    coordinate_id=coordinate,
+                    active_from=start,
+                    reason="stop",
+                ),
+            ),
+        ),
+    )
+    window = (
+        outlook_window(source, decision, periods, 5, audit_conditions=True)
+        if is_daily
+        else intraday_outlook_window(source, decision, periods, 5)
+    )
+    event = EVENT_SPECS["ADVANCE_FIRST_5D_V1" if is_daily else "ADVANCE_FIRST_15M_5B_V1"]
+    outcome = evaluate_outlook_event(event, case, window)
+    assert outcome.status == expected
+    advance = outcome.condition_audit.first_touches[0]
+    if expected == "CONFIRMED_FIRST":
+        assert (advance.observed_price, advance.bar_id) == (170, source.raw_bars[1].bar_id)
+    else:
+        assert advance.observed_price is None and advance.bar_id is None
+
+
+@pytest.mark.parametrize(
+    ("issued_minute", "omit_fragment", "event_status", "hard_invalidated"),
+    [
+        (10, True, "TRIGGERED", True),
+        (4, True, "OBSERVED_AFTER_GAP", False),
+        (10, False, "TRIGGERED", True),
+    ],
+)
+def test_primary_followup_checks_exact_end_of_missing_halt_fragment(
+    tmp_path, issued_minute, omit_fragment, event_status, hard_invalidated
+):
+    values = settings_values(
+        tmp_path,
+        calendar={"planned_halts": [{"start_at": at(11, 0, 7), "end_at": at(11, 0, 20)}]},
+    )
+    values["analysis"].update(
+        engine_profile="classical_v1", scales=(0.5, 1.7), min_anchor_bars=6, max_analysis_bars=130
+    )
+    values["search"] = {"max_subwave_depth": 0, "max_expansions": 12000}
+    values["scoring"] = {"min_coverage": 0, "min_quality": 0}
+    settings = Settings(**values)
+    instrument = configured_instrument(SYMBOL, settings.continuous_instruments)
+    calendar = load_calendar(instrument, date(2025, 1, 9), date(2025, 1, 11))
+    slots = [
+        (s, e)
+        for session in calendar.sessions
+        for s, e in intraday_windows(session, 15)
+        if at(9) <= s < at(11, 0, 30) and (s != at(11) or not omit_fragment)
+    ]
+    prices = (100, 97, 93, 99, 107, 103, 111, 120, 114, 109, 101, 96, 100, 107, 114, 110)
+    with (tmp_path / "prices.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["start_at", "end_at", "open", "high", "low", "close"])
+        for i, (s, e) in enumerate(slots):
+            p = prices[i % len(prices)] + i * 0.05
+            writer.writerow(
+                [
+                    s.isoformat(),
+                    e.isoformat(),
+                    p,
+                    180 if s == at(11, 0, 20) else p + 0.5,
+                    p - 0.5,
+                    p,
+                ]
+            )
+    req = AnalysisRequest(
+        symbol=SYMBOL, timeframe="15m", as_of=at(11, 0, 30), mode="FROZEN_DATA_REPLAY"
+    )
+    source = fetch_bundle(req, settings)
+    issuer = at(11, 0, issued_minute)
+    prior = build_brief(
+        req.model_copy(update={"as_of": issuer, "bar_end_at": at(11)}),
+        source,
+        settings,
+        include_weekly=False,
+        check_windows=False,
+    )
+    current = build_brief(req, source, settings, include_weekly=False, check_windows=False)
+    level = LevelCondition(
+        kind="INVALIDATION",
+        side="HIGH",
+        op=">",
+        price=150,
+        active_from=issuer,
+        coordinate_id=prior.brief.price_coordinate_id,
+        reason="fixed test condition",
+    )
+    primary = prior.brief.cards[0].model_copy(update={"conditions": (level,)})
+    before = prior.brief.model_copy(
+        update={"cards": (primary,), "outlook": None, "grouping_alternatives": (), "reading": None}
+    )
+    compared = compare_decisions(
+        before,
+        current.brief,
+        previous_source=source,
+        current_source=source,
+        previous_result=prior.result,
+        current_result=current.result,
+    )
+    (event,) = (event for event in compared.events if event.get("kind") == "INVALIDATION")
+    assert (event["status"], event["observed"]) == (event_status, 180)
+    assert (compared.change == "HARD_INVALIDATED") == hard_invalidated
+
+
+@pytest.mark.parametrize(("new_tail", "live"), [(18, False), (19, False), (20, False), (18, True)])
+def test_continuous_catalog_exposes_each_source_and_verified_current_archive(
+    tmp_path, monkeypatch, new_tail, live
+):
+    root = tmp_path / "reports"
+    history = HistoryStore(tmp_path / "history")
+    archives = []
+
+    class LiveAdapter:
+        native_timeframes = ("1d",)
+        parser_version = "fixture-v1"
+        historical_only = False
+
+        def __init__(self, received):
+            self.received = received
+
+        def candles(self, timeframe, start, end):
+            for day in range(72, 0, -1):
+                stamp = at(19) - timedelta(days=day)
+                if start <= stamp < end:
+                    price = 100 + day % 14
+                    yield Candle(stamp, price, price + 0.5, price - 0.5, price, self.received)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    for index, (market, end) in enumerate([("original", at(19)), ("replacement", at(new_tail))]):
+        path = tmp_path / (market + ".csv")
+        if live:
+            clock = at(19, 0, index + 1)
+            monkeypatch.setattr(brief_module, "datetime", Clock)
+            values = settings_values(
+                tmp_path,
+                adapter="fixture",
+                source_id=market,
+                options={},
+                calendar={"delay_seconds": 3600 * index},
+            )
+            mode, provider = "LIVE", LiveAdapter(clock)
+        else:
+            clock = end
+            write_prices(path, [end - timedelta(days=i) for i in range(72, 0, -1)])
+            values = settings_values(
+                tmp_path, source_id=market, options={"path": str(path), "timeframe": "1d"}
+            )
+            mode, provider = "FROZEN_DATA_REPLAY", None
+        values["analysis"].update(engine_profile="classic_v4", min_anchor_bars=6)
+        values["search"] = {"max_subwave_depth": 0, "max_expansions": 12000}
+        settings = Settings(**values)
+        req = AnalysisRequest(symbol=SYMBOL, timeframe="1d", as_of=clock, mode=mode)
+        source = fetch_bundle(req, settings, provider=provider)
+        run = build_brief(req, source, settings, include_weekly=False, check_windows=False)
+        archive = publish_brief(run, root, formats=("md",), clock=lambda t=clock: t)
+        brief, _ = read_brief_report(archive)
+        assert (brief.mode, brief.last_bar_end_at) == (mode, end)
+        history.register(brief, archive)
+        archives.append((archive, brief.feed))
+    (old, _), (new, current_feed) = archives
+    assert history.query(SYMBOL, feed=current_feed)[0]["report_path"] == str(new)
+    catalog = write_report_index(root / SYMBOL, current_report=new)
+    assert report_entry(new) == catalog
+    old_link, new_link = (
+        (folder / "report.md").relative_to(catalog.parent).as_posix() for folder in (old, new)
+    )
+    header = "最新实时报告" if live else "回放和演示"
+    top, source_section = catalog.read_text().split(f"<h2>{header}</h2>", 1)
+    assert "本次报告" in top and new_link in top and old_link not in top
+    assert old_link in source_section and new_link in source_section
+    (new / "report.md").write_text("corrupt")
+    catalog = write_report_index(root / SYMBOL, current_report=new)
+    assert new_link not in catalog.read_text()
+    assert old_link in catalog.read_text()
 
 
 def test_coinbase_pagination_receipts_and_symbol_binding(tmp_path, monkeypatch):

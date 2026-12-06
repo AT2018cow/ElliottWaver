@@ -17,12 +17,17 @@ from elliottwaver.brief import (
 from elliottwaver.config import Settings
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.data.snapshots import SnapshotStore
+from elliottwaver.errors import DataError
 from elliottwaver.evaluation.decisions import evaluate_protocol
 from elliottwaver.evaluation.features import CLASSICAL_FEATURE_VERSION
 from elliottwaver.history import HistoryStore
 from elliottwaver.schemas.market import AnalysisRequest
 from elliottwaver.schemas.wave import WaveParentOption
-from elliottwaver.visualization.brief_formatter import publish_brief, read_brief_report
+from elliottwaver.visualization.brief_formatter import (
+    publish_brief,
+    read_brief_report,
+    read_issuance,
+)
 
 _SEGMENT = (108, 100, 120, 110, 150, 144, 147, 140, 147, 144, 152, 148)
 _B8 = 116
@@ -82,7 +87,7 @@ def _price_path(suffix, *, segment=_SEGMENT):
     return rows, run
 
 
-def _compare(before, after, *, current=None, result=None):
+def _compare(before, after, *, current=None, result=None, previous_visible_at=None):
     return compare_decisions(
         before.brief,
         current or after.brief,
@@ -90,6 +95,7 @@ def _compare(before, after, *, current=None, result=None):
         current_result=result or after.result,
         previous_source=before.source,
         current_source=after.source,
+        previous_visible_at=previous_visible_at,
     )
 
 
@@ -261,7 +267,7 @@ def test_live_intraday_history_does_not_hard_invalidate_with_an_unreceived_bar(m
     source = (*rows[: _B8 + 1], late, rows[_B8 + 2])
     now = nominal
     early_followup = run(_B8 + 2, bars=source, receipt=now)
-    unseen = _compare(early, early_followup)
+    unseen = _compare(early, early_followup, previous_visible_at=early.brief.as_of)
     assert unseen.change != "HARD_INVALIDATED"
     assert not unseen.triggered_conditions
     assert [
@@ -271,10 +277,61 @@ def test_live_intraday_history_does_not_hard_invalidate_with_an_unreceived_bar(m
     ] == [(rows[_B8 + 2].bar_id, "OBSERVED_AFTER_GAP")]
     now = received
     late_followup = run(_B8 + 2, bars=source, receipt=now)
-    arrived = _compare(early, late_followup)
+    arrived = _compare(early, late_followup, previous_visible_at=early.brief.as_of)
     assert arrived.change == "HARD_INVALIDATED"
     (event,) = (item for item in arrived.events if item.get("kind") == "INVALIDATION")
     assert (event["bar_id"], event["observable_at"]) == (late.bar_id, received.isoformat())
+
+
+def test_intraday_history_uses_the_verified_live_publication_boundary(tmp_path, monkeypatch):
+    rows, run = _price_path([96, 106])
+    first_hit = rows[_B8 + 1]
+    now = rows[_B8].usable_at
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    def unavailable(*_args, **_kwargs):
+        raise DataError("no verified forward calendar")
+
+    monkeypatch.setattr(briefing, "datetime", Clock)
+    with monkeypatch.context() as patch:
+        patch.setattr("elliottwaver.outlook.load_calendar", unavailable)
+        early = run(_B8, receipt=now)
+    assert early.brief.outlook.status == "UNAVAILABLE" and not early.brief.outlook.periods
+    assert any(
+        item.kind == "INVALIDATION" and item.price == 100
+        for item in early.brief.cards[0].conditions
+    )
+    now = rows[_B8 + 2].usable_at
+    after = run(_B8 + 2, receipt=now)
+    for key, readable_at, should_trigger in (
+        ("before_hit", first_hit.start_at, True),
+        ("mid_bar", first_hit.start_at + timedelta(minutes=1), False),
+        ("after_hit", first_hit.end_at + timedelta(minutes=1), False),
+    ):
+        folder = publish_brief(early, tmp_path / key, (), clock=lambda t=readable_at: t)
+        before, before_result = read_brief_report(folder)
+        assert read_issuance(folder, before) == readable_at
+        updated = attach_previous(
+            after,
+            before,
+            str(folder),
+            previous_source=early.source,
+            current_source=after.source,
+            previous_result=before_result,
+        ).brief.previous
+        invalidations = [event for event in updated.events if event.get("kind") == "INVALIDATION"]
+        assert (updated.change == "HARD_INVALIDATED") == should_trigger
+        assert [event["bar_id"] for event in invalidations] == (
+            [first_hit.bar_id] if should_trigger else []
+        )
+        assert all(
+            hit.observable_at >= readable_at for f in updated.grouping_followups for hit in f.hits
+        )
+    assert not _compare(early, after).triggered_conditions
 
 
 @pytest.mark.parametrize("inside_gap", (True, False))

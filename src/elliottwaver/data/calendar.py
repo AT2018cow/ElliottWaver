@@ -30,6 +30,11 @@ class Session:
             return ((self.open_at, self.break_start), (self.break_end, self.close_at))
         return ((self.open_at, self.close_at),)
 
+    @property
+    def first_trade_at(self) -> datetime:
+        """Start of tradable time, distinct from a continuous daily candle's label."""
+        return self.trading_segments[0][0]
+
 
 @dataclass(frozen=True)
 class TradingCalendar:

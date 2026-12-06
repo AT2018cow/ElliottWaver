@@ -11,6 +11,7 @@ from elliottwaver.data.calendar import (
     instrument_bar_window,
     intraday_delay,
     load_calendar,
+    session_date_at,
     week_key,
 )
 from elliottwaver.data.resample import weekly_bars
@@ -27,14 +28,17 @@ def bar_available(bar: Bar, raw: Bar, live: bool) -> datetime:
     return max(nominal, raw.observed_at, bar.observed_at) if live else nominal
 
 
-def coherent_bar_prices(bar: Bar, raw: Bar, adjustment: str) -> bool:
-    """A series declaring no price adjustment must agree with its raw witness."""
-    return adjustment not in {"none", "synthetic_no_actions"} or (
-        bar.open,
-        bar.high,
-        bar.low,
-        bar.close,
-    ) == (raw.open, raw.high, raw.low, raw.close)
+def coherent_bar_prices(
+    bar: Bar, raw: Bar, adjustment: str, *, allow_close_only: bool = False
+) -> bool:
+    """Compare the prices a pair can attest without a coordinate conversion."""
+    if adjustment not in {"none", "synthetic_no_actions"}:
+        return True
+    if allow_close_only and (bar.range_source != "OHLC" or raw.range_source != "OHLC"):
+        # A missing range cannot contradict a known one or attest its wicks.
+        # The caller must still require both ranges for any wick condition.
+        return bar.close == raw.close
+    return (bar.open, bar.high, bar.low, bar.close) == (raw.open, raw.high, raw.low, raw.close)
 
 
 def daily_window(
@@ -135,6 +139,31 @@ def intraday_windows(session: Session, duration_minutes: int, *, auction_sparse=
             if not (auction_sparse and duration_minutes == 1 and sina_auction_empty(start)):
                 yield start, closed
             start = closed
+
+
+def intraday_gap_bounds(
+    bundle: MarketDataBundle, starts: Sequence[datetime]
+) -> tuple[tuple[datetime, datetime], ...]:
+    """Use verified slot ends when a gap may be a halt-clipped candle."""
+    duration = minutes(bundle.timeframe)
+    if not starts or duration is None:
+        return ()
+    step = timedelta(minutes=duration)
+    days = {session_date_at(bundle.instrument, stamp) for stamp in starts}
+    try:
+        calendar = load_calendar(bundle.instrument, min(days), max(days))
+    except DataError:
+        ends = {}
+    else:
+        wanted = set(starts)
+        ends = {
+            opened: closed
+            for session in calendar.sessions
+            if session.date in days
+            for opened, closed in intraday_windows(session, duration)
+            if opened in wanted
+        }
+    return tuple((stamp, ends.get(stamp, stamp + step)) for stamp in starts)
 
 
 def target_session(

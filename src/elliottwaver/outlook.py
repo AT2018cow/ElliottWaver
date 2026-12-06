@@ -97,11 +97,11 @@ def _schedule(
             selected = [
                 (slot, session)
                 for slot, session in enumerate(future, 1)
-                if session.open_at >= issued_at
+                if session.first_trade_at >= issued_at
             ][:horizon]
             periods = tuple(
                 OutlookPeriod(
-                    start_at=session.open_at,
+                    start_at=session.first_trade_at,
                     end_session=session.date,
                     end_at=session.close_at,
                     sessions=(session.date,),
@@ -124,11 +124,11 @@ def _schedule(
             selected = [
                 (slot, sessions)
                 for slot, (_, sessions) in enumerate(groups, 1)
-                if sessions[0].open_at >= issued_at
+                if sessions[0].first_trade_at >= issued_at
             ][:horizon]
             periods = tuple(
                 OutlookPeriod(
-                    start_at=sessions[0].open_at,
+                    start_at=sessions[0].first_trade_at,
                     end_session=sessions[-1].date,
                     end_at=sessions[-1].close_at,
                     sessions=tuple(session.date for session in sessions),

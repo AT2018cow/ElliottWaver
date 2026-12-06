@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from elliottwaver.brief_grouping import grouping_followups
@@ -16,7 +16,9 @@ from elliottwaver.data.periods import (
     as_weekly,
     available_pairs,
     background_bundle,
+    coherent_bar_prices,
     covers_daily_session,
+    intraday_gap_bounds,
 )
 from elliottwaver.data.quality import missing_intervals
 from elliottwaver.engine.classical_guidance import (
@@ -1554,6 +1556,8 @@ def _intraday_triggered_conditions(
     current: Brief,
     previous_source: MarketDataBundle | None,
     current_source: MarketDataBundle | None,
+    *,
+    previous_visible_at: datetime | None,
 ) -> tuple[tuple[LevelCondition, ...], tuple[dict, ...], str | None]:
     if (
         not previous.cards
@@ -1563,6 +1567,8 @@ def _intraday_triggered_conditions(
         or current.last_bar_end_at is None
     ):
         return (), (), None
+    if previous.mode == "LIVE" and previous_visible_at is None:
+        return (), (), "INCOMPLETE_DATA: 上次摘要没有可核实的发行收据"
     if any(
         condition.coordinate_id != previous.price_coordinate_id
         for condition in previous.cards[0].conditions
@@ -1583,29 +1589,33 @@ def _intraday_triggered_conditions(
     classical = previous.engine_version.endswith(
         "/classical_v1"
     ) and current.engine_version.endswith("/classical_v1")
-    receipt_cutoff = (
-        (current.evidence_as_of or current.as_of) if classical and current.mode == "LIVE" else None
-    )
+    receipt_cutoff = (current.evidence_as_of or current.as_of) if current.mode == "LIVE" else None
     start = max(
         previous.last_bar_end_at,
         previous.as_of,
         previous.evidence_as_of or previous.as_of,
         issued_at or previous.as_of,
+        previous_visible_at or previous.as_of,
     )
     end = current.last_bar_end_at
     qfq = previous.adjustment == "basis_date_qfq"
     span_start = previous.last_bar_end_at if classical else start
-    duration = timedelta(minutes=int(current.timeframe[:-1]))
-    gaps = {
-        gap: gap + duration for gap in missing_intervals(current_source) if span_start <= gap < end
-    }
+    missing = tuple(gap for gap in missing_intervals(current_source) if span_start <= gap < end)
+    gaps = dict(intraday_gap_bounds(current_source, missing))
     observed_pairs = []
     for analysis, raw in zip(current_source.bars, current_source.raw_bars, strict=True):
         if not (span_start <= raw.start_at and start < raw.end_at <= end):
             continue
         pricing = raw if qfq else analysis
         known_at = max(analysis.usable_at, raw.usable_at) if classical else pricing.usable_at
-        if known_at > current.as_of or not pricing.is_final or (classical and not raw.is_final):
+        if (
+            known_at > current.as_of
+            or not pricing.is_final
+            or (classical and not raw.is_final)
+            or not coherent_bar_prices(
+                analysis, raw, current_source.provenance.adjustment, allow_close_only=classical
+            )
+        ):
             if classical:
                 gaps[raw.start_at] = raw.end_at
             continue
@@ -1718,7 +1728,13 @@ def _triggered_conditions(
     if current.timeframe.endswith("m"):
         if not scope_comparable or not revision_comparable:
             return (), (), None
-        return _intraday_triggered_conditions(previous, current, previous_source, current_source)
+        return _intraday_triggered_conditions(
+            previous,
+            current,
+            previous_source,
+            current_source,
+            previous_visible_at=previous_visible_at,
+        )
     if (
         not previous.cards
         or previous_source is None
@@ -1985,6 +2001,7 @@ def compare_decisions(
         previous_source,
         current_source,
         comparable=scope_change is None and revision_state == "NONE",
+        previous_visible_at=previous_visible_at,
     )
     structure_change, structure_reason, structure_events = _structure_transition(
         previous,

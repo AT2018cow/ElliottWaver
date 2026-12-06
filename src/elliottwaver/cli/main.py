@@ -176,7 +176,7 @@ def _refresh_report_entry(output: Path) -> None:
     if output.parent.parent.name != "archive":
         return
     try:
-        write_report_index(output.parents[2])
+        write_report_index(output.parents[2], current_report=output)
     except OSError as exc:
         Console(stderr=True).print(f"报告已保存，入口页更新失败 · {exc}", markup=False)
 

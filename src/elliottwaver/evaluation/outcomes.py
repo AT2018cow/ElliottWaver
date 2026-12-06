@@ -9,6 +9,7 @@ from elliottwaver.data.calendar import load_calendar, session_label_cutoff, week
 from elliottwaver.data.periods import (
     available_pairs,
     bar_available,
+    coherent_bar_prices,
     covers_daily_session,
     intraday_windows,
 )
@@ -322,17 +323,34 @@ def outlook_window(
     observed = max(observed_dates, default=decision)
     expected = {day for period in selected for day in period.sessions}
     coverage = {p.end_session: (p.start_at, p.end_at) for p in selected} if not weekly else {}
-    if weekly and expected:
+    continuous = bundle.instrument.continuous_calendar is not None
+    timing_mismatches = set()
+    if (weekly or continuous) and expected:
         try:
             calendar = load_calendar(bundle.instrument, min(expected), max(expected))
         except DataError:
-            pass
+            if continuous:
+                coverage = {}
+                timing_mismatches.update(p.end_session for p in selected)
         else:
+            sessions = {s.date: s for s in calendar.sessions if s.date in expected}
+            # Native continuous candles keep their nominal label even when the
+            # frozen observation window cannot start until the opening halt ends.
             coverage = {
-                session.date: (session.open_at, session.close_at)
-                for session in calendar.sessions
-                if session.date in expected
+                day: (session.open_at, session.close_at) for day, session in sessions.items()
             }
+            if continuous:
+                for period in selected:
+                    first = sessions.get(period.sessions[0])
+                    last = sessions.get(period.end_session)
+                    if (
+                        first is None
+                        or last is None
+                        # Older archives froze nominal opens. Keep their issued schedule.
+                        or period.start_at not in {first.open_at, first.first_trade_at}
+                        or period.end_at != last.close_at
+                    ):
+                        timing_mismatches.add(period.end_session)
     physical_pairs = {
         bar.session_date: (bar, raw)
         for bar, raw in zip(analyzed_daily, raw_daily, strict=True)
@@ -344,6 +362,7 @@ def outlook_window(
         if (bounds := coverage.get(bar.session_date)) is not None
         and (pair := physical_pairs.get(bar.session_date)) is not None
         and covers_daily_session(*pair, bundle, bar.session_date, *bounds)
+        and coherent_bar_prices(*pair, bundle.provenance.adjustment, allow_close_only=True)
         and (ready := available(bar)) is not None
     )
     if qfq and eligible:
@@ -389,7 +408,7 @@ def outlook_window(
         declared = tuple(declared_weeks.get(week_key(day, bundle.instrument.week_start), ()))
         if not weekly:
             declared = (day,) if day in declared else ()
-        if day <= observed and declared != period.sessions:
+        if day in timing_mismatches or (day <= observed and declared != period.sessions):
             mismatches.add(day)
             bars.append(None)
             closing.append(None)
@@ -505,7 +524,7 @@ def live_legacy_window(
         members = tuple((session,) for session in following[:horizon])
     official = {
         group[-1].date: OutlookPeriod(
-            start_at=group[0].open_at,
+            start_at=group[0].first_trade_at,
             end_at=group[-1].close_at,
             end_session=group[-1].date,
             sessions=tuple(session.date for session in group),
@@ -585,7 +604,11 @@ def intraday_outlook_window(
             if available > receipt_cutoff:
                 continue
         observed.append((bar, available))
-        if (bar.start_at, bar.end_at) in wanted:
+        if (
+            (bar.start_at, bar.end_at) in wanted
+            and (bar.start_at, bar.end_at) == (raw.start_at, raw.end_at)
+            and coherent_bar_prices(bar, raw, bundle.provenance.adjustment, allow_close_only=True)
+        ):
             selected_bar = raw if qfq else bar
             eligible.append(selected_bar.model_copy(update={"available_at": available}))
             source_ids[bar.start_at] = raw.bar_id

@@ -19,7 +19,11 @@ from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.engine.indicators import calculate
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import EVENT_SPECS, INTRADAY_EVENTS
-from elliottwaver.evaluation.index_plans import apply_published_cancellation, settle_index_track
+from elliottwaver.evaluation.index_plans import (
+    apply_published_cancellation,
+    settle_equity_intraday_track,
+    settle_index_track,
+)
 from elliottwaver.evaluation.outcomes import (
     Outcome,
     OutcomeWindow,
@@ -31,7 +35,11 @@ from elliottwaver.evaluation.outcomes import (
     outcome_window,
     outlook_window,
 )
-from elliottwaver.forecast import ModelRegistry
+from elliottwaver.evaluation.us23h_support import US23H_TESTS, us23h_support
+from elliottwaver.forecast import ModelRegistry, phase_bins_supported
+from elliottwaver.history import HistoryStore
+from elliottwaver.index_guidance import transition_plan_digest
+from elliottwaver.index_intraday import ParentIssuance
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_plan import PlanTransition
 from elliottwaver.schemas.market import AnalysisRequest, Contract, MarketDataBundle
@@ -140,6 +148,101 @@ class SettlementStore:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "settlements.sqlite3"
+        self._initialize()
+
+    def settle_equity_intraday_guidance(
+        self,
+        brief: Brief,
+        report_path: Path,
+        source: MarketDataBundle,
+        *,
+        receipt_cutoff: datetime | None = None,
+    ) -> list[dict]:
+        if brief.index_context is None or brief.index_context.intraday is None:
+            return []
+        tracks = tuple(track for track in brief.index_context.intraday.tracks if track.lifecycle)
+        if not tracks:
+            return []
+        brief, _ = read_brief_report(report_path, expected_digest=brief.brief_digest)
+        intraday = brief.index_context.intraday if brief.index_context else None
+        tracks = tuple(track for track in intraday.tracks if track.lifecycle) if intraday else ()
+        if not tracks:
+            return []
+        if brief.mode == "LIVE" and source.provenance.frozen_source:
+            raise DataError("SETTLEMENT_SOURCE_RETROSPECTIVE: live outcomes require live evidence")
+        readable = (
+            read_issuance(report_path, brief)
+            if brief.mode == "LIVE"
+            else brief.outlook.issued_at
+            if brief.outlook
+            else brief.as_of
+        )
+        cutoff = receipt_cutoff or source.as_of
+        if readable is None or cutoff < readable or source.as_of < brief.as_of:
+            raise DataError("EQUITY_PLAN_INTRADAY_OBSERVATION_UNCOVERED")
+        index = HistoryStore(self.root, read_only=True)
+        if not index.path.is_file():
+            raise DataError("EQUITY_PLAN_INTRADAY_ORIGIN_UNAVAILABLE")
+        snapshots = SnapshotStore(self.root)
+        rows = []
+        for track in tracks:
+            parent_row = index.by_digest(track.parent_brief_digest)
+            if parent_row is None:
+                raise DataError("EQUITY_PLAN_INTRADAY_ORIGIN_UNAVAILABLE")
+            parent = index.load(parent_row)
+            origin_at = (
+                read_issuance(Path(parent_row["report_path"]), parent)
+                if parent.mode == "LIVE"
+                else parent.outlook.issued_at
+                if parent.outlook
+                else parent.as_of
+            )
+            if (
+                origin_at is None
+                or origin_at > brief.as_of
+                or (parent.mode, parent.symbol, parent.retrospective)
+                != (brief.mode, brief.symbol, brief.retrospective)
+                or parent.us_equity_calendar != brief.us_equity_calendar
+                or parent.us_native_index_calendar != brief.us_native_index_calendar
+                or parent.index_guidance is None
+            ):
+                raise DataError("EQUITY_PLAN_INTRADAY_ORIGIN_MISMATCH")
+            plan = next(
+                (
+                    candidate.plan
+                    for candidate in parent.index_guidance.tracks
+                    if candidate.plan is not None
+                    and digest(candidate.plan) == track.plan_digest
+                    and any(
+                        event.reason == "PLAN_ISSUED"
+                        and transition_plan_digest(candidate, event) == track.plan_digest
+                        for event in candidate.transitions
+                    )
+                ),
+                None,
+            )
+            if plan is None:
+                raise DataError("EQUITY_PLAN_INTRADAY_ORIGIN_MISMATCH")
+            origin = ParentIssuance(
+                parent.brief_digest, origin_at, snapshots.load(plan.input_snapshot_id), digest(plan)
+            )
+            cancellation = index.equity_cancellation(
+                plan, retrospective=brief.retrospective, visible_by=cutoff
+            )
+            rows.append(
+                settle_equity_intraday_track(
+                    plan,
+                    track,
+                    origin,
+                    source,
+                    receipt_cutoff=cutoff,
+                    cancellation=cancellation,
+                )
+            )
+        self._record_plan_rows(brief, rows)
+        return rows
+
+    def _initialize(self) -> None:
         with closing(sqlite3.connect(self.path)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute(
@@ -236,7 +339,8 @@ class SettlementStore:
             return []
         rows = []
         for track in brief.index_guidance.tracks:
-            if track.plan is None:
+            if track.plan is None or track.intraday_witness is not None:
+                # A daily candle cannot re-evaluate already published 15-minute evidence.
                 continue
             row = settle_index_track(track, source, receipt_cutoff=receipt_cutoff)
             cancellation = (cancellations or {}).get(row["plan_digest"])
@@ -246,6 +350,10 @@ class SettlementStore:
             ):
                 row = apply_published_cancellation(row, cancellation)
             rows.append(row)
+        self._record_plan_rows(brief, rows)
+        return rows
+
+    def _record_plan_rows(self, brief: Brief, rows: list[dict]) -> None:
         with closing(sqlite3.connect(self.path)) as db:
             db.executemany(
                 """
@@ -268,7 +376,6 @@ class SettlementStore:
                 ),
             )
             db.commit()
-        return rows
 
     def register_brief(self, brief: Brief, report_path: Path) -> int:
         """Insert pending keys for a brief; existing keys are left untouched."""
@@ -473,6 +580,20 @@ class SettlementStore:
             source_bundle.instrument.canonical_symbol != brief.symbol
             or source_bundle.provenance.feed != brief.feed
             or source_bundle.provenance.adjustment != brief.adjustment
+            or source_bundle.instrument.us_equity_calendar != brief.us_equity_calendar
+            or source_bundle.instrument.us_native_index_calendar != brief.us_native_index_calendar
+            or (
+                result.instrument.scoped_us_calendar is not None
+                and (
+                    not source_bundle.instrument.identity_verified
+                    or source_bundle.instrument.instrument_id != result.instrument.instrument_id
+                    or (
+                        brief.forecast_market is not None
+                        and source_bundle.provenance.nominal_session_delay_minutes
+                        != brief.forecast_market.nominal_delay_minutes
+                    )
+                )
+            )
             or (
                 brief.continuous_instrument_id is not None
                 and source_bundle.instrument.instrument_id != brief.continuous_instrument_id
@@ -591,17 +712,21 @@ class SettlementStore:
                             require_actual_receipt=require_receipt,
                             audit_conditions=typed,
                         )
-                elif brief.mode == "LIVE":
+                elif brief.mode == "LIVE" or source_bundle.instrument.scoped_us_calendar:
                     if horizon not in legacy_windows:
+                        live = brief.mode == "LIVE"
                         legacy_windows[horizon] = live_legacy_window(
                             source_bundle,
                             brief.market_asof,
                             horizon,
-                            readable_at=readable_at,
+                            readable_at=readable_at
+                            if live
+                            else (outlook.issued_at if outlook else brief.as_of),
                             issuance_factors=issuance_factors,
                             issuance_dates=brief.outcome_dates,
-                            outcome_as_of=received_by,
+                            outcome_as_of=received_by if live else None,
                             price_scale=price_scale,
+                            require_actual_receipt=live,
                         )
                     window = legacy_windows[horizon]
                 else:
@@ -724,8 +849,8 @@ class SupportTestReceipt(Contract):
     exit_code: StrictInt
 
 
-def _support_tests(directory: Path | None, at: datetime) -> tuple[dict, dict]:
-    statuses = dict.fromkeys(SUPPORT_TESTS, "UNVERIFIED")
+def _support_tests(directory: Path | None, at: datetime, names=SUPPORT_TESTS) -> tuple[dict, dict]:
+    statuses = dict.fromkeys(names, "UNVERIFIED")
     evidence = {}
     if directory is None:
         return statuses, evidence
@@ -736,7 +861,7 @@ def _support_tests(directory: Path | None, at: datetime) -> tuple[dict, dict]:
         test_inputs_sha256 = None
     if test_inputs_sha256 is None:
         return statuses, evidence
-    for name in SUPPORT_TESTS:
+    for name in names:
         path = directory / (Path(name).stem + ".json")
         try:
             receipt = SupportTestReceipt.model_validate_json(path.read_text())
@@ -760,15 +885,41 @@ def support_matrix(
     brief: Brief | None = None,
     at: datetime | None = None,
     test_receipts: Path | None = None,
+    us23h_seal: Path | None = None,
+    us23h_audit: Path | None = None,
+    us23h_offline_ledger: Path | None = None,
+    us23h_test_root: Path | None = None,
+    us23h_wheel: Path | None = None,
+    us23h_install_receipt: Path | None = None,
+    us23h_shadow_result: Path | None = None,
+    us23h_shadow_seal: Path | None = None,
+    us23h_recognition_result: Path | None = None,
 ) -> dict:
     """Describe event support, research reports and verified operational applicability."""
     summary = model_summary or {}
     cohorts = list(summary["cohorts"].values()) if "cohorts" in summary else [summary]
     when = at or datetime.now(UTC)
-    tests, test_evidence = _support_tests(test_receipts, when)
+    all_tests, test_evidence = _support_tests(
+        test_receipts, when, tuple(dict.fromkeys((*SUPPORT_TESTS, *US23H_TESTS)))
+    )
+    tests = {name: all_tests[name] for name in SUPPORT_TESTS}
     instrument = (
         route_symbol(brief.symbol)
         if brief is not None and brief.continuous_instrument_id is None
+        else None
+    )
+    profile = (brief.us_equity_calendar or brief.us_native_index_calendar) if brief else None
+    market = brief.forecast_market if brief else None
+    scoped_filters = dict(
+        session_profile=profile,
+        instrument_id=market.instrument_id if market else None,
+        nominal_delay_minutes=market.nominal_delay_minutes if market else None,
+    )
+    decision_at = (
+        brief.outlook.issued_at
+        if profile and brief and brief.outlook is not None and brief.mode == "LIVE"
+        else brief.as_of
+        if brief
         else None
     )
     active = {}
@@ -778,12 +929,12 @@ def support_matrix(
         and brief is not None
         and instrument is not None
         and not brief.retrospective
-        and when >= brief.as_of
+        and when >= decision_at
     ):
         active = {
             item["model_id"]: item
             for item in registry.active_models_at(
-                at or brief.as_of,
+                at or decision_at,
                 engine_version=brief.engine_version.removesuffix("/classical_v1")
                 .removesuffix("/hierarchical_v1")
                 .rsplit("/", 1)[0],
@@ -794,6 +945,7 @@ def support_matrix(
                 symbol=brief.symbol,
                 feed=brief.feed,
                 adjustment=brief.adjustment,
+                **scoped_filters,
             )
         }
         for forecast in brief.forecasts:
@@ -801,7 +953,16 @@ def support_matrix(
             if record is None or forecast.status != "APPROVED":
                 continue
             model = record["model"]
-            if model["models"].get(forecast.event_id, {}).get("status") != "APPROVED":
+            entry = model["models"].get(forecast.event_id, {})
+            if entry.get("status") != "APPROVED":
+                continue
+            if profile and (
+                market is None
+                or forecast.signal_phase != market.signal_phase
+                or not phase_bins_supported(
+                    entry, brief.symbol, market.signal_phase, forecast.probabilities or {}
+                )
+            ):
                 continue
             spec = EVENT_SPECS.get(forecast.event_id)
             if (
@@ -824,8 +985,15 @@ def support_matrix(
                     "scenario_id": forecast.scenario_id,
                     "approved_at": record["approved_at"],
                     "scope": scope,
+                    **({"signal_phase": market.signal_phase} if market is not None else {}),
                 }
             )
+    if profile:
+        for item in active.values():
+            scope = item["model"]["scope"]
+            if any(cohort.get("scope") == scope for cohort in cohorts):
+                continue
+            cohorts.append({"scope": scope})
     rows = []
     for asset_type in ("EQUITY", "INDEX"):
         for timeframe, events in EVENT_ROWS.items():
@@ -858,6 +1026,7 @@ def support_matrix(
                         symbol=brief.symbol if brief else None,
                         feed=brief.feed if brief else None,
                         adjustment=brief.adjustment if brief else None,
+                        **scoped_filters,
                     )
                     verified = (
                         [
@@ -889,6 +1058,11 @@ def support_matrix(
                             "outlook_version": (cohort.get("scope") or {}).get("outlook_version"),
                             "outlook_slot": (cohort.get("scope") or {}).get("outlook_slot"),
                             "symbols": (cohort.get("scope") or {}).get("symbols"),
+                            "session_profile": scope.get("session_profile"),
+                            "signal_phase": market.signal_phase
+                            if market and context_matches
+                            else None,
+                            "phase_holdout": entry.get("phase_holdout"),
                             "model_id": verified[0]["model_id"] if verified else None,
                             "model_status": status,
                             "applicable_model": bool(verified),
@@ -907,7 +1081,21 @@ def support_matrix(
         "schema_version": "1.1",
         "research_model_id": summary.get("model_id"),
         "brief_digest": brief.brief_digest if brief is not None else None,
-        "model_checked_at": (at or brief.as_of).isoformat() if brief is not None else None,
+        "model_checked_at": (at or decision_at).isoformat() if brief is not None else None,
         "test_evidence": test_evidence,
         "rows": rows,
+        "us23h": us23h_support(
+            when,
+            all_tests,
+            rows,
+            seal_path=us23h_seal,
+            audit_path=us23h_audit,
+            offline_path=us23h_offline_ledger,
+            test_root=us23h_test_root,
+            wheel_path=us23h_wheel,
+            install_receipt=us23h_install_receipt,
+            shadow_result=us23h_shadow_result,
+            shadow_seal=us23h_shadow_seal,
+            recognition_result=us23h_recognition_result,
+        ),
     }

@@ -6,7 +6,8 @@ from typing import Literal
 
 from pydantic import AwareDatetime, Field, model_validator
 
-from elliottwaver.schemas.market import Contract
+from elliottwaver.schemas.index_plan import EquityIntradayLifecycle, PublishedEquityLifecycle
+from elliottwaver.schemas.market import Contract, USHaltInterval
 from elliottwaver.timeframes import Timeframe
 from elliottwaver.util import digest
 
@@ -260,8 +261,12 @@ class EventCoverage(Contract):
 
 
 class IndexContextDataset(Contract):
-    version: Literal["1.0"] = "1.0"
+    version: Literal["1.0", "1.1"] = "1.0"
     symbol: str = Field(min_length=1)
+    subject_role: Literal["STOCK", "ETF", "INDEX"] | None = Field(
+        None, exclude_if=lambda v: v is None
+    )
+    session_profile: str | None = Field(None, min_length=1, exclude_if=lambda v: v is None)
     membership: tuple[ConstituentVersion, ...] = ()
     closes: tuple[ConstituentClose, ...] = ()
     events: tuple[EventVersion, ...] = ()
@@ -271,6 +276,15 @@ class IndexContextDataset(Contract):
 
     @model_validator(mode="after")
     def unique_versions(self):
+        if self.version == "1.1":
+            if not (self.subject_role and self.session_profile) or self.membership or self.closes:
+                raise ValueError(
+                    "scoped context requires its role and session profile and whole rosters"
+                )
+            if self.subject_role == "STOCK" and (self.wave_rosters or self.wave_bars):
+                raise ValueError("individual stocks do not have constituent or holding rosters")
+        elif self.subject_role or self.session_profile:
+            raise ValueError("role and session profile require context version 1.1")
         for keys in (
             [(row.symbol, row.effective_from, row.revision) for row in self.membership],
             [(row.symbol, row.session, row.usable_at) for row in self.closes],
@@ -343,6 +357,55 @@ class EventWindow(Contract):
     earnings_covered_weight: float | None = None
     earnings_event_weight: float | None = None
     events: tuple[EventVersion, ...] = ()
+    subject_role: Literal["STOCK", "ETF", "INDEX"] | None = Field(
+        None, exclude_if=lambda v: v is None
+    )
+    unverified_sessions: tuple[date, ...] = Field((), exclude_if=lambda v: not v)
+
+
+class SessionGap(Contract):
+    kind: Literal[
+        "NIGHT_FROM_FULL_CLOSE", "NIGHT_FROM_OFFICIAL_CLOSE", "REGULAR_FROM_OFFICIAL_CLOSE"
+    ]
+    status: Literal[
+        "AVAILABLE", "NOT_DUE", "MISSING_OPEN", "MISSING_BASELINE", "PRICE_BASIS_UNVERIFIED"
+    ]
+    session: date
+    phase_opens_at: AwareDatetime
+    first_priced_at: AwareDatetime | None = None
+    opening_bar_id: str | None = None
+    base_evidence_id: str | None = None
+    known_at: AwareDatetime | None = None
+    comparable_open: float | None = Field(None, gt=0)
+    comparable_close: float | None = Field(None, gt=0)
+    gap_pct: float | None = None
+
+    @model_validator(mode="after")
+    def checked_gap(self):
+        if self.status == "AVAILABLE":
+            if (
+                None
+                in (
+                    self.first_priced_at,
+                    self.opening_bar_id,
+                    self.base_evidence_id,
+                    self.known_at,
+                    self.comparable_open,
+                    self.comparable_close,
+                    self.gap_pct,
+                )
+                or self.first_priced_at < self.phase_opens_at
+                or self.known_at < self.first_priced_at
+                or not isclose(
+                    self.gap_pct,
+                    100 * (self.comparable_open / self.comparable_close - 1),
+                    abs_tol=1e-10,
+                )
+            ):
+                raise ValueError("market gap must match its two visible price witnesses")
+        elif self.gap_pct is not None:
+            raise ValueError("an unavailable gap cannot report a percentage")
+        return self
 
 
 class IntradayInput(Contract):
@@ -387,12 +450,36 @@ class IntradayTrack(Contract):
     basis_observable_at: AwareDatetime | None = None
     # Earliest qualifying index crossing under each frozen rule.
     variants: tuple[IntradayVariant, ...] = ()
+    lifecycle: EquityIntradayLifecycle | None = Field(None, exclude_if=lambda value: value is None)
+    prior_lifecycle: PublishedEquityLifecycle | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def scoped_lifecycle(self):
+        prior = self.prior_lifecycle.lifecycle if self.prior_lifecycle else None
+        for lifecycle in (self.lifecycle, prior):
+            if lifecycle is not None and (
+                not self.plan_id
+                or not self.plan_digest
+                or not self.parent_brief_digest
+                or any(
+                    (event.plan_id, event.plan_digest, event.revision, event.horizon)
+                    != (self.plan_id, self.plan_digest, self.revision, self.horizon)
+                    for event in lifecycle.transitions
+                )
+            ):
+                raise ValueError("intraday lifecycle does not match the exact issued plan")
+        return self
 
 
 class IntradayVolume(Contract):
     status: str
     sample_days: int = 0
     value: float | None = None
+    phase: str | None = Field(None, exclude_if=lambda v: v is None)
+    phase_slot: int | None = Field(None, ge=1, exclude_if=lambda v: v is None)
+    eligible_days: int | None = Field(None, ge=0, exclude_if=lambda v: v is None)
 
 
 class IndexIntraday(Contract):
@@ -421,3 +508,6 @@ class IndexContext(Contract):
     events: tuple[EventWindow, ...] = ()
     intraday: IndexIntraday | None = None
     wave_constituents: tuple[WaveConstituentEvidence, ...] = Field((), exclude_if=lambda v: not v)
+    session_gaps: tuple[SessionGap, ...] = Field((), exclude_if=lambda v: not v)
+    known_us_halts: tuple[USHaltInterval, ...] = Field((), exclude_if=lambda v: not v)
+    event_evidence_as_of: AwareDatetime | None = Field(None, exclude_if=lambda v: v is None)

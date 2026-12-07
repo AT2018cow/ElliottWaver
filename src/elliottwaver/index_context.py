@@ -8,7 +8,8 @@ from statistics import stdev
 from zoneinfo import ZoneInfo
 
 from elliottwaver.config import IndexGuidanceConfig
-from elliottwaver.data.calendar import load_calendar
+from elliottwaver.context_rosters import context_dataset_matches, roster_at
+from elliottwaver.data.calendar import load_calendar, session_date_at
 from elliottwaver.data.periods import available_pairs, bar_available
 from elliottwaver.errors import DataError
 from elliottwaver.index_guidance import TERMINAL_STATES, WAIT_STATES
@@ -24,6 +25,7 @@ from elliottwaver.schemas.index_context import (
     IndexTrend,
 )
 from elliottwaver.schemas.market import Bar, MarketDataBundle
+from elliottwaver.session_market_context import describe_session_gaps
 
 
 def _closes(
@@ -123,13 +125,17 @@ def describe_reference(
         adjustment=reference.provenance.adjustment,
         coordinate_id=reference.provenance.price_coordinate_id,
     )
+    session_profile = main.instrument.scoped_us_calendar
     if (
         reference.instrument.canonical_symbol != expected
-        or reference.instrument.asset_type != "INDEX"
+        or reference.instrument.asset_type
+        != (main.instrument.asset_type if session_profile else "INDEX")
+        or reference.instrument.scoped_us_calendar != session_profile
         or reference.instrument.market != main.instrument.market
         or reference.instrument.currency != main.instrument.currency
         or reference.timeframe != "1d"
         or reference.provenance.adjustment != main.provenance.adjustment
+        or (observed_by is not None and reference.provenance.frozen_source)
     ):
         return IndexReference(status="NOT_COMPARABLE", **scope)
     own = _closes(main, cutoff, through, observed_by=observed_by)
@@ -151,6 +157,11 @@ def describe_reference(
         return IndexReference(status="INCOMPLETE_COMMON_SESSIONS", **scope)
     start = common_dates[0]
     if tuple(day for day in reference.sessions if start <= day <= last) != common_dates:
+        return IndexReference(status="CALENDAR_MISMATCH", **scope)
+    if session_profile and any(
+        (own[day].start_at, own[day].end_at) != (other[day].start_at, other[day].end_at)
+        for day in common_dates
+    ):
         return IndexReference(status="CALENDAR_MISMATCH", **scope)
     own_return = 100 * (own[last].close / own[start].close - 1)
     other_return = 100 * (other[last].close / other[start].close - 1)
@@ -224,6 +235,78 @@ def describe_breadth(
     )
 
 
+def describe_scoped_breadth(
+    dataset: IndexContextDataset,
+    daily: MarketDataBundle,
+    day: date,
+    previous: date | None,
+    market_at: datetime,
+    evidence_at: datetime,
+    minimum_coverage: float,
+) -> IndexBreadth:
+    if dataset.subject_role == "STOCK":
+        return IndexBreadth(status="NOT_APPLICABLE", session=day)
+    if previous is None:
+        return IndexBreadth(status="MEMBERSHIP_UNAVAILABLE", session=day)
+    try:
+        calendar = load_calendar(daily.instrument, previous, day)
+        intervals = {
+            d: (calendar.session(d).open_at, calendar.session(d).close_at) for d in (previous, day)
+        }
+    except DataError:
+        return IndexBreadth(status="MEMBERSHIP_UNAVAILABLE", session=day)
+    roster = roster_at(dataset.wave_rosters, day, intervals[day][0], evidence_at)
+    if roster is None:
+        return IndexBreadth(status="MEMBERSHIP_UNAVAILABLE", session=day)
+    members = {row.symbol: row.weight for row in roster.members}
+    by_source = {}
+    for row in dataset.wave_bars:
+        if (
+            row.symbol in members
+            and row.timeframe == "1d"
+            and (row.start_at, row.end_at) == intervals.get(row.session)
+            and row.end_at <= market_at
+            and max(row.available_at, row.received_at) <= evidence_at
+        ):
+            key = row.symbol, row.session, row.source
+            if key not in by_source or row.revision > by_source[key].revision:
+                by_source[key] = row
+    chosen = {}
+    for (symbol, session, _), row in by_source.items():
+        key = symbol, session
+        chosen[key] = row if key not in chosen else None
+    compared = rising = 0
+    weight = 0.0
+    for symbol, size in members.items():
+        before, now = chosen.get((symbol, previous)), chosen.get((symbol, day))
+        if not (
+            before
+            and now
+            and before.is_final
+            and now.is_final
+            and before.close is not None
+            and now.close is not None
+            and (before.source, before.basis) == (now.source, now.basis)
+        ):
+            continue
+        compared += 1
+        rising += now.close > before.close
+        weight += size
+    coverage = compared / len(members)
+    return IndexBreadth(
+        status="AVAILABLE"
+        if coverage >= minimum_coverage and weight >= minimum_coverage
+        else "INSUFFICIENT_COVERAGE",
+        session=day,
+        members=len(members),
+        comparable=compared,
+        rising=rising,
+        member_coverage=coverage,
+        weight_coverage=min(1.0, weight),
+        rising_fraction=rising / compared if compared else None,
+    )
+
+
 def _visible_events(
     dataset: IndexContextDataset | None, cutoff: datetime
 ) -> tuple[EventVersion, ...]:
@@ -242,8 +325,22 @@ def describe_events(
     dataset: IndexContextDataset | None,
     policy: IndexGuidanceConfig,
 ) -> tuple[EventWindow, ...]:
+    if dataset is not None and not context_dataset_matches(dataset, bundle):
+        dataset = None
     zone = ZoneInfo(bundle.instrument.timezone)
-    today = brief.as_of.astimezone(zone).date()
+    scoped = bundle.instrument.scoped_us_calendar is not None
+    modern = dataset is not None and dataset.version == "1.1"
+    role = dataset.subject_role if modern else None
+    today = (
+        session_date_at(bundle.instrument, brief.as_of)
+        if scoped
+        else brief.as_of.astimezone(zone).date()
+    )
+    evidence = (
+        (brief.evidence_as_of or brief.as_of)
+        if (scoped or modern) and brief.mode == "LIVE"
+        else brief.as_of
+    )
     calendar = None
     trading_dates = ()
     next_open = None
@@ -257,31 +354,70 @@ def describe_events(
             (row.open_at for row in calendar.sessions if row.open_at > brief.as_of), None
         )
         break
-    known = _visible_events(dataset, brief.as_of)
+    known = _visible_events(dataset, evidence)
     active_tracks = (
         {track.horizon: track for track in brief.index_guidance.tracks}
         if brief.index_guidance
         else {}
     )
+    next_unknown = (
+        min((day for day in calendar.unverified_sessions if day >= today), default=date.max)
+        if calendar
+        else date.max
+    )
     prospective = (
         tuple(
             session.date
             for session in calendar.sessions
-            if session.date >= today and session.close_at > brief.as_of
+            if today <= session.date < next_unknown and session.close_at > brief.as_of
         )
         if calendar
         else ()
     )
+    cohort_cache = {}
+
+    def weights(day):
+        if not modern:
+            return {
+                symbol: row.weight for symbol, row in known_members(dataset, day, evidence).items()
+            }
+        if day not in cohort_cache:
+            session = (
+                next((s for s in reversed(calendar.sessions) if s.date <= day), None)
+                if calendar
+                else None
+            )
+            # On a known closed day the latest open cohort still applies.
+            # An unverified scheduled session cannot silently reuse it.
+            selected = (
+                roster_at(dataset.wave_rosters, session.date, session.open_at, evidence)
+                if session
+                and not any(session.date < d <= day for d in calendar.unverified_sessions)
+                else None
+            )
+            cohort_cache[day] = (
+                {row.symbol: row.weight for row in selected.members} if selected else {}
+            )
+        return cohort_cache[day]
+
     windows = []
     for horizon, holding in (("SHORT", policy.short_sessions), ("SWING", policy.swing_sessions)):
         proposed = prospective[:holding]
         track = active_tracks.get(horizon)
-        end = proposed[-1] if len(proposed) == holding else today
+        has_window = len(proposed) == holding
+        end = proposed[-1] if has_window else today
         if (
             track
             and track.plan
             and track.observation.state not in TERMINAL_STATES
-            and track.observation.quality == "OK"
+            and (
+                track.observation.quality == "OK"
+                or (
+                    scoped
+                    and track.observation.state == "TRIGGERED"
+                    and track.observation.due_session is not None
+                )
+            )
             and (
                 track.observation.state not in WAIT_STATES
                 or brief.as_of <= track.plan.activation_deadline
@@ -290,9 +426,15 @@ def describe_events(
             frozen_end = track.observation.due_session or track.plan.periods[-1].end_session
             if frozen_end >= today:
                 end = frozen_end
+                has_window = end < next_unknown
 
         def day_for(row):
-            return row.window_timestamp(brief.as_of).astimezone(zone).date()
+            stamp = row.window_timestamp(brief.as_of)
+            return (
+                session_date_at(bundle.instrument, stamp)
+                if scoped
+                else stamp.astimezone(zone).date()
+            )
 
         rows = tuple(
             sorted(
@@ -301,10 +443,14 @@ def describe_events(
                     for row in known
                     if today <= day_for(row) <= end
                     and (
-                        (row.kind == "REBALANCE" and row.symbol == brief.symbol)
+                        (row.kind == "REBALANCE" and role != "STOCK" and row.symbol == brief.symbol)
                         or (
                             row.kind == "EARNINGS"
-                            and row.symbol in known_members(dataset, day_for(row), brief.as_of)
+                            and (
+                                row.symbol == brief.symbol
+                                if role == "STOCK"
+                                else row.symbol in weights(day_for(row))
+                            )
                         )
                     )
                 ),
@@ -314,7 +460,7 @@ def describe_events(
         covers = tuple(
             row
             for row in (dataset.event_coverage if dataset else ())
-            if row.known_at <= brief.as_of and row.start <= today <= end <= row.end
+            if row.known_at <= evidence and row.start <= today <= end <= row.end
         )
         rb = any(
             item.kind == "REBALANCE" and (not item.symbols or brief.symbol in item.symbols)
@@ -323,7 +469,7 @@ def describe_events(
         earnings_coverage = [
             row
             for row in (dataset.event_coverage if dataset else ())
-            if row.kind == "EARNINGS" and row.known_at <= brief.as_of
+            if row.kind == "EARNINGS" and row.known_at <= evidence
         ]
         hit_symbols = {row.symbol for row in rows if row.kind == "EARNINGS"}
         memberships = []
@@ -331,22 +477,20 @@ def describe_events(
         # Peak exposure and minimum coverage summarize changing memberships without summing two universes.
         for offset in range((end - today).days + 1):
             day = today + timedelta(days=offset)
-            members = known_members(dataset, day, brief.as_of)
-            total = sum(member.weight for member in members.values())
+            members = weights(day) if role != "STOCK" else {}
+            total = sum(members.values())
             if not 0 < total <= 1.00000001:
                 memberships.append(None)
                 continue
             available = sum(
-                member.weight
-                for symbol, member in members.items()
+                weight
+                for symbol, weight in members.items()
                 if any(
                     row.start <= day <= row.end and (not row.symbols or symbol in row.symbols)
                     for row in earnings_coverage
                 )
             )
-            exposure = sum(
-                member.weight for symbol, member in members.items() if symbol in hit_symbols
-            )
+            exposure = sum(weight for symbol, weight in members.items() if symbol in hit_symbols)
             memberships.append((min(1.0, available), min(1.0, exposure)))
         covered = bool(memberships and earnings_coverage) and all(
             item is not None and item[0] >= policy.breadth_min_coverage for item in memberships
@@ -358,6 +502,11 @@ def describe_events(
             else None
         )
         hit_weight = max((item[1] for item in known_weights), default=None)
+        if role == "STOCK":
+            covered = any(
+                item.kind == "EARNINGS" and (not item.symbols or brief.symbol in item.symbols)
+                for item in covers
+            )
         windows.append(
             EventWindow(
                 horizon=horizon,
@@ -365,7 +514,7 @@ def describe_events(
                 end=end,
                 next_open_at=next_open,
                 calendar_status="AVAILABLE"
-                if calendar and end in trading_dates
+                if calendar and end in trading_dates and (has_window or not scoped)
                 else "CALENDAR_UNAVAILABLE",
                 closed_weekdays=tuple(
                     day
@@ -374,15 +523,27 @@ def describe_events(
                 )
                 if calendar
                 else (),
-                rebalance_status="AVAILABLE" if rb else "COVERAGE_UNAVAILABLE",
+                rebalance_status="NOT_APPLICABLE"
+                if role == "STOCK"
+                else "AVAILABLE"
+                if rb
+                else "COVERAGE_UNAVAILABLE",
                 earnings_status="AVAILABLE"
                 if covered
                 else "INSUFFICIENT_COVERAGE"
                 if known_weights and earnings_coverage
                 else "COVERAGE_UNAVAILABLE",
                 earnings_covered_weight=covered_weight,
-                earnings_event_weight=hit_weight if hit_symbols or covered else None,
+                earnings_event_weight=hit_weight
+                if role != "STOCK" and (hit_symbols or covered)
+                else None,
                 events=rows,
+                subject_role=role,
+                unverified_sessions=tuple(
+                    day for day in calendar.unverified_sessions if today <= day <= end
+                )
+                if calendar
+                else (),
             )
         )
     return tuple(windows)
@@ -402,7 +563,10 @@ def build_market_context(
     dataset: IndexContextDataset | None = None,
     dataset_sha256: str | None = None,
     dataset_status: str | None = None,
+    buffer_minutes: int = 20,
 ) -> IndexContext:
+    if dataset is not None and not context_dataset_matches(dataset, prepared):
+        dataset, dataset_status = None, "DATASET_SCOPE_MISMATCH"
     base = daily
     if prepared.timeframe == "1d":
         base = prepared
@@ -413,9 +577,9 @@ def build_market_context(
         else None
     )
     visible = _closes(base, brief.as_of, observed_by=observed_by) if base is not None else {}
-    if prepared.timeframe.endswith("m") and visible:
+    if prepared.timeframe.endswith("m") and visible and not prepared.instrument.scoped_us_calendar:
         # Intraday context only compares completed earlier sessions.
-        local = brief.as_of.astimezone(ZoneInfo(prepared.instrument.timezone)).date()
+        local = session_date_at(prepared.instrument, brief.as_of)
         visible = {day: bar for day, bar in visible.items() if day < local}
     last = max(visible, default=None)
     if settings.market_context and base is not None and last is not None:
@@ -439,9 +603,23 @@ def build_market_context(
             observed_by=observed_by,
             reference_observed_by=reference_cutoff,
         )
-        breadth = describe_breadth(
-            dataset, last, earlier, brief.as_of, settings.breadth_min_coverage
+        breadth = (
+            describe_scoped_breadth(
+                dataset,
+                base,
+                last,
+                earlier,
+                brief.as_of,
+                observed_by or brief.as_of,
+                settings.breadth_min_coverage,
+            )
+            if dataset is not None and dataset.version == "1.1"
+            else describe_breadth(
+                dataset, last, earlier, brief.as_of, settings.breadth_min_coverage
+            )
         )
+        if prepared.instrument.scoped_us_calendar:
+            trend = trend.model_copy(update={"latest_overnight_gap_pct": None})
     else:
         trend = levels = breadth = None
         if settings.market_context:
@@ -462,4 +640,23 @@ def build_market_context(
         events=describe_events(event_brief, prepared, dataset, settings)
         if settings.event_context
         else (),
+        session_gaps=describe_session_gaps(
+            prepared, base, brief.as_of, observed_by, buffer_minutes=buffer_minutes
+        )
+        if settings.market_context
+        else (),
+        known_us_halts=tuple(
+            row
+            for row in prepared.us_halts
+            if row.known_at <= (observed_by or brief.as_of)
+            and row.resume.effective_at <= brief.as_of
+            and session_date_at(prepared.instrument, row.resume.effective_at)
+            == session_date_at(prepared.instrument, brief.as_of)
+        )
+        if settings.event_context
+        else (),
+        event_evidence_as_of=observed_by
+        if settings.event_context
+        and (prepared.instrument.scoped_us_calendar or (dataset and dataset.version == "1.1"))
+        else None,
     )

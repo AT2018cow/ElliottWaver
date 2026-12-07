@@ -60,6 +60,8 @@ class OutlookConditionObservation(Contract):
 class OutlookConditionAudit(Contract):
     version: ConditionAuditVersion = "typed-v1"
     available_bar_ids: tuple[str | None, ...] = ()
+    no_trade_receipts: tuple[str | None, ...] = Field((), exclude_if=lambda value: not any(value))
+    halt_receipts: tuple[str | None, ...] = Field((), exclude_if=lambda value: not any(value))
     first_touches: tuple[OutlookConditionObservation, ...] = ()
     decision_bar_conditions: tuple[OutlookCondition, ...] = ()
 

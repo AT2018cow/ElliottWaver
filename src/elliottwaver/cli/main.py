@@ -46,7 +46,8 @@ from elliottwaver.config import (
     massive_api_key,
     tushare_token,
 )
-from elliottwaver.data.calendar import parse_as_of
+from elliottwaver.data.alpaca_provider import AlpacaProvider
+from elliottwaver.data.calendar import parse_as_of, session_date_at
 from elliottwaver.data.daily_readiness import (
     DailyBarUnavailable,
     DailySourceFailed,
@@ -54,11 +55,33 @@ from elliottwaver.data.daily_readiness import (
 )
 from elliottwaver.data.demo import demo_bundle
 from elliottwaver.data.quality import missing_intervals
-from elliottwaver.data.router import configured_instrument, continuous_feed
+from elliottwaver.data.router import (
+    configured_instrument,
+    continuous_feed,
+    instrument_us_session,
+    validate_snapshot_session,
+    with_us_session,
+)
 from elliottwaver.data.snapshots import SnapshotStore
+from elliottwaver.data.us_book_receipts import SIPBookReceiptStore, capture_sip_book
+from elliottwaver.data.us_index_series import US_INDEX_SERIES, index_series_status
+from elliottwaver.data.us_market_evidence import USMarketEvidenceStore, select_official_close
+from elliottwaver.data.us_market_status import USStatusStore, capture_sip_status
+from elliottwaver.data.us_session_access import (
+    PROFILE as US_EXCHANGE_HOURS_PROFILE,
+)
+from elliottwaver.data.us_session_access import (
+    access_ledger,
+    account_evidence_root,
+    adopt_series,
+    current_alpaca_account,
+    protect_us_publication,
+    select_us_session,
+    withdraw_series,
+)
 from elliottwaver.data.workflow import fetch_bundle
 from elliottwaver.engine.templates import TEMPLATES
-from elliottwaver.errors import DataError, ElliottWaverError, ExportError, InputError, SourceError
+from elliottwaver.errors import DataError, ElliottWaverError, ExportError, InputError
 from elliottwaver.evaluation.index_plans import (
     published_plan_transitions,
     summarize_developing_evidence,
@@ -69,7 +92,13 @@ from elliottwaver.evaluation.replay import replay
 from elliottwaver.forecast import ModelRegistry, load_model
 from elliottwaver.history import HistoryStore, base_lineage_key
 from elliottwaver.schemas.brief import Brief
-from elliottwaver.schemas.market import AnalysisRequest, Instrument, MarketDataBundle
+from elliottwaver.schemas.market import (
+    AnalysisRequest,
+    Instrument,
+    MarketDataBundle,
+    USSessionMode,
+    USStatusFeed,
+)
 from elliottwaver.service import AnalysisService, engine_rules_version, prepare_bundle
 from elliottwaver.settlement import SettlementStore, support_matrix
 from elliottwaver.timeframes import TIMEFRAMES, Timeframe, normalize_timeframe
@@ -148,8 +177,12 @@ def _effective_daily_rules(
     return effective
 
 
-def _instrument_for_snapshot(symbol, settings, source=None):
+def _instrument_for_snapshot(
+    symbol, settings, source=None, *, session=None, feed=None, purpose="issue"
+):
     code = symbol.strip().upper()
+    if source is not None:
+        validate_snapshot_session(source.instrument, session)
     if source is not None and source.instrument.continuous_calendar is not None:
         if source.instrument.canonical_symbol != code:
             raise InputError("Snapshot instrument does not match the requested continuous symbol")
@@ -160,7 +193,17 @@ def _instrument_for_snapshot(symbol, settings, source=None):
                     "Snapshot instrument differs from the currently configured continuous source"
                 )
         return source.instrument
-    return configured_instrument(symbol, settings.continuous_instruments)
+    instrument = configured_instrument(symbol, settings.continuous_instruments)
+    if source is not None:
+        if (
+            instrument.canonical_symbol != source.instrument.canonical_symbol
+            or instrument.market != source.instrument.market
+        ):
+            raise InputError("Snapshot security identity does not match the requested symbol")
+        return source.instrument
+    return select_us_session(
+        instrument, settings, session, feed, now=datetime.now(UTC), purpose=purpose
+    ).instrument
 
 
 def _fetched_request(request, bundle, explicit_cutoff):
@@ -172,11 +215,16 @@ def _fetched_request(request, bundle, explicit_cutoff):
     return request
 
 
-def _refresh_report_entry(output: Path) -> None:
+def _refresh_report_entry(output: Path, settings: Settings) -> None:
     if output.parent.parent.name != "archive":
         return
+    symbol_dir = output.parents[2]
     try:
-        write_report_index(output.parents[2], current_report=output)
+        write_report_index(
+            symbol_dir,
+            current_report=output,
+            night_reference=settings.data.us_index_night_tools.get(symbol_dir.name),
+        )
     except OSError as exc:
         Console(stderr=True).print(f"报告已保存，入口页更新失败 · {exc}", markup=False)
 
@@ -184,6 +232,10 @@ def _refresh_report_entry(output: Path) -> None:
 def _show_report_entry(console: Console, output: Path) -> None:
     entry = report_entry(output)
     label = "报告入口" if entry != output else "报告目录"
+    _show_report_path(console, entry, label)
+
+
+def _show_report_path(console: Console, entry: Path, label: str) -> None:
     console.print(
         Text(f"{label} · {entry}", style=Style(link=entry.resolve().as_uri())),
         soft_wrap=True,
@@ -201,6 +253,7 @@ def run_analyze(
     end=None,
     anchor=None,
     feed=None,
+    session=None,
     top_k=None,
     config=None,
     output_dir=None,
@@ -219,7 +272,14 @@ def run_analyze(
     settings = load_settings(daily_config_path(config))
     store = SnapshotStore(settings.cache.directory)
     bundle = store.load(snapshot) if snapshot else None
-    instrument = _instrument_for_snapshot(symbol, settings, bundle)
+    instrument = _instrument_for_snapshot(
+        symbol,
+        settings,
+        bundle,
+        session=session,
+        feed=feed,
+        purpose="replay" if as_of or end else "issue",
+    )
     settings = _effective_daily_rules(settings, instrument, frozen=bool(snapshot or as_of or end))
     if subwave_depth is not None and subwave_depth not in {0, 1, 2}:
         raise InputError("--subwave-depth must be 0, 1, or 2")
@@ -256,6 +316,7 @@ def run_analyze(
         anchor=anchor_day,
         anchor_at=anchor_at,
         feed=feed,
+        session=session,
         top_k=top_k,
         allow_stale=allow_stale,
         allow_gaps=allow_gaps,
@@ -274,14 +335,21 @@ def run_analyze(
     result = service.analyze_bundle(request, bundle)
     formats = tuple(format.split(",")) if format is not None else settings.output.formats
     formats = tuple(x.strip() for x in formats if x.strip() and x.strip() != "json")
-    output = publish_report(
-        result,
+    with protect_us_publication(
+        settings,
         bundle,
-        Path(output_dir) if output_dir else settings.output.directory,
-        formats,
-        renderer,
-    )
-    _refresh_report_entry(output)
+        live=request.mode == "LIVE",
+        automatic=(session or settings.data.us_session) == "auto",
+        now=datetime.now(UTC),
+    ):
+        output = publish_report(
+            result,
+            bundle,
+            Path(output_dir) if output_dir else settings.output.directory,
+            formats,
+            renderer,
+        )
+    _refresh_report_entry(output, settings)
     if json_output:
         print(canonical_json(result))
     else:
@@ -327,6 +395,7 @@ def _run_brief_core(
     end=None,
     anchor=None,
     feed=None,
+    session=None,
     top_k=None,
     config=None,
     output_dir=None,
@@ -360,7 +429,14 @@ def _run_brief_core(
     source = snapshot_bundle
     if source is None and snapshot:
         source = store.load(snapshot)
-    instrument = _instrument_for_snapshot(symbol, settings, source)
+    instrument = _instrument_for_snapshot(
+        symbol,
+        settings,
+        source,
+        session=session,
+        feed=feed,
+        purpose="replay" if as_of or end else "issue",
+    )
     if instrument.continuous_calendar is not None:
         settings = _effective_daily_rules(settings, instrument, frozen=True)
     if as_of:
@@ -391,6 +467,7 @@ def _run_brief_core(
         anchor=anchor_day,
         anchor_at=anchor_at,
         feed=feed,
+        session=session,
         top_k=top_k,
         allow_stale=allow_stale,
         allow_gaps=allow_gaps,
@@ -405,6 +482,9 @@ def _run_brief_core(
             request, datetime.now(UTC), bundle=source
         )
     model_cutoff = cutoff
+    profile = source.instrument.scoped_us_calendar
+    if profile and request.mode == "LIVE":
+        model_cutoff = request.knowledge_cutoff
     if end:
         decision_bundle = prepare_bundle(request, source)
         model_cutoff = min(cutoff, decision_bundle.bars[-1].usable_at)
@@ -421,6 +501,9 @@ def _run_brief_core(
         adjustment=source.provenance.adjustment,
         market=source.instrument.market,
         symbol=source.instrument.canonical_symbol,
+        session_profile=profile,
+        instrument_id=source.instrument.instrument_id if profile else None,
+        nominal_delay_minutes=source.provenance.nominal_session_delay_minutes if profile else None,
     )
     try:
         if source.instrument.continuous_calendar is not None:
@@ -471,35 +554,43 @@ def _run_brief_core(
             store,
             reference_snapshot=reference_snapshot,
         )
-    request_key = (
-        digest(
-            [
-                "live-brief-v2" if request.evidence_as_of is not None else "live-brief-v1",
-                request.model_copy(update={"evidence_as_of": None}),
-                source.snapshot_id,
-                *([run.prepared.snapshot_id] if request.evidence_as_of is not None else []),
-                engine_rules_version(settings),
-                settings.computation_hash,
-                settings.index_guidance,
-                run.brief.index_guidance.policy_hash if run.brief.index_guidance else None,
-                brief_options,
-                context.identity if context is not None else None,
-                output_root.resolve(),
-                sorted(set(formats)),
-                renderer,
-            ]
-        )
-        if request.mode == "LIVE"
-        else None
+    live = request.mode == "LIVE"
+    request_key = digest(
+        [
+            ("live-brief-v2" if request.evidence_as_of is not None else "live-brief-v1")
+            if live
+            else "frozen-brief-v1",
+            request.model_copy(update={"evidence_as_of": None}),
+            source.snapshot_id,
+            *([run.prepared.snapshot_id] if not live or request.evidence_as_of is not None else []),
+            *([run.brief.brief_digest] if not live else []),
+            engine_rules_version(settings),
+            settings.computation_hash,
+            settings.index_guidance,
+            run.brief.index_guidance.policy_hash if run.brief.index_guidance else None,
+            brief_options,
+            context.identity if context is not None else None,
+            *([output_root.resolve(), sorted(set(formats)), renderer] if live else []),
+        ]
     )
     with store.lock(digest(["brief-lineage", base_lineage_key(run.brief), run.brief.mode])):
         with _brief_history_access(run.brief):
-            saved = history.lookup_issuance(request_key) if request_key else None
+            saved = (
+                history.lookup_issuance(request_key)
+                if live
+                else history.lookup_frozen_report(request_key)
+            )
         if saved is not None:
             issued_path, issued_digest = saved
             issued, result = read_brief_report(issued_path, expected_digest=issued_digest)
-            _refresh_report_entry(issued_path)
-            return replace(run, brief=issued, result=result), issued_path
+            if issued.mode != request.mode:
+                raise DataError("brief retry archive mode does not match the request")
+            run = replace(run, brief=issued, result=result)
+            # Rendering a replay in another format is not another historical decision.
+            if not live:
+                issued_path = publish_brief(run, output_root, formats, renderer)
+            _refresh_report_entry(issued_path, settings)
+            return run, issued_path
         previous_source = None
         previous_result = None
         with _brief_history_access(run.brief):
@@ -515,6 +606,27 @@ def _run_brief_core(
                 previous_source = store.load(previous_row["source_snapshot_id"])
             except DataError:
                 pass
+        intraday_witnesses = {}
+        if (
+            (run.brief.us_equity_calendar or run.brief.us_native_index_calendar)
+            and run.brief.timeframe == "1d"
+            and previous
+            and previous.index_guidance
+        ):
+            with _brief_history_access(run.brief):
+                for track in previous.index_guidance.tracks:
+                    if (
+                        track.plan
+                        and (
+                            witness := history.latest_equity_lifecycle(
+                                track.plan,
+                                retrospective=run.brief.retrospective,
+                                visible_by=run.brief.evidence_as_of or run.brief.as_of,
+                            )
+                        )
+                        is not None
+                    ):
+                        intraday_witnesses[digest(track.plan)] = witness
         summary = run.brief
         for attempt in range(2):
             run = attach_previous(
@@ -524,6 +636,7 @@ def _run_brief_core(
                 previous_source=previous_source,
                 current_source=run.source,
                 previous_result=previous_result,
+                intraday_witnesses=intraday_witnesses,
             )
             run = attach_index_context(run, context, settings)
             store.save(run.source)
@@ -534,7 +647,16 @@ def _run_brief_core(
             try:
                 # Reads can succeed while another WAL connection holds the writer.
                 # Hold our reservation through registration, not just a probe.
-                with history.publication_transaction() as db:
+                with (
+                    protect_us_publication(
+                        settings,
+                        run.source,
+                        live=request.mode == "LIVE",
+                        automatic=(session or settings.data.us_session) == "auto",
+                        now=datetime.now(UTC),
+                    ),
+                    history.publication_transaction() as db,
+                ):
                     output = publish_brief(run, output_root, formats, renderer)
                     if run.brief.mode == "LIVE":
                         published, _ = read_brief_report(
@@ -553,7 +675,7 @@ def _run_brief_core(
                 raise _BriefHistoryUnavailable(summary) from exc
             else:
                 break
-    _refresh_report_entry(output)
+    _refresh_report_entry(output, settings)
     return run, output
 
 
@@ -575,6 +697,7 @@ def _show_previous_daily(
             mode="LIVE",
             timeframe="1d",
             retrospective=False,
+            session=instrument_us_session(instrument),
             visible_by=datetime.now(UTC),
             limit=-1,
         )
@@ -592,6 +715,8 @@ def _show_previous_daily(
             or prior.timeframe != "1d"
             or prior.market_asof > target
             or prior.retrospective
+            or prior.us_equity_calendar != instrument.us_equity_calendar
+            or prior.us_native_index_calendar != instrument.us_native_index_calendar
             or prior.status in {"INSUFFICIENT_DATA", "STALE_DATA"}
         ):
             continue
@@ -620,20 +745,27 @@ def _show_previous_daily(
         return
 
 
-@guarded
-def run_automatic(symbol: str, *, config: Path | None = None) -> None:
-    settings = load_settings(daily_config_path(config))
-    instrument = daily_instrument(symbol, settings.default_index, settings=settings)
-    settings = with_index_feed_defaults(settings, instrument)
+def _show_automatic_instrument(
+    instrument: Instrument,
+    settings: Settings,
+    console: Console,
+    *,
+    session: USSessionMode | None,
+    feed: str | None = None,
+    native_pair: bool = False,
+) -> tuple[int, Path | None]:
     settings = _effective_daily_rules(settings, instrument)
-    console = Console()
     report = None
 
     def show_period(timeframe: Timeframe) -> int:
         nonlocal report
         try:
             run, output = _run_brief_core(
-                instrument.canonical_symbol, timeframe=timeframe, settings=settings
+                instrument.canonical_symbol,
+                timeframe=timeframe,
+                settings=settings,
+                session=session,
+                feed=feed,
             )
         except _BriefHistoryUnavailable as exc:
             render_brief_summary(
@@ -644,10 +776,15 @@ def run_automatic(symbol: str, *, config: Path | None = None) -> None:
             )
             console.print(f"{timeframe_text(timeframe)} · {exc}", markup=False)
             return exc.exit_code
-        except (DataError, SourceError) as exc:
+        except ElliottWaverError as exc:
             console.print(f"{timeframe_text(timeframe)}暂不可用 · {exc}", markup=False)
             if timeframe == "1d" and isinstance(exc, (DailyBarUnavailable, DailySourceFailed)):
                 _show_previous_daily(console, instrument, settings, exc.readiness.expected_session)
+            elif timeframe == "1d" and instrument.us_equity_calendar:
+                console.print("原全时段预案维持冻结条件，后续证据待补。", markup=False)
+                _show_previous_daily(
+                    console, instrument, settings, session_date_at(instrument, datetime.now(UTC))
+                )
             return exc.exit_code
         render_brief_summary(
             run.brief,
@@ -668,22 +805,85 @@ def run_automatic(symbol: str, *, config: Path | None = None) -> None:
     daily_exit = show_period("1d")
     console.print()
     try:
-        try:
-            intraday = intraday_availability(
-                instrument, datetime.now(UTC), settings.data.delayed_access_buffer_minutes
+        intraday = intraday_availability(
+            instrument, datetime.now(UTC), settings.data.delayed_access_buffer_minutes
+        )
+    except DataError as exc:
+        console.print(f"无法确定交易时段 · {exc}", markup=False)
+        return daily_exit or exc.exit_code, report
+    if intraday == "AVAILABLE":
+        show_period("15m")
+    elif intraday == "AWAITING_BAR":
+        console.print("盘中行情待更新 · 本交易时段首根 15 分钟 K 线尚未到可用时间。")
+    elif native_pair:
+        console.print("当前原生点位源不检查盘中条件 · 等待下一条同系列行情。")
+    else:
+        console.print("当前为非交易时段。")
+    return daily_exit, report
+
+
+@guarded
+def run_automatic(
+    symbol: str, *, config: Path | None = None, session: USSessionMode | None = None
+) -> None:
+    settings = load_settings(daily_config_path(config))
+    instrument = daily_instrument(symbol, settings.default_index, settings=settings)
+    settings = with_index_feed_defaults(settings, instrument)
+    console = Console()
+    try:
+        selected = select_us_session(instrument, settings, session, None, now=datetime.now(UTC))
+    except DataError as exc:
+        if (
+            instrument.market == "US"
+            and instrument.asset_type == "EQUITY"
+            and str(exc).startswith(("US_23H_SOURCE_WITHDRAWN", "US_23H_SERIES_PAUSED"))
+        ):
+            prior_scope = instrument.model_copy(
+                update={"us_equity_calendar": US_EXCHANGE_HOURS_PROFILE}
             )
-        except DataError as exc:
-            console.print(f"无法确定交易时段 · {exc}", markup=False)
-            raise SystemExit(daily_exit or exc.exit_code) from exc
-        if intraday == "AVAILABLE":
-            show_period("15m")
-        elif intraday == "AWAITING_BAR":
-            console.print("盘中行情待更新 · 本交易时段首根 15 分钟 K 线尚未到可用时间。")
-        else:
-            console.print("当前为非交易时段。")
-    finally:
+            console.print("原全时段预案维持冻结条件，后续证据待补。", markup=False)
+            _show_previous_daily(
+                console, prior_scope, settings, session_date_at(prior_scope, datetime.now(UTC))
+            )
+        raise
+    instrument = selected.instrument
+    if selected.first_adoption:
+        console.print("全时段行情已获证 · 本口径与原常规报告分开归档。", markup=False)
+    canonical = instrument.canonical_symbol
+    tool = settings.data.us_index_night_tools.get(canonical)
+    if tool:
+        console.print(f"{canonical} · 原生指数点位")
+    daily_exit, report = _show_automatic_instrument(
+        instrument, settings, console, session=session, native_pair=bool(tool)
+    )
+    entry = None
+    if tool:
+        series = US_INDEX_SERIES[canonical]
+        role = "波动率期货 ETF" if series.reference_role == "VOLATILITY_FUTURES" else "ETF"
+        console.print(f"\n独立夜盘参考 · {tool}（{role}） · 不替代 {canonical} 点位")
+        try:
+            reference = with_us_session(
+                configured_instrument(tool, settings.continuous_instruments),
+                settings.data,
+                "exchange-23h",
+                "sip",
+            )
+            _show_automatic_instrument(
+                reference, settings, console, session="exchange-23h", feed="sip"
+            )
+        except ElliottWaverError as exc:
+            console.print(f"{tool} 全时段行情暂不可用 · {exc}", markup=False)
+        symbol_dir = settings.output.directory / canonical
+        try:
+            (symbol_dir / "archive").mkdir(parents=True, exist_ok=True)
+            entry = write_report_index(symbol_dir, current_report=report, night_reference=tool)
+        except OSError as exc:
+            console.print(f"报告入口更新失败 · {exc}", markup=False)
+    if entry is None:
         if report is not None:
             _show_report_entry(console, report)
+    else:
+        _show_report_path(console, entry, "报告入口")
     if daily_exit:
         raise SystemExit(daily_exit)
 
@@ -700,6 +900,7 @@ def run_brief(
     end=None,
     anchor=None,
     feed=None,
+    session=None,
     top_k=None,
     config=None,
     output_dir=None,
@@ -744,6 +945,7 @@ def run_brief(
         end=end,
         anchor=anchor,
         feed=feed,
+        session=session,
         top_k=top_k,
         settings=settings,
         output_dir=output_dir,
@@ -991,6 +1193,7 @@ def run_settle(
     snapshots = SnapshotStore(root)
     records = []
     plan_rows = {}
+    intraday_plan_rows = {}
     issuance_keys = []
     guidance_runs = []
     guidance_receipts = {}
@@ -1022,6 +1225,20 @@ def run_settle(
                         "latest": row["latest"],
                     }
                 )
+            for row in store.settle_equity_intraday_guidance(
+                brief,
+                brief_path.parent,
+                source,
+                receipt_cutoff=(
+                    max(source.as_of, source.provenance.fetched_at)
+                    if brief.mode == "LIVE"
+                    else None
+                ),
+            ):
+                key = row["plan_digest"]
+                rank = (brief.as_of, source.as_of, brief.brief_digest)
+                if key not in intraday_plan_rows or rank >= intraday_plan_rows[key][0]:
+                    intraday_plan_rows[key] = (rank, row)
             if brief.index_guidance is not None:
                 if brief.mode == "LIVE" and source.snapshot_id == brief.source_snapshot_id:
                     if visible := read_issuance(brief_path.parent, brief):
@@ -1050,6 +1267,13 @@ def run_settle(
                 }
             )
     result = {"schema_version": "1.0", "records": records}
+    intraday_plans = [record for _, record in intraday_plan_rows.values()]
+    equity_plans = [row for row in intraday_plans if not row.get("native_index_calendar")]
+    native_plans = [row for row in intraday_plans if row.get("native_index_calendar")]
+    if equity_plans:
+        result["equity_intraday_plans"] = equity_plans
+    if native_plans:
+        result["native_index_intraday_plans"] = native_plans
     if guidance_runs:
         archive = {brief.brief_digest: brief for brief, _ in guidance_runs}
         for brief in archive.values():
@@ -1099,11 +1323,11 @@ def run_settle(
                 str(latest.get("outcome") or "—"),
             )
         Console().print(table)
-        if guidance_runs:
-            alerts = Table("指数预案", "期限", "状态", "最后观测会话")
+        if guidance_runs or intraday_plans:
+            alerts = Table("预案", "期限", "状态", "最后观测会话")
             from elliottwaver.visualization.brief_text import PLAN_STATE_TEXT
 
-            for row in plans:
+            for row in [*(plans if guidance_runs else ()), *intraday_plans]:
                 obs = row["observation"]
                 alerts.add_row(
                     row["plan_id"],
@@ -1124,6 +1348,15 @@ def run_support_matrix(
     model_registry=None,
     brief_report=None,
     test_receipts=None,
+    us23h_seal=None,
+    us23h_audit=None,
+    us23h_offline_ledger=None,
+    us23h_test_root=None,
+    us23h_wheel=None,
+    us23h_install_receipt=None,
+    us23h_shadow_result=None,
+    us23h_shadow_seal=None,
+    us23h_recognition_result=None,
     at=None,
     output=None,
     json_output=False,
@@ -1144,6 +1377,15 @@ def run_support_matrix(
         brief=brief,
         at=when,
         test_receipts=Path(test_receipts) if test_receipts else None,
+        us23h_seal=us23h_seal,
+        us23h_audit=us23h_audit,
+        us23h_offline_ledger=us23h_offline_ledger,
+        us23h_test_root=us23h_test_root,
+        us23h_wheel=us23h_wheel,
+        us23h_install_receipt=us23h_install_receipt,
+        us23h_shadow_result=us23h_shadow_result,
+        us23h_shadow_seal=us23h_shadow_seal,
+        us23h_recognition_result=us23h_recognition_result,
     )
     if output:
         atomic_write(Path(output), canonical_json(matrix) + "\n")
@@ -1161,6 +1403,29 @@ def run_support_matrix(
                 row["reason"] or "—",
             )
         Console().print(table)
+        summary_table = Table("美股全时段", "证据类型", "状态")
+        for row in matrix["us23h"]["engineering"]:
+            summary_table.add_row(row["gate"], "定向离线", row["status"])
+        summary_table.add_row(
+            "T13", "全量离线与安装回执", matrix["us23h"]["full_offline_and_package"]
+        )
+        for subject in matrix["us23h"]["account_and_forward"]["subjects"]:
+            for row in subject["market_data"]:
+                summary_table.add_row(subject["scope"]["symbol"], row["phase"], row["state"])
+            summary_table.add_row(
+                subject["scope"]["symbol"],
+                "5 / 20 日成熟",
+                "VERIFIED" if subject["verified_maturity"] else "UNVERIFIED",
+            )
+        summary_table.add_row(
+            "账户与前向", "封存后实收", matrix["us23h"]["account_and_forward"]["status"]
+        )
+        research = matrix["us23h"]["research"]
+        if shadow := research["execution_result"]:
+            summary_table.add_row("影子执行", shadow["scope"], shadow["reported_result"])
+        if recognition := research["recognition_result"]:
+            summary_table.add_row("独立盲标", f"{recognition['cases']} 案", recognition["state"])
+        Console().print(summary_table)
     return matrix
 
 
@@ -1171,12 +1436,17 @@ def run_history(
     as_of=None,
     mode=None,
     timeframe=None,
+    session=None,
     config=None,
     acknowledge=None,
     json_output=False,
 ):
     settings = load_settings(daily_config_path(config))
     instrument = daily_instrument(symbol, settings.default_index, settings=settings)
+    settings = with_index_feed_defaults(settings, instrument)
+    instrument = select_us_session(
+        instrument, settings, session, None, now=datetime.now(UTC), purpose="history"
+    ).instrument
     daily_history = symbol is None and mode is None
     lineage = False if daily_history else None
     mode_value = {"live": "LIVE", "frozen": "FROZEN_DATA_REPLAY"}.get(mode, mode)
@@ -1196,6 +1466,7 @@ def run_history(
         mode=mode_value,
         timeframe=timeframe_value,
         retrospective=lineage,
+        session=instrument_us_session(instrument),
         **(
             {
                 "feed": continuous_feed(
@@ -1225,6 +1496,16 @@ def run_history(
                     else None,
                     "last_bar_id": brief.last_bar_id,
                     "mode": row["mode"],
+                    **(
+                        {"us_equity_calendar": brief.us_equity_calendar}
+                        if brief.us_equity_calendar
+                        else {}
+                    ),
+                    **(
+                        {"us_native_index_calendar": brief.us_native_index_calendar}
+                        if brief.us_native_index_calendar
+                        else {}
+                    ),
                     "status": brief.status,
                     "primary": primary,
                     **(
@@ -1291,7 +1572,11 @@ def run_history(
             )
     pending = (
         store.pending_intraday_alerts(
-            canonical, mode=mode_value, as_of=as_of_day, retrospective=lineage
+            canonical,
+            mode=mode_value,
+            as_of=as_of_day,
+            retrospective=lineage,
+            session=instrument_us_session(instrument),
         )
         if timeframe_value in {None, "15m"} and instrument.asset_type == "INDEX"
         else []
@@ -1401,7 +1686,7 @@ def run_demo(
         tuple(x.strip() for x in format.split(",") if x.strip() != "json"),
         renderer,
     )
-    _refresh_report_entry(output)
+    _refresh_report_entry(output, settings)
     if json_output:
         print(canonical_json(result))
     else:
@@ -1419,6 +1704,7 @@ def run_fetch(
     end=None,
     as_of=None,
     feed=None,
+    session=None,
     config=None,
     refresh=False,
     long_term=False,
@@ -1430,7 +1716,13 @@ def run_fetch(
         settings = long_term_settings(settings)
     elif large_degree:
         settings = large_degree_settings(settings)
-    instrument = configured_instrument(symbol, settings.continuous_instruments)
+    instrument = _instrument_for_snapshot(
+        symbol,
+        settings,
+        session=session,
+        feed=feed,
+        purpose="replay" if as_of or end else "capture",
+    )
     cutoff = parse_as_of(
         as_of, instrument, datetime.now(UTC), settings.data.delayed_access_buffer_minutes
     )
@@ -1440,6 +1732,7 @@ def run_fetch(
         start=_day(start),
         end=_day(end),
         feed=feed,
+        session=session,
         mode="FROZEN_DATA_REPLAY" if as_of or end else "LIVE",
         timeframe=timeframe or settings.analysis.timeframe,
     )
@@ -1478,6 +1771,39 @@ def run_fetch(
                 "aggregation": bundle.provenance.aggregation or None,
                 "price_coordinate_id": bundle.provenance.price_coordinate_id,
                 "unknown_gap_count": len(missing_intervals(bundle)),
+                **(
+                    {"native_index_boundary_points": bundle.native_index_boundary_points}
+                    if bundle.instrument.us_native_index_calendar
+                    else {}
+                ),
+                **(
+                    {
+                        "native_index_series": index_series_status(
+                            bundle.instrument.canonical_symbol,
+                            bundle.provenance.feed,
+                            native=bool(bundle.instrument.us_native_index_calendar),
+                        )
+                    }
+                    if bundle.instrument.market == "US" and bundle.instrument.asset_type == "INDEX"
+                    else {}
+                ),
+                **(
+                    {
+                        "verified_no_trade_count": sum(
+                            not row.excluded_prints and not row.halt_evidence_ids
+                            for row in bundle.no_trade_intervals
+                        ),
+                        "filtered_trade_interval_count": sum(
+                            bool(row.excluded_prints) and not row.halt_evidence_ids
+                            for row in bundle.no_trade_intervals
+                        ),
+                        "halt_covered_interval_count": sum(
+                            bool(row.halt_evidence_ids) for row in bundle.no_trade_intervals
+                        ),
+                    }
+                    if bundle.instrument.us_equity_calendar
+                    else {}
+                ),
                 "bars": len(bundle.bars),
                 "timeframe": bundle.timeframe,
             }
@@ -1503,7 +1829,121 @@ def run_inspect(snapshot, *, config=None):
                 "last_bar_end_at": bundle.bars[-1].end_at.isoformat(),
                 "last_available_at": bundle.bars[-1].usable_at.isoformat(),
                 "unknown_gap_count": len(missing_intervals(bundle)),
+                **(
+                    {
+                        "verified_no_trade_count": sum(
+                            not row.excluded_prints and not row.halt_evidence_ids
+                            for row in bundle.no_trade_intervals
+                        ),
+                        "filtered_trade_interval_count": sum(
+                            bool(row.excluded_prints) and not row.halt_evidence_ids
+                            for row in bundle.no_trade_intervals
+                        ),
+                        "halt_covered_interval_count": sum(
+                            bool(row.halt_evidence_ids) for row in bundle.no_trade_intervals
+                        ),
+                        "official_close_evidence": bundle.us_official_closes,
+                        "halt_intervals": bundle.us_halts,
+                    }
+                    if bundle.instrument.us_equity_calendar
+                    else {}
+                ),
                 "provenance": bundle.provenance,
+            }
+        )
+    )
+
+
+@guarded
+def run_fetch_us_close(symbol, day, *, start_at=None, end_at=None, config=None):
+    settings = load_settings(daily_config_path(config))
+    instrument = _instrument_for_snapshot(
+        symbol, settings, session="exchange-23h", feed="sip", purpose="capture"
+    )
+    now = datetime.now(UTC)
+
+    def cutoff(value):
+        if value is None:
+            return None
+        if len(value) == 10:
+            raise InputError("Close slice bounds require a timestamp with an explicit timezone")
+        return parse_as_of(value, instrument, now)
+
+    target = _day(day)
+    source = AlpacaProvider(settings.data, feed="sip")
+    verified, rows = source.fetch_official_closes(
+        instrument, target, now, start_at=cutoff(start_at), end_at=cutoff(end_at)
+    )
+    store = USMarketEvidenceStore(
+        account_evidence_root(settings.cache.directory, getattr(source, "account_binding", None))
+    )
+    changed = store.save_closes(rows)
+    all_rows = store.closes(verified, target, target, now)
+    state, close = select_official_close(all_rows, target, now, observed_by=datetime.now(UTC))
+    print(
+        canonical_json(
+            {
+                "symbol": verified.canonical_symbol,
+                "session_date": target,
+                "source": "alpaca-sip-listing-close-v1",
+                "read_count": len(rows),
+                "updated_receipts": changed,
+                "state": state,
+                "official_close": close,
+            }
+        )
+    )
+
+
+@guarded
+def run_capture_us_status(symbol, *, seconds=30, feed="sip", config=None):
+    settings = load_settings(daily_config_path(config))
+    instrument = _instrument_for_snapshot(
+        symbol, settings, session="exchange-23h", feed="sip", purpose="capture"
+    )
+    provider = AlpacaProvider(settings.data, feed="sip")
+    instrument = provider.verify_instrument(instrument)
+    result = capture_sip_status(
+        instrument,
+        USStatusStore(
+            account_evidence_root(
+                settings.cache.directory, getattr(provider, "account_binding", None)
+            )
+        ),
+        settings.data,
+        seconds=seconds,
+        feed=feed,
+    )
+    print(
+        canonical_json(
+            {"symbol": instrument.canonical_symbol, "source": "alpaca-sip-status-v2", **result}
+        )
+    )
+
+
+@guarded
+def run_capture_us_book(symbol, *, ledger=None, samples=1, every_seconds=1.0, config=None):
+    settings = load_settings(daily_config_path(config))
+    instrument = _instrument_for_snapshot(
+        symbol, settings, session="exchange-23h", feed="sip", purpose="capture"
+    )
+    provider = AlpacaProvider(settings.data, feed="sip")
+    verified = provider.verify_instrument(instrument)
+    store = SIPBookReceiptStore(ledger or settings.cache.directory / "us-sip-book.sqlite3")
+    result = capture_sip_book(
+        verified,
+        store,
+        provider.http.get_packet,
+        samples=samples,
+        every_seconds=every_seconds,
+    )
+    print(
+        canonical_json(
+            {
+                "symbol": verified.canonical_symbol,
+                "asset_id": verified.instrument_id,
+                "ledger": store.path,
+                **result,
             }
         )
     )
@@ -1534,6 +1974,7 @@ def run_replay(
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".replay-", dir=destination.parent)
     count = 0
+    grid_counts = {}
     try:
         with os.fdopen(fd, "w") as stream:
             for result in replay(
@@ -1543,12 +1984,13 @@ def run_replay(
                 end=_day(end),
                 step=step,
                 allow_gaps=allow_gaps,
+                grid_counts=grid_counts,
             ):
                 stream.write(canonical_json(result) + "\n")
                 count += 1
             stream.flush()
             os.fsync(stream.fileno())
-        if count == 0:
+        if count == 0 and not grid_counts.get("sampled"):
             raise InputError("No eligible sessions in the replay interval")
         publication_status = publish_replay_artifact(
             destination,
@@ -1564,6 +2006,25 @@ def run_replay(
                 "step": step,
                 "allow_gaps": allow_gaps,
                 "reports": count,
+                **({"scoped_slot_audit": grid_counts} if grid_counts else {}),
+                **(
+                    {
+                        "session_profile": bundle.instrument.scoped_us_calendar,
+                        "receipt_policy": "NOMINAL_FROZEN_ONLY",
+                    }
+                    if bundle.instrument.scoped_us_calendar
+                    else {}
+                ),
+                **(
+                    {"us_native_index_calendar": bundle.instrument.us_native_index_calendar}
+                    if bundle.instrument.us_native_index_calendar
+                    else {}
+                ),
+                **(
+                    {"us_equity_calendar": bundle.instrument.us_equity_calendar}
+                    if bundle.instrument.us_equity_calendar
+                    else {}
+                ),
             },
         )
     finally:
@@ -1573,6 +2034,7 @@ def run_replay(
             {
                 "mode": "FROZEN_DATA_REPLAY",
                 "reports": count,
+                **({"scoped_slot_audit": grid_counts} if grid_counts else {}),
                 "output": str(destination),
                 "publication_status": publication_status,
             }
@@ -1642,6 +2104,25 @@ def run_doctor(market=None, *, config=None):
                 "cn_equity_intraday_feed": settings.data.cn_equity_intraday_feed,
                 "cn_index_intraday_feed": settings.data.cn_index_intraday_feed or None,
                 "us_index_feed": settings.data.us_index_feed or None,
+                **(
+                    {
+                        "us_native_index_series": {
+                            symbol: index_series_status(
+                                symbol,
+                                settings.data.us_index_feed,
+                                settings.data.us_index_night_tools.get(symbol),
+                                native=(
+                                    symbol == "VIX"
+                                    and settings.data.us_session == "native"
+                                    and settings.data.us_index_feed == "yahoo-index"
+                                ),
+                            )
+                            for symbol in US_INDEX_SERIES
+                        }
+                    }
+                    if market == "US"
+                    else {}
+                ),
                 "network_smoke": "NOT_RUN",
                 "supported_timeframes": TIMEFRAMES,
                 "index_timeframes": list(TIMEFRAMES) if index_feed else ["1d", "1w"],
@@ -1698,6 +2179,213 @@ app = typer.Typer(
 data_app = typer.Typer(no_args_is_help=True)
 app.add_typer(data_app, name="data", help="获取或查看行情快照。", rich_help_panel=ANALYSIS_COMMANDS)
 
+us23h_app = typer.Typer(no_args_is_help=True)
+app.add_typer(
+    us23h_app,
+    name="us23h",
+    help="封存和核对美股全时段前向证据。",
+    rich_help_panel=RESEARCH_COMMANDS,
+)
+
+
+@us23h_app.command("seal")
+@guarded
+def us23h_seal_command(
+    protocol: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    wheel: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    output: Annotated[Path, typer.Option(dir_okay=False)],
+    config: Path | None = None,
+    unbound: Annotated[
+        bool, typer.Option(help="只做未绑定账户的工程验收，不能授予自动时段资格。")
+    ] = False,
+):
+    from elliottwaver.evaluation.us23h_acceptance import US23HForwardPlan, seal_us23h_acceptance
+
+    settings = load_settings(daily_config_path(config))
+    plan = US23HForwardPlan.model_validate_json(protocol.read_bytes())
+    account = None if unbound else current_alpaca_account()
+    if account is None and not unbound:
+        raise InputError("封存实际账户前请配置 Alpaca 凭证，离线联调可显式使用 --unbound")
+    try:
+        seal = seal_us23h_acceptance(plan, settings, wheel, output, account_binding=account)
+    except FileExistsError as exc:
+        raise InputError("前向登记已存在，不能覆盖原封存") from exc
+    print(
+        canonical_json(
+            {
+                "seal_id": seal.seal_id,
+                "grid_digest": seal.grid_digest,
+                "account_bound": bool(account),
+                "output": output,
+            }
+        )
+    )
+
+
+@us23h_app.command("audit")
+@guarded
+def us23h_audit_command(
+    seal: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    reports: Annotated[Path, typer.Option(exists=True, file_okay=False)],
+    output: Annotated[Path, typer.Option(dir_okay=False)],
+    captures: Annotated[Path | None, typer.Option(exists=True, dir_okay=False)] = None,
+    closure_receipts: Annotated[Path | None, typer.Option(exists=True, file_okay=False)] = None,
+    config: Path | None = None,
+):
+    from pydantic import TypeAdapter
+
+    from elliottwaver.evaluation.us23h_acceptance import (
+        US23HForwardSeal,
+        reconcile_us23h_acceptance,
+    )
+
+    settings = load_settings(daily_config_path(config))
+    registration = US23HForwardSeal.model_validate_json(seal.read_bytes())
+    snapshot_ids = TypeAdapter(list[str]).validate_json(captures.read_bytes()) if captures else ()
+    audit = reconcile_us23h_acceptance(
+        registration,
+        settings,
+        report_directory=reports,
+        snapshots=SnapshotStore(settings.cache.directory),
+        capture_ids=snapshot_ids,
+        output=output,
+        closure_receipts=closure_receipts,
+    )
+    print(
+        canonical_json(
+            {
+                "seal_id": registration.seal_id,
+                "audit_digest": audit["audit_digest"],
+                "output": output,
+            }
+        )
+    )
+
+
+@us23h_app.command("clock", help="在封存的维护或周末窗口核对本机 CLI 开市判断。")
+@guarded
+def us23h_clock_command(
+    symbol: str,
+    seal: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    output_dir: Annotated[Path, typer.Option(file_okay=False)],
+    config: Path | None = None,
+):
+    from elliottwaver.evaluation.us23h_acceptance import US23HForwardSeal, capture_us23h_closure
+
+    settings = load_settings(daily_config_path(config))
+    registration = US23HForwardSeal.model_validate_json(seal.read_bytes())
+    receipt = capture_us23h_closure(registration, settings, symbol.upper(), output_dir)
+    print(canonical_json(receipt))
+
+
+@us23h_app.command("qualify", help="重算原始收讫凭证，登记该标的的自动全时段资格。")
+@guarded
+def us23h_qualify_command(
+    symbol: str,
+    seal: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    reports: Annotated[Path, typer.Option(exists=True, file_okay=False)],
+    captures: Annotated[Path, typer.Option(exists=True, dir_okay=False)],
+    output: Annotated[Path, typer.Option(dir_okay=False)],
+    config: Path | None = None,
+    closure_receipts: Annotated[Path | None, typer.Option(exists=True, file_okay=False)] = None,
+):
+    from pydantic import TypeAdapter
+
+    from elliottwaver.evaluation.us23h_acceptance import US23HForwardSeal, qualify_us23h_source
+
+    settings = load_settings(daily_config_path(config))
+    registration = US23HForwardSeal.model_validate_json(seal.read_bytes())
+    proof = qualify_us23h_source(
+        registration,
+        settings,
+        symbol.upper(),
+        report_directory=reports,
+        snapshots=SnapshotStore(settings.cache.directory),
+        closure_receipts=closure_receipts,
+        capture_ids=TypeAdapter(list[str]).validate_json(captures.read_bytes()),
+        output=output,
+    )
+    print(
+        canonical_json(
+            {
+                "state": "QUALIFIED",
+                "symbol": proof.symbol,
+                "verified_day": proof.verified_day,
+                "audit_digest": proof.audit_digest,
+            }
+        )
+    )
+
+
+@us23h_app.command("adopt", help="已有历史的工作区明确开始使用已核实的自动全时段口径。")
+@guarded
+def us23h_adopt_command(symbol: str, config: Path | None = None):
+    settings = load_settings(daily_config_path(config))
+    ledger = adopt_series(settings, symbol, now=datetime.now(UTC))
+    print(
+        canonical_json({"state": "ADOPTED", "symbol": ledger.symbol, "old_history_preserved": True})
+    )
+
+
+@us23h_app.command("withdraw", help="停止该标的的新全时段发行，保留既有历史和冻结预案。")
+@guarded
+def us23h_withdraw_command(
+    symbol: str, reason: Annotated[str, typer.Option()], config: Path | None = None
+):
+    settings = load_settings(daily_config_path(config))
+    ledger = withdraw_series(settings.cache.directory, symbol, reason, now=datetime.now(UTC))
+    print(
+        canonical_json(
+            {
+                "state": "WITHDRAWN",
+                "symbol": ledger.symbol,
+                "withdrawn_at": ledger.withdrawn,
+                "old_history_preserved": True,
+            }
+        )
+    )
+
+
+@us23h_app.command("status", help="查看标的的本地自动时段资格及历史撤回记录。")
+@guarded
+def us23h_status_command(symbol: str, config: Path | None = None):
+    settings = load_settings(daily_config_path(config))
+    ledger = access_ledger(settings.cache.directory, symbol)
+    instrument = configured_instrument(symbol, settings.continuous_instruments)
+    reason = None
+    try:
+        effective = instrument_us_session(
+            select_us_session(instrument, settings, None, None, now=datetime.now(UTC)).instrument
+        )
+    except DataError as exc:
+        effective, reason = "PAUSED", str(exc)
+    print(
+        canonical_json(
+            {
+                "symbol": ledger.symbol if ledger else symbol.upper(),
+                "state": "WITHDRAWN"
+                if ledger and ledger.withdrawn
+                else "ADOPTED"
+                if ledger and ledger.adopted
+                else "QUALIFIED"
+                if ledger
+                else "NOT_QUALIFIED",
+                "configured_session": settings.data.us_session,
+                "effective_session": effective,
+                "reason": reason,
+                "verified_day": ledger.qualification.verified_day
+                if ledger and ledger.qualification
+                else None,
+                "changes": [
+                    {"action": change.action, "at": change.at, "reason": change.reason}
+                    for change in ledger.changes
+                ]
+                if ledger
+                else [],
+            }
+        )
+    )
+
 
 def _show_version(value: bool) -> None:
     if value:
@@ -1730,8 +2418,9 @@ def global_options(
 def scan_command(
     symbol: str,
     config: Annotated[Path | None, typer.Option(help="使用指定配置文件。")] = None,
+    session: USSessionMode | None = None,
 ):
-    run_automatic(symbol, config=config)
+    run_automatic(symbol, config=config, session=session)
 
 
 @app.command("init", help="为单项命令设置可选的默认指数。", rich_help_panel=DAILY_COMMANDS)
@@ -1754,6 +2443,7 @@ def analyze_command(
     end: str | None = None,
     anchor: str | None = None,
     feed: str | None = None,
+    session: USSessionMode | None = None,
     top_k: int | None = None,
     config: Path | None = None,
     output_dir: Path | None = None,
@@ -1802,6 +2492,7 @@ def brief_command(
     end: str | None = typer.Option(None, rich_help_panel=ADVANCED_OPTIONS),
     anchor: str | None = typer.Option(None, rich_help_panel=ADVANCED_OPTIONS),
     feed: str | None = typer.Option(None, rich_help_panel=ADVANCED_OPTIONS),
+    session: Annotated[USSessionMode | None, typer.Option(rich_help_panel=ADVANCED_OPTIONS)] = None,
     top_k: int | None = typer.Option(None, rich_help_panel=ADVANCED_OPTIONS),
     config: Annotated[Path | None, typer.Option(rich_help_panel=ADVANCED_OPTIONS)] = None,
     output_dir: Annotated[Path | None, typer.Option(rich_help_panel=ADVANCED_OPTIONS)] = None,
@@ -1830,6 +2521,7 @@ def intraday_command(
     open_browser: bool = typer.Option(False, "--open", help="用浏览器打开 HTML 图表。"),
     refresh: bool = typer.Option(False, "--refresh", help="重新向行情源请求数据。"),
     json_output: bool = typer.Option(False, "--json", help="在终端输出结构化 JSON。"),
+    session: Annotated[USSessionMode | None, typer.Option(rich_help_panel=ADVANCED_OPTIONS)] = None,
     config: Annotated[Path | None, typer.Option(help="使用指定配置文件。")] = None,
 ):
     run_brief(**locals(), timeframe="15m")
@@ -1875,6 +2567,15 @@ def support_matrix_command(
     model_registry: Path | None = None,
     brief_report: Path | None = None,
     test_receipts: Path | None = None,
+    us23h_seal: Path | None = None,
+    us23h_audit: Path | None = None,
+    us23h_offline_ledger: Path | None = None,
+    us23h_test_root: Path | None = None,
+    us23h_wheel: Path | None = None,
+    us23h_install_receipt: Path | None = None,
+    us23h_shadow_result: Path | None = None,
+    us23h_shadow_seal: Path | None = None,
+    us23h_recognition_result: Path | None = None,
     at: str | None = None,
     output: Path | None = None,
     json_output: bool = typer.Option(False, "--json"),
@@ -1888,6 +2589,7 @@ def history_command(
     as_of: str | None = typer.Option(None, help="只查看此日期及以前的行情判断。"),
     mode: str | None = typer.Option(None, help="按 live 或 frozen 筛选。"),
     timeframe: str | None = typer.Option(None, help="只查看指定周期。"),
+    session: Annotated[USSessionMode | None, typer.Option(help="选择美股行情时段口径。")] = None,
     config: Annotated[Path | None, typer.Option(help="使用指定配置文件。")] = None,
     acknowledge: str | None = typer.Option(None, help="把指定变化记录标记为已查看。"),
     json_output: bool = typer.Option(False, "--json", help="输出 JSON，含各条报告的完整路径。"),
@@ -1937,6 +2639,7 @@ def fetch_command(
     end: str | None = None,
     as_of: str | None = None,
     feed: str | None = None,
+    session: USSessionMode | None = None,
     config: Path | None = None,
     refresh: bool = False,
     long_term: bool = False,
@@ -1949,6 +2652,35 @@ def fetch_command(
 @data_app.command("inspect")
 def inspect_command(snapshot: str, config: Path | None = None):
     run_inspect(**locals())
+
+
+@data_app.command("fetch-us-close", help="归档美股上市市场的正式收盘或更正回执。")
+def fetch_us_close_command(
+    symbol: str,
+    day: str,
+    start_at: str | None = None,
+    end_at: str | None = None,
+    config: Path | None = None,
+):
+    run_fetch_us_close(**locals())
+
+
+@data_app.command("capture-us-status", help="限时接收并归档单只美股的 SIP 停复牌状态。")
+def capture_us_status_command(
+    symbol: str, seconds: int = 30, feed: USStatusFeed = "sip", config: Path | None = None
+):
+    run_capture_us_status(**locals())
+
+
+@data_app.command("capture-us-book", help="采集并归档单只美股的 SIP 最优买卖报价原文及实收时钟。")
+def capture_us_book_command(
+    symbol: str,
+    ledger: Path | None = None,
+    samples: int = 1,
+    every_seconds: float = 1.0,
+    config: Path | None = None,
+):
+    run_capture_us_book(**locals())
 
 
 if __name__ == "__main__":

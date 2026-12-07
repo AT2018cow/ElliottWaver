@@ -16,11 +16,21 @@ from elliottwaver.data.calendar import (
 )
 from elliottwaver.data.resample import weekly_bars
 from elliottwaver.errors import DataError
-from elliottwaver.schemas.market import Bar, Instrument, MarketDataBundle, aggregate_range_source
+from elliottwaver.schemas.market import (
+    Bar,
+    Instrument,
+    MarketDataBundle,
+    NoTradeInterval,
+    aggregate_range_source,
+)
 from elliottwaver.timeframes import TIMEFRAMES, minutes
 from elliottwaver.util import digest
 
 SINA_AUCTION_PROFILE = "cn_sina_1m_auction_sparse_v1"
+
+
+class NoCompletePeriods(DataError):
+    """The source may be available while the requested aggregate has no price bar."""
 
 
 def bar_available(bar: Bar, raw: Bar, live: bool) -> datetime:
@@ -46,7 +56,10 @@ def daily_window(
 ) -> tuple[datetime, datetime, datetime]:
     provenance = bundle.provenance
     market = bundle.instrument.market
-    if bundle.instrument.continuous_calendar is not None:
+    if (
+        bundle.instrument.continuous_calendar is not None
+        or bundle.instrument.scoped_us_calendar is not None
+    ):
         return instrument_bar_window(session, bundle.instrument, buffer)
     if (
         provenance.source_timeframe in TIMEFRAMES
@@ -68,9 +81,13 @@ def covers_daily_session(
     closed: datetime,
 ) -> bool:
     windows = {(opened, closed)}
-    if bundle.instrument.market == "US" and (
-        bundle.provenance.provider in {"alpaca", "synthetic_demo", "synthetic_fixture"}
-        or bundle.provenance.feed in {"yahoo", "yahoo-index", "massive-index"}
+    if (
+        bundle.instrument.market == "US"
+        and bundle.instrument.scoped_us_calendar is None
+        and (
+            bundle.provenance.provider in {"alpaca", "synthetic_demo", "synthetic_fixture"}
+            or bundle.provenance.feed in {"yahoo", "yahoo-index", "massive-index"}
+        )
     ):
         native_start, native_end, _ = bar_window(Session(session_date, opened, closed), "US", 0)
         windows.add((native_start, native_end))
@@ -183,10 +200,12 @@ def target_session(
         groups = {}
         for s in calendar.sessions:
             groups.setdefault(week_key(s.date, instrument.week_start), []).append(s)
+        unknown = {week_key(day, instrument.week_start) for day in calendar.unverified_sessions}
         eligible = [
             group[-1].date
-            for group in groups.values()
-            if group[-1].date <= end
+            for week, group in groups.items()
+            if week not in unknown
+            and group[-1].date <= end
             and instrument_bar_window(group[-1], instrument, buffer_minutes)[2] <= as_of
         ]
     else:
@@ -299,22 +318,33 @@ def as_weekly(bundle: MarketDataBundle) -> MarketDataBundle:
     raw = weekly_bars(bundle.raw_bars, bundle.sessions, week_start=bundle.instrument.week_start)
     if not bars:
         raise DataError("No complete weeks are available")
+    extended = bundle.instrument.scoped_us_calendar is not None
     provenance = bundle.provenance.model_copy(
         update={
             "basis_date": bars[-1].session_date,
-            "source_timeframe": bundle.provenance.source_timeframe or "1d",
+            "source_timeframe": "1d" if extended else bundle.provenance.source_timeframe or "1d",
+            **({"aggregation": "1d->1w"} if extended else {}),
         }
     )
     groups = {}
     for day in bundle.sessions:
         groups.setdefault(week_key(day, bundle.instrument.week_start), []).append(day)
-    zone = ZoneInfo(bundle.instrument.timezone)
-    start_time = bundle.bars[0].start_at.astimezone(zone).timetz()
-    expected = tuple(
-        datetime.combine(group[0], start_time)
-        for group in groups.values()
-        if group[-1] <= bars[-1].session_date
-    )
+    if extended:
+        calendar = load_calendar(bundle.instrument, bundle.sessions[0], bundle.sessions[-1])
+        by_day = {session.date: session.open_at for session in calendar.sessions}
+        expected = tuple(
+            by_day[group[0]]
+            for group in groups.values()
+            if group[-1] <= bars[-1].session_date and group[0] in by_day
+        )
+    else:
+        zone = ZoneInfo(bundle.instrument.timezone)
+        start_time = bundle.bars[0].start_at.astimezone(zone).timetz()
+        expected = tuple(
+            datetime.combine(group[0], start_time)
+            for group in groups.values()
+            if group[-1] <= bars[-1].session_date
+        )
     return MarketDataBundle(
         instrument=bundle.instrument,
         timeframe="1w",
@@ -328,7 +358,120 @@ def as_weekly(bundle: MarketDataBundle) -> MarketDataBundle:
         daily_context=bundle.bars,
         raw_daily_context=bundle.raw_bars,
         expected_bar_starts=expected,
+        us_official_closes=bundle.us_official_closes,
+        us_halts=bundle.us_halts,
+        native_index_boundary_points=bundle.native_index_boundary_points,
     )
+
+
+def _aggregate_covered_us_periods(
+    bundle: MarketDataBundle,
+    calendar: TradingCalendar,
+    target: str,
+    cutoff: datetime,
+    buffer_minutes: int,
+) -> tuple[tuple[Bar, ...], tuple[Bar, ...], tuple[NoTradeInterval, ...], tuple[datetime, ...]]:
+    """An interval can be covered by trades, empty receipts, or a mixture."""
+    source_minutes = minutes(bundle.timeframe)
+    if source_minutes is None:
+        raise DataError("An intraday series is required to aggregate no-trade receipts")
+    duration = minutes(target)
+    delay = intraday_delay(bundle.instrument, buffer_minutes)
+    pairs = {
+        pair[0].start_at: pair for pair in available_pairs(bundle.bars, bundle.raw_bars, cutoff)
+    }
+    empty = {
+        row.start_at: row
+        for row in bundle.no_trade_intervals
+        if row.available_at <= cutoff and (not row.halt_evidence_ids or row.usable_at <= cutoff)
+    }
+    bars: list[Bar] = []
+    raw: list[Bar] = []
+    no_trades: list[NoTradeInterval] = []
+    proposed = []
+    for session in calendar.sessions:
+        source_grid = tuple(intraday_windows(session, source_minutes))
+        target_grid = (
+            tuple(intraday_windows(session, duration))
+            if duration is not None
+            else ((session.open_at, session.close_at),)
+        )
+        position = 0
+        for opened, closed in target_grid:
+            nominal = closed + delay
+            if nominal > cutoff:
+                break
+            proposed.append(opened)
+            group = []
+            missing = []
+            unverified = False
+            while position < len(source_grid) and source_grid[position][0] < closed:
+                first, last = source_grid[position]
+                position += 1
+                if first < opened or last > closed:
+                    unverified = True
+                elif (pair := pairs.get(first)) is not None and all(
+                    bar.end_at == last for bar in pair
+                ):
+                    group.append(pair)
+                elif (proof := empty.get(first)) is not None and proof.end_at == last:
+                    missing.append(proof)
+                else:
+                    unverified = True
+            if unverified or not (group or missing):
+                continue
+            receipt_ids = [row.receipt_sha256 for row in missing]
+            halt_ids = tuple(sorted({key for row in missing for key in row.halt_evidence_ids}))
+            available = max(
+                [nominal, *(row.available_at for row in missing)]
+                + [bar.usable_at for pair in group for bar in pair]
+                + [row.usable_at for row in missing if row.halt_evidence_ids]
+            )
+            observed = max(
+                [row.observed_at for row in missing]
+                + [bar.observed_at for pair in group for bar in pair]
+            )
+            if not group:
+                no_trades.append(
+                    NoTradeInterval(
+                        start_at=opened,
+                        end_at=closed,
+                        session_date=session.date,
+                        available_at=available,
+                        observed_at=observed,
+                        receipt_sha256=digest([opened, closed, receipt_ids]),
+                        excluded_prints=sum(row.excluded_prints for row in missing),
+                        halt_evidence_ids=halt_ids,
+                    )
+                )
+                continue
+            for side, output in zip(zip(*group, strict=True), (bars, raw), strict=True):
+                output.append(
+                    Bar(
+                        start_at=opened,
+                        end_at=closed,
+                        session_date=session.date,
+                        available_at=available,
+                        observed_at=observed,
+                        open=side[0].open,
+                        high=max(bar.high for bar in side),
+                        low=min(bar.low for bar in side),
+                        close=side[-1].close,
+                        volume=sum(bar.volume for bar in side)
+                        if all(bar.volume is not None for bar in side)
+                        else None,
+                        amount=sum(bar.amount for bar in side)
+                        if all(bar.amount is not None for bar in side)
+                        else None,
+                        range_source=aggregate_range_source(side),
+                        source_revision=digest([[bar.bar_id for bar in side], receipt_ids]),
+                    )
+                )
+    latest = max((row.start_at for row in (*bars, *no_trades)), default=None)
+    expected = (
+        tuple(at for at in proposed if latest is not None and at <= latest) if duration else ()
+    )
+    return tuple(bars), tuple(raw), tuple(no_trades), expected
 
 
 def resample_bundle(
@@ -337,6 +480,7 @@ def resample_bundle(
     *,
     as_of: datetime | None = None,
     buffer_minutes: int = 0,
+    calendar: TradingCalendar | None = None,
 ) -> MarketDataBundle:
     """Derive a coarser intraday/daily background from the same source bundle."""
     target_timeframe = str(target_timeframe)
@@ -346,12 +490,32 @@ def resample_bundle(
     if source_timeframe == "1d" and target_timeframe == "1w":
         return as_weekly(bundle)
     cutoff = as_of or bundle.as_of
-    calendar = load_calendar(bundle.instrument, bundle.sessions[0], bundle.sessions[-1])
+    extended = bundle.instrument.scoped_us_calendar is not None
+    if extended:
+        cutoff = min(cutoff, bundle.as_of)
+        if target_timeframe == "1w":
+            return as_weekly(
+                resample_bundle(
+                    bundle, "1d", as_of=cutoff, buffer_minutes=buffer_minutes, calendar=calendar
+                )
+            )
+    if calendar is None:
+        calendar = load_calendar(bundle.instrument, bundle.sessions[0], bundle.sessions[-1])
     auction_sparse = uses_sparse_sina_auction(
         bundle.instrument, source_timeframe, bundle.provenance.feed
     )
     duration = minutes(target_timeframe)
-    if duration is not None:
+    no_trades = ()
+    if (
+        extended
+        and bundle.no_trade_intervals
+        and (duration is not None or target_timeframe == "1d")
+    ):
+        bars, raw, no_trades, expected = _aggregate_covered_us_periods(
+            bundle, calendar, target_timeframe, cutoff, buffer_minutes
+        )
+        aggregation = f"{source_timeframe}->{target_timeframe}"
+    elif duration is not None:
         pairs = available_pairs(bundle.bars, bundle.raw_bars, cutoff)
         analysis_input, raw_input = zip(*pairs, strict=True) if pairs else ((), ())
         bars = aggregate_intraday(
@@ -395,8 +559,11 @@ def resample_bundle(
 
         def daily_row(group, session):
             available = max(bar.usable_at for bar in group)
-            if bundle.instrument.continuous_calendar is not None:
-                available = max(available, instrument_bar_window(session, bundle.instrument, 0)[2])
+            if bundle.instrument.continuous_calendar is not None or extended:
+                available = max(
+                    available,
+                    instrument_bar_window(session, bundle.instrument, buffer_minutes)[2],
+                )
             return Bar(
                 start_at=session.open_at,
                 end_at=session.close_at,
@@ -419,9 +586,8 @@ def resample_bundle(
 
         for session in calendar.sessions:
             if (
-                bundle.instrument.continuous_calendar is not None
-                and instrument_bar_window(session, bundle.instrument, 0)[2] > cutoff
-            ):
+                bundle.instrument.continuous_calendar is not None or extended
+            ) and instrument_bar_window(session, bundle.instrument, buffer_minutes)[2] > cutoff:
                 continue
             windows = tuple(
                 intraday_windows(session, source_duration, auction_sparse=auction_sparse)
@@ -442,7 +608,7 @@ def resample_bundle(
     else:
         raise DataError(f"Unsupported background resample: {source_timeframe}->{target_timeframe}")
     if not bars:
-        raise DataError(f"Background resample produced no {target_timeframe} bars")
+        raise NoCompletePeriods(f"Background resample produced no {target_timeframe} bars")
     if len(bars) != len(raw):
         raise DataError("Background raw and adjusted bars do not align")
     provenance = bundle.provenance.model_copy(
@@ -452,8 +618,10 @@ def resample_bundle(
             "coverage_start": bars[0].session_date,
             "coverage_end": bars[-1].session_date,
             "coverage_reason": "DERIVED_BACKGROUND",
-            "price_coordinate_id": digest(
-                ["background", bundle.provenance.price_coordinate_id, aggregation]
+            "price_coordinate_id": (
+                bundle.provenance.price_coordinate_id
+                if bundle.instrument.us_native_index_calendar
+                else digest(["background", bundle.provenance.price_coordinate_id, aggregation])
             ),
             "basis_date": bars[-1].session_date,
             "warnings": (*bundle.provenance.warnings, f"DERIVED_BACKGROUND: {aggregation}"),
@@ -466,7 +634,26 @@ def resample_bundle(
             "raw_bars": tuple(raw),
             "sessions": calendar.dates,
             "expected_bar_starts": expected,
+            "no_trade_intervals": no_trades,
             "provenance": provenance,
+            **(
+                {
+                    "as_of": cutoff,
+                    "us_official_closes": tuple(
+                        row for row in bundle.us_official_closes if row.source_at <= cutoff
+                    ),
+                    "us_halts": tuple(
+                        row for row in bundle.us_halts if row.resume.effective_at <= cutoff
+                    ),
+                    "native_index_boundary_points": tuple(
+                        row
+                        for row in bundle.native_index_boundary_points
+                        if row.nominal_at <= cutoff
+                    ),
+                }
+                if extended
+                else {}
+            ),
         }
     )
 
@@ -477,6 +664,8 @@ def background_bundle(
     """Use the source's native daily bars for the hourly brief's background."""
     if target_timeframe != "1d":
         return resample_bundle(bundle, target_timeframe, as_of=as_of)
+    if bundle.instrument.scoped_us_calendar is not None:
+        return resample_bundle(bundle, "1d", as_of=as_of)
     pairs = available_pairs(bundle.daily_context, bundle.raw_daily_context, as_of)
     if not pairs:
         if bundle.instrument.continuous_calendar is not None:

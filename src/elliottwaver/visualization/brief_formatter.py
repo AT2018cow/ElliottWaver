@@ -75,6 +75,8 @@ from elliottwaver.visualization.brief_text import (
     triangle_expansion_line,
     triangle_geometry_line,
     triangle_thrust_lines,
+    us_core_close_text,
+    us_scoped_phase_text,
     wave_multiple_lines,
     wave_timing_lines,
     zigzag_ambiguity_lines,
@@ -92,7 +94,7 @@ from elliottwaver.visualization.report_index import (
     catalog_metadata,
 )
 
-BRIEF_TEXT_RENDER_VERSION = "brief-render-v17"
+BRIEF_TEXT_RENDER_VERSION = "brief-render-v20"
 BRIEF_FORMATS = frozenset({"html", "md"})
 _PATTERN_CODE = re.compile(r"\b(?:" + "|".join(map(re.escape, PATTERN)) + r")\b", re.ASCII)
 
@@ -137,7 +139,12 @@ def _check_publication_time(brief: Brief, readable_at: datetime) -> None:
     if brief.index_guidance is not None and any(
         track.plan is not None
         and track.plan.decision_at == brief.as_of
-        and track.plan.periods[0].start_at < readable_at
+        and (
+            track.plan.intraday_binding.intraday_start_at
+            if track.plan.intraday_binding is not None
+            else track.plan.periods[0].start_at
+        )
+        < readable_at
         for track in brief.index_guidance.tracks
     ):
         raise PublicationWindowElapsed(readable_at)
@@ -671,11 +678,15 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
         f"分析价格 {price_text(brief.latest_price)}",
         "",
     ]
+    if phase := us_scoped_phase_text(brief):
+        lines += [phase, ""]
+    if close := us_core_close_text(brief):
+        lines += [close, ""]
     opening = decision_reading(brief)
     if opening:
         lines += [*_md_items(opening), ""]
     if sections := guidance_sections(brief):
-        lines += ["## 单指数预案", ""]
+        lines += ["## 单标的预案" if brief.us_equity_calendar else "## 单指数预案", ""]
         for name, content in sections:
             lines += [f"### {name}", "", *_md_items(content), ""]
     for name, content in index_context_sections(brief):
@@ -786,9 +797,13 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
 
 def brief_html(brief: Brief, result: AnalysisResult | None = None) -> str:
     scenarios = {item.scenario_id: item for item in result.scenarios} if result else {}
+    phase = us_scoped_phase_text(brief)
+    phase_clock = f"<p>{html.escape(phase)}</p>" if phase else ""
+    close = us_core_close_text(brief)
+    core_close = f"<p>{html.escape(close)}</p>" if close else ""
     sections = guidance_sections(brief)
     guidance = (
-        "<h2>单指数预案</h2>"
+        ("<h2>单标的预案</h2>" if brief.us_equity_calendar else "<h2>单指数预案</h2>")
         + "".join(
             f"<section><h3>{html.escape(name)}</h3>{_item_list(content)}</section>"
             for name, content in sections
@@ -909,7 +924,8 @@ th,td{{border:1px solid #d8e2ea;padding:8px;text-align:left}}
 {html.escape(status_text(brief.status))}</p>
 <p>{html.escape(mode_text(brief.mode))} · {html.escape(brief_feed_text(brief))} ·
 {html.escape(adjustment_text(brief.adjustment))}</p>
-<p>分析价格 {price_text(brief.latest_price)}</p>{_item_list(opening) if opening else ""}</header>
+<p>分析价格 {price_text(brief.latest_price)}</p>{phase_clock}{core_close}
+{_item_list(opening) if opening else ""}</header>
 {guidance}{context}{outlook}{cards}<section id="history"><h2>与上次相比</h2>
 {_item_list(watch_history(brief))}{comparisons}</section>{retrospective}
 <p>{html.escape(forecast_message(brief.forecast_status))}</p>{forecasts}
@@ -1000,6 +1016,8 @@ def read_brief_report_components(
                 or result.result_digest != expected.result_digest
                 or result.input_snapshot_id != expected.input_snapshot_id
                 or result.instrument.canonical_symbol != brief.symbol
+                or result.instrument.us_equity_calendar != brief.us_equity_calendar
+                or result.instrument.us_native_index_calendar != brief.us_native_index_calendar
                 or result.mode != brief.mode
                 or result.as_of != brief.as_of
                 or result.evidence_as_of != brief.evidence_as_of
@@ -1013,6 +1031,11 @@ def read_brief_report_components(
             return result
 
         result = checked_analysis("daily.json", brief)
+        if brief.forecast_market is not None and (
+            brief.forecast_market.instrument_id != result.instrument.instrument_id
+            or brief.last_bar_end_at != result.last_bar_end_at
+        ):
+            raise ValueError("forecast market witness does not match the archived analysis")
         if brief.daily_fallback is not None and result.feed != brief.daily_fallback.selected_feed:
             raise ValueError("fallback brief does not use the audited source")
         weekly = checked_analysis("weekly.json", brief.weekly) if brief.weekly is not None else None
@@ -1155,6 +1178,8 @@ def publish_brief(
                         as_of=run.brief.as_of,
                         retrospective=run.brief.retrospective,
                         continuous=run.brief.continuous_instrument_id is not None,
+                        us_equity_calendar=run.brief.us_equity_calendar,
+                        us_native_index_calendar=run.brief.us_native_index_calendar,
                     ),
                     "files": files,
                 }

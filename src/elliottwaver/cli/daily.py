@@ -11,6 +11,7 @@ from elliottwaver.config import Settings, read_settings_values, settings_from_va
 from elliottwaver.data.calendar import intraday_delay, load_calendar, session_date_at
 from elliottwaver.data.periods import intraday_windows, target_session
 from elliottwaver.data.router import configured_instrument
+from elliottwaver.data.us_equity_calendar import ARCA_23H_FIRST_SESSION
 from elliottwaver.errors import InputError
 from elliottwaver.schemas.market import Instrument
 from elliottwaver.util import atomic_write
@@ -104,10 +105,12 @@ def daily_index_rules(
 ) -> tuple[Settings, bool]:
     """Return the effective policy and whether an explicit old profile was superseded."""
     profile = DAILY_INDEX_ENGINE_PROFILE
+    extended_equity = instrument.us_equity_calendar is not None
     if (
         profile is None
-        or instrument.asset_type not in {"INDEX", "CONTINUOUS"}
+        or (instrument.asset_type not in {"INDEX", "CONTINUOUS"} and not extended_equity)
         or (frozen and instrument.asset_type == "INDEX")
+        or (extended_equity and "engine_profile" in settings.analysis.model_fields_set)
         or settings.analysis.engine_profile == profile
     ):
         return settings, False
@@ -121,10 +124,21 @@ def intraday_availability(
     instrument: Instrument, now: datetime, buffer_minutes: int
 ) -> Literal["CLOSED", "AWAITING_BAR", "AVAILABLE"]:
     day = session_date_at(instrument, now)
+    if instrument.us_equity_calendar is not None and day < ARCA_23H_FIRST_SESSION:
+        return "CLOSED"
     calendar = load_calendar(instrument, day, day)
+    if day in calendar.unverified_sessions:
+        calendar.session(day)  # Report unknown publication hours, not a closed market.
     session = next((item for item in calendar.sessions if item.date == day), None)
     if session is None or not session.open_at <= now < session.close_at:
         return "CLOSED"
+    if instrument.scoped_us_calendar is not None:
+        if calendar.session_at(now) is None:
+            return "CLOSED"
+        delay = intraday_delay(instrument, buffer_minutes)
+        if any(closed + delay <= now for _, closed in intraday_windows(session, 15)):
+            return "AVAILABLE"
+        return "AWAITING_BAR"
     if policy := instrument.continuous_calendar:
         if not (policy.planned_halts or policy.recurring_halts or policy.closed_dates):
             return "AVAILABLE"

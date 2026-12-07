@@ -28,11 +28,19 @@ def main() -> int:
     parser.add_argument("--index-reports", type=Path)
     parser.add_argument("--snapshot-store", type=Path)
     parser.add_argument("--tool-archive", type=Path)
+    parser.add_argument(
+        "--quote-receipts",
+        type=Path,
+        help="Original SIP capture SQLite ledger for a sealed US shadow study",
+    )
     parser.add_argument("--execution-seal", type=Path)
     parser.add_argument("--execution-split", choices=("DEVELOPMENT", "CALIBRATION", "HOLDOUT"))
     parser.add_argument("--seal-forward-execution", action="store_true")
     args = parser.parse_args()
-    if json.loads(args.protocol.read_text()).get("kind") == "SINGLE_INDEX_EXECUTION":
+    if json.loads(args.protocol.read_text()).get("kind") in {
+        "SINGLE_INDEX_EXECUTION",
+        "US_23H_SHADOW_EXECUTION",
+    }:
         if args.frozen_diagnostic:
             parser.error("--frozen-diagnostic applies to decision evaluation, not execution")
         if args.model_registry or args.model or args.model_approved_at:
@@ -51,6 +59,7 @@ def main() -> int:
                 report_directory=reports,
                 snapshot_directory=args.snapshot_store,
                 tool_archive_path=args.tool_archive,
+                quote_receipt_path=args.quote_receipts,
                 seal_path=args.execution_seal,
                 only_split=args.execution_split,
             )
@@ -61,12 +70,15 @@ def main() -> int:
             args.index_reports,
             args.snapshot_store,
             args.tool_archive,
+            args.quote_receipts,
             args.execution_seal,
             args.execution_split,
             args.seal_forward_execution,
         )
     ):
-        parser.error("execution flags require a SINGLE_INDEX_EXECUTION protocol")
+        parser.error(
+            "execution flags require a SINGLE_INDEX_EXECUTION or US_23H_SHADOW_EXECUTION protocol"
+        )
     summary = evaluate_protocol(
         args.protocol,
         args.output_dir,

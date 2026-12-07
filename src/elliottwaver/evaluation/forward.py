@@ -56,19 +56,29 @@ def holdout_plan(protocol: dict) -> dict:
 
 
 def live_receipt_key(
-    symbol: str, timeframe: str, session: date | str, bar_end: datetime | str | None = None
-) -> tuple[str, str, str]:
+    symbol: str,
+    timeframe: str,
+    session: date | str,
+    bar_end: datetime | str | None = None,
+    *,
+    session_scope: dict | None = None,
+) -> tuple[str, ...]:
     if timeframe.endswith("m"):
         end = datetime.fromisoformat(bar_end) if isinstance(bar_end, str) else bar_end
         if end is None or end.utcoffset() is None:
             raise InputError("Intraday live receipt requires a timezone-aware bar end")
-        return symbol, timeframe, end.astimezone(UTC).isoformat()
-    return symbol, timeframe, str(session)
+        key = (symbol, timeframe, end.astimezone(UTC).isoformat())
+    else:
+        key = (symbol, timeframe, str(session))
+    if session_scope is None:
+        return key
+    return (
+        *key,
+        *(session_scope[name] for name in ("profile", "instrument_id", "feed", "adjustment")),
+    )
 
 
-def live_reports(
-    root: Path, *, allow_empty: bool = False
-) -> dict[tuple[str, str, str], LiveReport]:
+def live_reports(root: Path, *, allow_empty: bool = False) -> dict[tuple[str, ...], LiveReport]:
     receipts = {}
     found = False
     for body in sorted(root.rglob("brief.json")):
@@ -81,8 +91,22 @@ def live_reports(
         readable_at = read_issuance(body.parent, brief)
         if readable_at is None:
             continue
+        profile = result.instrument.scoped_us_calendar
         key = live_receipt_key(
-            brief.symbol, brief.timeframe, brief.market_asof, brief.last_bar_end_at
+            brief.symbol,
+            brief.timeframe,
+            brief.market_asof,
+            brief.last_bar_end_at,
+            session_scope=(
+                {
+                    "profile": profile,
+                    "instrument_id": result.instrument.instrument_id,
+                    "feed": brief.feed,
+                    "adjustment": brief.adjustment,
+                }
+                if profile
+                else None
+            ),
         )
         previous = receipts.get(key)
         if previous is not None and previous.brief.brief_digest != brief.brief_digest:

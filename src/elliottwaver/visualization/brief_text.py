@@ -821,6 +821,10 @@ def feed_text(value: str) -> str:
 
 def brief_feed_text(brief: Brief) -> str:
     label = feed_text(brief.feed)
+    if brief.us_equity_calendar:
+        label += " · 美股 23 小时"
+    if brief.us_native_index_calendar:
+        label += " · 原生 VIX 发布时段"
     if (audit := brief.daily_fallback) is not None:
         reason = (
             "新浪缺少当日日线" if audit.primary_status == "MISSING_SESSION" else "新浪取数暂时失败"
@@ -828,6 +832,46 @@ def brief_feed_text(brief: Brief) -> str:
         prefix = "备用源" if brief.mode == "LIVE" else "原快照采用备用源"
         label += f"（{prefix}，{reason}）"
     return label
+
+
+_US_PHASE_NAMES = {
+    "OVERNIGHT": "夜盘",
+    "PRE_MARKET": "盘前",
+    "REGULAR": "常规时段",
+    "POST_MARKET": "盘后",
+    "INDEX_GTH": "指数全球时段",
+    "INDEX_RTH": "指数常规时段",
+    "SESSION": "全时段日线",
+    "WEEK": "全时段周线",
+}
+
+
+def us_scoped_phase_text(brief: Brief) -> str | None:
+    profile = brief.us_equity_calendar or brief.us_native_index_calendar
+    if profile is None:
+        return None
+    from elliottwaver.data.calendar import load_calendar, session_date_at
+    from elliottwaver.data.scoped_forecast_calendar import forecast_instrument, signal_phase
+    from elliottwaver.errors import DataError
+
+    clock = "阶段未核"
+    try:
+        instrument = forecast_instrument(brief.symbol, profile)
+        day = session_date_at(instrument, brief.as_of)
+        calendar = load_calendar(instrument, day, day)
+        if day not in calendar.unverified_sessions and day <= calendar.verified_through:
+            session = calendar.session_at(brief.as_of)
+            clock = (
+                _US_PHASE_NAMES.get(signal_phase(session, brief.as_of), "阶段未核")
+                if session is not None
+                else "非交易阶段"
+            )
+    except (DataError, ValueError):
+        pass
+    line = f"交易阶段 · 决策时点 {clock}"
+    if brief.forecast_market is not None and brief.forecast_market.signal_phase:
+        line += f" · 信号栏 {_US_PHASE_NAMES[brief.forecast_market.signal_phase]}"
+    return line
 
 
 def adjustment_text(value: str) -> str:
@@ -1829,6 +1873,24 @@ def _linked_weekly_reading(brief: Brief, daily: BriefCard, weekly: BriefCard) ->
     return f"已证日线结构对应周线浪 {leg}{role}，后续倾向仍分别观察"
 
 
+def us_core_close_text(brief: Brief) -> str:
+    close = brief.us_core_close
+    if close is None:
+        return ""
+    if close.evidence is not None:
+        evidence = close.evidence
+        revision = " · 已更正" if evidence.condition == "9" else ""
+        return (
+            f"常规时段正式收盘（原始价） {price_text(evidence.price)} · {evidence.listing_exchange}"
+            f" · 实收 {market_time_text(evidence.observed_at, brief)}{revision}"
+        )
+    return (
+        "常规时段正式收盘 · 来源记录冲突"
+        if close.state == "CONFLICT"
+        else "常规时段正式收盘 · 截止时未核实"
+    )
+
+
 def opening_reading(brief: Brief) -> tuple[str, ...]:
     if brief.reading is None:
         market = "CN" if brief.symbol.endswith((".SH", ".SZ", ".BJ")) else "US"
@@ -2141,6 +2203,8 @@ def forecast_row(brief: Brief, item: BriefForecast) -> tuple[str, str, str, str,
         ),
         "其他候选" if item.scenario_id else "标的",
     )
+    if item.signal_phase:
+        candidate += f" · {_US_PHASE_NAMES[item.signal_phase]}信号"
     classes = {
         "UP": "上涨",
         "DOWN": "下跌",
@@ -2195,6 +2259,11 @@ PLAN_STATE_TEXT = {
     "CANCELLED": "已取消",
     "AMBIGUOUS": "同根先后待核",
 }
+EQUITY_PLAN_STATE_TEXT = {"TRIGGERED": "本标的预案已触发", "TARGET_REACHED": "本标的目标已达"}
+EQUITY_PLAN_REASON_TEXT = {
+    "CLOSE_TRIGGER": "全时段日收盘达到冻结条件",
+    "INDEX_CHASE_LIMIT": "本标的价格超过追价上限",
+}
 PLAN_REASON_TEXT = {
     "WAIT_FOR_CLOSE": "等待下个有效收盘",
     "NO_QUALIFIED_CARD": "等待达到规则和证据要求的主选",
@@ -2219,6 +2288,10 @@ PLAN_REASON_TEXT = {
     "WAIT_FOR_STABLE_RECOUNT": "等待下一根完整日线仍支持新主选",
     "WAIT_FOR_INDEPENDENT_STRUCTURE": "等待出现新的结构证据",
     "CLOSE_TRIGGER": "指数收盘达到冻结条件",
+    "INTRADAY_TOUCH_TRIGGER": "15 分钟触价达到冻结条件",
+    "INTRADAY_CLOSE_TRIGGER": "15 分钟收盘达到冻结条件",
+    "INTRADAY_RETEST_TRIGGER": "突破后的回踩收盘达到冻结条件",
+    "FULL_SESSION_CLOSE_TRIGGER": "全时段日收盘达到冻结条件",
     "HARD_INVALIDATION": "触及冻结失效条件",
     "STAGE_EXIT": "触及冻结阶段退出条件",
     "INDEX_TARGET_REACHED": "激活后首次达到冻结目标",
@@ -2228,6 +2301,7 @@ PLAN_REASON_TEXT = {
     "SAME_BAR_TARGET_AND_EXIT": "同根出现目标和退出",
     "SAME_BAR_TARGET_AND_STAGE_EXIT": "同根触及目标和阶段退出",
     "SAME_BAR_TRIGGER_AND_EXIT": "同根出现触发和退出",
+    "SAME_BAR_TRIGGER_AND_TARGET": "同根出现触发和目标",
     "MISSING_SESSION_BAR": "交易会话行情尚未齐备",
     "UNVERIFIED_OHLC_RANGE": "行情缺少可核验的区间高低价",
     "CALENDAR_NOT_COVERED": "输入行情未覆盖冻结交易会话",
@@ -2250,10 +2324,12 @@ def plan_status_reading(brief: Brief, track: IndexTrack) -> tuple[str, str]:
         and brief.reading.search.state == "TRUNCATED"
     ):
         return "搜索受限", "行情已核对，当前搜索未完成，未发行新预案"
-    return (
-        PLAN_STATE_TEXT[obs.state] if obs.quality == "OK" else "数据待核",
-        PLAN_REASON_TEXT.get(obs.reason, obs.reason),
-    )
+    state = PLAN_STATE_TEXT[obs.state]
+    reason = PLAN_REASON_TEXT.get(obs.reason, obs.reason)
+    if brief.us_equity_calendar is not None:
+        state = EQUITY_PLAN_STATE_TEXT.get(obs.state, state)
+        reason = EQUITY_PLAN_REASON_TEXT.get(obs.reason, reason)
+    return (state if obs.quality == "OK" else "数据待核", reason)
 
 
 PLAN_PRIORITY = {"INVALIDATED": 0, "STAGE_EXIT": 0, "TRIGGERED": 1, "NEAR": 2}
@@ -2276,20 +2352,28 @@ def guidance_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
         term = "短线" if track.horizon == "SHORT" else "波段"
         state, reasons = plan_status_reading(brief, track)
         title = f"{term} · {track.holding_sessions} 会话 · {state}"
-        lines = [
-            f"{reasons} · 指数 {price_text(guidance.last_price)} 点 · 行情年龄 {guidance.last_price_age_seconds / 60:g} 分钟"
-        ]
+        quote = (
+            f"分析价 {price_text(guidance.last_price)} 美元"
+            if brief.us_equity_calendar
+            else f"指数 {price_text(guidance.last_price)} 点"
+        )
+        lines = [f"{reasons} · {quote} · 行情年龄 {guidance.last_price_age_seconds / 60:g} 分钟"]
+        if track.intraday_witness is not None:
+            lines.append("持有状态来源于已发行的 15 分钟证据，日栏不替代该证据。")
         if track.candidate_wait_reason and track.candidate_wait_reason != obs.reason:
             lines.append(
                 "下一步 "
                 + PLAN_REASON_TEXT.get(track.candidate_wait_reason, track.candidate_wait_reason)
             )
         if plan:
+            close_label = "全时段日收盘" if plan.equity else "收盘"
+            chase = "追价上限" if plan.equity else "指数追价上限"
+            price_unit = "美元" if plan.equity else "点"
             lines.append(
-                f"收盘 {plan.trigger.op} {price_text(plan.trigger.price)} · "
-                f"距触发 {track.trigger_distance_points:+.3f} 点 / "
+                f"{close_label} {plan.trigger.op} {price_text(plan.trigger.price)} · "
+                f"距触发 {track.trigger_distance_points:+.3f} {price_unit} / "
                 f"{track.trigger_distance_atr:+.2f} ATR · "
-                f"指数追价上限 {price_text(plan.max_entry_index_price)}"
+                f"{chase} {price_text(plan.max_entry_index_price)}"
             )
             lines.append(
                 f"最迟触发 {market_time_text(plan.activation_deadline, brief)} · "
@@ -2366,6 +2450,11 @@ def guidance_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
 
 
 CONTEXT_STATUS_TEXT = {
+    "NOT_APPLICABLE": "不适用",
+    "MISSING_OPEN": "首栏价格待核",
+    "MISSING_BASELINE": "上一收盘证据待核",
+    "NOT_DUE": "首栏未到期",
+    "DATASET_SCOPE_MISMATCH": "背景文件口径不匹配",
     "AVAILABLE": "可用",
     "NOT_CONFIGURED": "未配置",
     "INPUT_MISSING": "等待数据",
@@ -2391,6 +2480,8 @@ CONTEXT_STATUS_TEXT = {
     "BACKGROUND_60M_NOT_READY": "等待可用的 60 分钟背景",
     "PRICE_BASIS_UNVERIFIED": "待核对日线与盘中指数点位",
     "MISSING_15M_SLOT": "15 分钟行情有缺口",
+    "EQUITY_PLAN_INTRADAY_OBSERVATION_UNCOVERED": "本次行情未覆盖已发行的盘中见证",
+    "EQUITY_PLAN_INTRADAY_PREFIX_REVISED": "本次行情与已发行的盘中见证不符",
     "UNVERIFIED_OHLC_RANGE": "盘中行情缺少可核验的区间高低价",
     "STALE_15M": "15 分钟行情过期",
     "STALE_CROSSING": "触及时的证据晚到",
@@ -2409,7 +2500,25 @@ def intraday_track_text(track: IntradayTrack) -> str:
     horizon = "短线" if track.horizon == "SHORT" else "波段"
     threshold = f" · 门槛 {price_text(track.threshold)}" if track.threshold is not None else ""
     mode = f"15 分钟{methods[track.selected_method]} · " if track.selected_method else ""
-    return f"{horizon} · {mode}{CONTEXT_STATUS_TEXT.get(track.status, track.status)}{threshold}"
+    status = CONTEXT_STATUS_TEXT.get(track.status, PLAN_STATE_TEXT.get(track.status, track.status))
+    equity = track.lifecycle is not None or track.prior_lifecycle is not None
+    if equity:
+        status = EQUITY_PLAN_STATE_TEXT.get(track.status, status)
+    reading = f"{horizon} · {mode}{status}{threshold}"
+    if track.lifecycle is not None:
+        observation = track.lifecycle.observation
+        if observation.due_session is not None:
+            reading += f" · 到期交易日 {observation.due_session}"
+        if observation.exit_session is not None:
+            reason = PLAN_REASON_TEXT.get(observation.reason, observation.reason)
+            reading += f" · {EQUITY_PLAN_REASON_TEXT.get(observation.reason, reason)}"
+        elif observation.activation_at is not None and observation.quality != "OK":
+            reading += f" · 已触发，后续{CONTEXT_STATUS_TEXT.get(observation.reason, '证据待核')}"
+    elif track.prior_lifecycle is not None:
+        prior_state = track.prior_lifecycle.lifecycle.observation.state
+        label = EQUITY_PLAN_STATE_TEXT.get(prior_state, PLAN_STATE_TEXT[prior_state])
+        reading += f" · 最近已发行状态 {label}"
+    return reading
 
 
 def index_context_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], ...]:
@@ -2427,7 +2536,8 @@ def index_context_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], .
     if trend:
         lines = []
         if trend.return_pct is None:
-            lines.append(f"主指数背景 · {label(trend.status)}")
+            subject = "标的" if brief.us_equity_calendar else "主指数"
+            lines.append(f"{subject}背景 · {label(trend.status)}")
         else:
             lines.append(
                 f"{trend.start} 至 {trend.end} · {trend.sessions} 会话收益 {trend.return_pct:+.2f}%"
@@ -2448,7 +2558,26 @@ def index_context_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], .
             lines.append(
                 f"成分上涨 {breadth.rising}/{breadth.comparable} · 可比成分 {breadth.comparable}/{breadth.members} · {label(breadth.status)}"
             )
+        elif breadth and (brief.us_equity_calendar or brief.us_native_index_calendar):
+            lines.append(f"成分或持仓广度 · {label(breadth.status)}")
         sections.append(("市场背景", tuple(lines)))
+    if context.session_gaps:
+        names = {
+            "NIGHT_FROM_FULL_CLOSE": "夜盘相对上一全时段收盘",
+            "NIGHT_FROM_OFFICIAL_CLOSE": "夜盘相对上一常规正式收盘",
+            "REGULAR_FROM_OFFICIAL_CLOSE": "常规开盘相对上一常规正式收盘",
+        }
+        lines = []
+        for gap in context.session_gaps:
+            text = (
+                label(gap.status)
+                if gap.gap_pct is None
+                else (
+                    f"{gap.gap_pct:+.2f}% · 价格证据可核于 {market_time_text(gap.known_at, brief)}"
+                )
+            )
+            lines.append(f"{names[gap.kind]} · {text}")
+        sections.append(("分时段跳空", tuple(lines)))
     if context.intraday:
         intraday = context.intraday
         lines = [
@@ -2459,6 +2588,20 @@ def index_context_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], .
             lines.append(
                 f"同源同槽相对量 {intraday.volume.value:.2f} 倍 · {intraday.volume.sample_days} 日"
             )
+        if intraday.volume.phase:
+            name = {
+                "OVERNIGHT": "夜盘",
+                "PRE_MARKET": "盘前",
+                "REGULAR": "常规",
+                "POST_MARKET": "盘后",
+            }.get(intraday.volume.phase, intraday.volume.phase)
+            lines.append(
+                f"{name}第 {intraday.volume.phase_slot} 槽 · 有效 {intraday.volume.sample_days}/{intraday.volume.eligible_days} 日"
+            )
+        elif (
+            brief.us_native_index_calendar or brief.us_equity_calendar
+        ) and intraday.volume.status == "VOLUME_NOT_COMPARABLE":
+            lines.append("未提供可比较的标的原生量")
         sections.append(("日线预案盘中跟踪", tuple(lines)))
     if context.wave_constituents:
         labels = {
@@ -2495,14 +2638,31 @@ def index_context_sections(brief: Brief) -> tuple[tuple[str, tuple[str, ...]], .
             )
             if window.closed_weekdays:
                 lines.append("工作日休市 " + "、".join(map(str, window.closed_weekdays)))
+            if window.unverified_sessions:
+                lines.append("未核发布日 " + "、".join(map(str, window.unverified_sessions)))
             if window.earnings_event_weight is not None:
                 lines.append(f"已知业绩披露权重 {window.earnings_event_weight:.1%}")
             for row in window.events:
-                kind = "指数调样" if row.kind == "REBALANCE" else "业绩披露"
+                kind = (
+                    ("ETF 持仓调整" if window.subject_role == "ETF" else "指数调样")
+                    if row.kind == "REBALANCE"
+                    else "业绩披露"
+                )
                 lines.append(
                     f"{row.symbol} {kind} · {market_time_text(row.window_timestamp(brief.as_of), brief)}"
                 )
         if next_open := context.events[0].next_open_at:
             lines.append(f"下次开市 {market_time_text(next_open, brief)}")
         sections.append(("持有期已知事件", tuple(lines)))
+    if context.known_us_halts:
+        sections.append(
+            (
+                "已核实停复牌",
+                tuple(
+                    f"{market_time_text(row.halt.effective_at, brief)} 至 {market_time_text(row.resume.effective_at, brief)}"
+                    f" · {row.halt.feed} · 状态实收 {market_time_text(row.known_at, brief)}"
+                    for row in context.known_us_halts
+                ),
+            )
+        )
     return tuple(sections)

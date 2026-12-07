@@ -261,7 +261,7 @@ def summarize(
         group_key = slot["sample"], slot.get("timeframe", "")
         left, right = (row.get(side, {}) for side in ("baseline", "candidate"))
         if any(x.get("outcome") != "RECORDED" for x in (left, right)):
-            excluded[(*group_key, row["outcome"])] += 1
+            excluded[(*group_key, row.get("pair_issue", row["outcome"]))] += 1
             continue
         a, b = left["rounds"], right["rounds"]
         reason = None
@@ -600,6 +600,10 @@ def main() -> int:
             "analysis_only": args.analysis_only,
             "worker_timeout_s": args.timeout_seconds,
         }
+        if protocol.protocol_version == "2":
+            meta["sample_calendars"] = {
+                key: row["calendar_version"] for key, row in grid["samples"].items()
+            }
         args.out.parent.mkdir(parents=True, exist_ok=True)
         lock_path = args.out.with_name(args.out.name + ".lock")
         with lock_path.open("a") as lock:
@@ -666,7 +670,9 @@ def _run_replay(args, root, protocol, meta, slots, targets, *, performance: bool
     def run_slot(key: str, timeout_s: float) -> dict:
         slot = slots[key]
         row = {"slot": slot}
-        if not all(slot.get(field) for field in ("cutoff", "end", "signal_bar_id")):
+        if not all(slot.get(field) for field in ("cutoff", "end", "signal_bar_id")) or (
+            slot.get("session_scope") is not None and slot["status"] != "PRESENT"
+        ):
             row["outcome"] = slot["status"]
         else:
             sample = samples[slot["sample"]]
@@ -683,7 +689,19 @@ def _run_replay(args, root, protocol, meta, slots, targets, *, performance: bool
                 "checkpoint_prefix": None if performance else CHECKPOINT_PREFIX,
                 "formats": protocol.performance.display_formats,
             }
+            if sample.session_scope is not None:
+                windows = protocol.decision_windows[
+                    "intraday" if sample.timeframe.endswith("m") else "daily"
+                ]
+                shared["scope_calendar_window"] = (windows.development[0], windows.holdout[1])
+            shared["sample"]["archive_calendar_version"] = meta.get("sample_calendars", {}).get(
+                sample.key
+            )
             for name, path, config, version, signature in targets:
+                if name == "baseline" and sample.session_scope is not None:
+                    # The pre-23-hour release cannot interpret these input or identity contracts.
+                    row[name] = {"outcome": "BASELINE_SCOPE_UNSUPPORTED"}
+                    continue
                 row[name] = run_worker(
                     {
                         **shared,
@@ -712,6 +730,8 @@ def _run_replay(args, root, protocol, meta, slots, targets, *, performance: bool
                     expected.update(engine_version=version, wheel_sha256=meta["baseline_sha256"])
                 else:
                     expected.update(source_hash=meta["candidate_source_hash"])
+                if sample.session_scope is not None:
+                    expected.update(session_scope=slot["session_scope"], signal_phase=slot["phase"])
                 if evidence["outcome"] == "RECORDED" and any(
                     evidence.get(field) != value for field, value in expected.items()
                 ):
@@ -743,6 +763,8 @@ def _run_replay(args, root, protocol, meta, slots, targets, *, performance: bool
                     if all(row[side]["outcome"] == "RECORDED" for side in ("baseline", "candidate"))
                     else "UNPAIRED"
                 )
+                if row["baseline"]["outcome"] == "BASELINE_SCOPE_UNSUPPORTED":
+                    row["pair_issue"] = "BASELINE_SCOPE_UNSUPPORTED"
                 if (
                     args.retry_slot
                     and row["outcome"] == "PAIRED"

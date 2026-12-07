@@ -280,6 +280,8 @@ def read_analysis_archive(directory: Path) -> tuple[AnalysisResult, datetime]:
                     bar_end=bar_end,
                     as_of=result.as_of,
                     continuous=result.instrument.continuous_calendar is not None,
+                    us_equity_calendar=result.instrument.us_equity_calendar,
+                    us_native_index_calendar=result.instrument.us_native_index_calendar,
                 )
             )
         ):
@@ -293,6 +295,8 @@ def _update_analysis_pointer(
     parent: Path, destination: Path, result: AnalysisResult, bar_end: datetime
 ) -> None:
     suffix = "" if result.mode == "LIVE" else f"_{result.mode.lower()}"
+    if calendar := result.instrument.scoped_us_calendar:
+        suffix = f"_{calendar}{suffix}"
     pointer = (
         parent / f"latest_{result.timeframe}_{result.config_hash[:12]}_{result.feed}{suffix}.json"
     )
@@ -309,6 +313,7 @@ def _update_analysis_pointer(
                 and prior.instrument.canonical_symbol == result.instrument.canonical_symbol
                 and prior.timeframe == result.timeframe
                 and prior.feed == result.feed
+                and prior.instrument.scoped_us_calendar == result.instrument.scoped_us_calendar
                 and prior.config_hash == result.config_hash
                 and (prior_end, prior.as_of, prior.evidence_as_of or prior.as_of)
                 >= (bar_end, result.as_of, result.evidence_as_of or result.as_of)
@@ -384,6 +389,8 @@ def publish_report(
                         bar_end=bundle.bars[-1].end_at,
                         as_of=result.as_of,
                         continuous=result.instrument.continuous_calendar is not None,
+                        us_equity_calendar=result.instrument.us_equity_calendar,
+                        us_native_index_calendar=result.instrument.us_native_index_calendar,
                     ),
                     "files": files,
                 }

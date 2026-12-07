@@ -7,7 +7,8 @@ from math import isfinite
 from statistics import median
 from zoneinfo import ZoneInfo
 
-from elliottwaver.data.calendar import load_calendar
+from elliottwaver.context_rosters import context_dataset_matches, roster_at
+from elliottwaver.data.calendar import load_calendar, session_date_at
 from elliottwaver.data.periods import bar_available
 from elliottwaver.engine.wave_character import WaveCharacterTape
 from elliottwaver.errors import DataError
@@ -48,6 +49,7 @@ class _PointInTimePanel:
         self.evidence_at = evidence_at
         self.live = live
         self.rosters = dataset.wave_rosters
+        self.scoped = dataset.version == "1.1"
         self.zone = ZoneInfo(self.bundle.instrument.timezone)
         self.intraday = minutes(self.bundle.timeframe) is not None
         self.roster_days = {}
@@ -116,25 +118,14 @@ class _PointInTimePanel:
                 self.roster_days[day] = None
                 return None
             boundary = datetime.combine(day, time.min, self.zone)
-        cutoff = min(self.evidence_at, boundary)
-        by_source = {}
-        for row in self.rosters:
-            if row.effective_from <= day and row.received_at <= cutoff:
-                prior = by_source.get(row.source)
-                if prior is None or (row.effective_from, row.revision) > (
-                    prior.effective_from,
-                    prior.revision,
-                ):
-                    by_source[row.source] = row
-        valid = [r for r in by_source.values() if day <= r.effective_through]
-        chosen = valid[0] if len(valid) == 1 else None
+        chosen = roster_at(self.rosters, day, boundary, self.evidence_at)
         self.roster_days[day] = chosen
         return chosen
 
     def cohort(self, first: int, last: int):
         starts, ends = self.bundle.raw_bars[first], self.bundle.raw_bars[last]
         sessions = self.bundle.sessions
-        since = starts.start_at.astimezone(self.zone).date()
+        since = session_date_at(self.bundle.instrument, starts.start_at)
         i, j = bisect_left(sessions, since), bisect_right(sessions, ends.session_date)
         if i == j:
             return "MISSING_ROSTER", {}, (), None
@@ -155,6 +146,7 @@ class _PointInTimePanel:
             if roster is not first_roster and (
                 roster.source != first_roster.source
                 or {m.symbol for m in roster.members} != members.keys()
+                or (self.scoped and {m.symbol: m.weight for m in roster.members} != members)
             ):
                 return "MEMBERSHIP_CHANGED", {}, tuple(ids), None
         return "OBSERVED", members, tuple(ids), max(r.received_at for r in rosters)
@@ -311,6 +303,7 @@ def describe_wave_constituents(
         dataset is None
         or dataset_sha is None
         or dataset.symbol != brief.symbol
+        or not context_dataset_matches(dataset, bundle)
         or not (dataset.wave_rosters or dataset.wave_bars)
         or brief.input_snapshot_id != bundle.snapshot_id
         or result.input_snapshot_id != brief.input_snapshot_id

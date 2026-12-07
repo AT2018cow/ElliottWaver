@@ -16,6 +16,7 @@ from elliottwaver.config import DataConfig, massive_api_key
 from elliottwaver.data.calendar import bar_window, load_calendar
 from elliottwaver.data.periods import as_weekly, expected_starts, target_session
 from elliottwaver.data.quality import normalize_bars, stale_intraday_error
+from elliottwaver.data.us_index_series import US_INDEX_SERIES
 from elliottwaver.errors import DataError, SourceError
 from elliottwaver.schemas.market import Bar, Instrument, MarketDataBundle, Provenance
 from elliottwaver.timeframes import minutes
@@ -65,12 +66,16 @@ class MassiveIndexProvider:
         multiplier: int,
         timespan: str,
     ) -> list[dict]:
+        ticker = US_INDEX_SERIES[symbol].massive_ticker
         payload = self._request(
-            f"/v2/aggs/ticker/I:{symbol}/range/{multiplier}/{timespan}/"
+            f"/v2/aggs/ticker/{ticker}/range/{multiplier}/{timespan}/"
             f"{start.isoformat()}/{end.isoformat()}",
             {"sort": "asc", "limit": 50000},
         )
-        return payload.get("results") or []
+        rows = payload.get("results") or []
+        if rows and payload.get("ticker") != ticker:
+            raise SourceError("ASSET_IDENTITY_MISMATCH: Massive response lacks the requested index")
+        return rows
 
     def _daily(
         self,

@@ -27,6 +27,9 @@ from elliottwaver.data.tencent_provider import PARSER_VERSION as TENCENT_PARSER_
 from elliottwaver.data.tencent_provider import TencentProvider
 from elliottwaver.data.tushare_provider import PARSER_VERSION as TUSHARE_PARSER_VERSION
 from elliottwaver.data.tushare_provider import TushareProvider
+from elliottwaver.data.us_extended import fetch_extended_equity
+from elliottwaver.data.us_native_index import fetch_native_index
+from elliottwaver.data.us_session_access import select_us_session
 from elliottwaver.data.yahoo_provider import DATED_INDEX_PARSER_VERSION, YahooIndexProvider
 from elliottwaver.data.yahoo_provider import PARSER_VERSION as YAHOO_PARSER_VERSION
 from elliottwaver.errors import DataError, InputError, SourceError
@@ -38,7 +41,20 @@ from elliottwaver.util import digest
 def fetch_bundle(
     request: AnalysisRequest, settings: Settings, *, refresh=False, provider=None
 ) -> MarketDataBundle:
-    instrument = configured_instrument(request.symbol, settings.continuous_instruments)
+    instrument = select_us_session(
+        configured_instrument(request.symbol, settings.continuous_instruments),
+        settings,
+        request.session,
+        request.feed,
+        now=datetime.now(UTC),
+        purpose="capture" if request.mode == "LIVE" else "replay",
+    ).instrument
+    if instrument.us_equity_calendar is not None:
+        return fetch_extended_equity(
+            request, settings, instrument, refresh=refresh, provider=provider
+        )
+    if instrument.us_native_index_calendar is not None:
+        return fetch_native_index(request, settings, instrument, provider=provider)
     if instrument.continuous_calendar is not None:
         return fetch_continuous(request, settings, instrument, refresh=refresh, adapter=provider)
     end = request.end or request.as_of.date()

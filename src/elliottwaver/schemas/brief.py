@@ -8,7 +8,13 @@ from pydantic import AwareDatetime, Field, model_validator
 from elliottwaver.schemas.classical_guidance import ClassicalGuidance
 from elliottwaver.schemas.index_context import IndexContext
 from elliottwaver.schemas.index_plan import IndexCompetition, IndexGuidance, PlanStructureEvidence
-from elliottwaver.schemas.market import Contract, DailyFallbackAudit
+from elliottwaver.schemas.market import (
+    Contract,
+    DailyFallbackAudit,
+    USEquityCalendar,
+    USNativeIndexCalendar,
+    USOfficialClose,
+)
 from elliottwaver.schemas.outlook import BriefOutlook, OutlookPeriod
 from elliottwaver.schemas.wave import (
     Degree,
@@ -420,6 +426,18 @@ class BriefCrossTimeframe(Contract):
     reason: str
 
 
+ForecastSignalPhase = Literal[
+    "OVERNIGHT", "PRE_MARKET", "REGULAR", "POST_MARKET", "INDEX_GTH", "INDEX_RTH", "SESSION", "WEEK"
+]
+
+
+class ForecastMarketEvidence(Contract):
+    instrument_id: str = Field(min_length=1)
+    nominal_delay_minutes: int = Field(ge=0, le=120)
+    signal_phase: ForecastSignalPhase
+    signal_start_at: AwareDatetime
+
+
 class BriefForecast(Contract):
     event_id: str
     status: Literal[
@@ -443,6 +461,7 @@ class BriefForecast(Contract):
     sample_count: int | None = None
     calibration_end: date | None = None
     scope: dict | None = None
+    signal_phase: ForecastSignalPhase | None = Field(None, exclude_if=lambda value: value is None)
 
 
 BriefCard.model_rebuild()
@@ -595,12 +614,29 @@ class BriefWindowComparison(Contract):
     reason: str
 
 
+class USCoreCloseView(Contract):
+    state: Literal["AVAILABLE", "CONFLICT", "UNVERIFIED"]
+    evidence: USOfficialClose | None = None
+
+    @model_validator(mode="after")
+    def has_evidence_when_available(self):
+        if (self.state == "AVAILABLE") != (self.evidence is not None):
+            raise ValueError("official close state disagrees with its evidence")
+        return self
+
+
 class Brief(Contract):
     schema_version: Literal["1.0", "1.1", "1.2", "1.3", "1.4"] = "1.1"
     brief_digest: str
     source_snapshot_id: str
     symbol: str
     continuous_instrument_id: str | None = Field(None, exclude_if=lambda value: value is None)
+    us_equity_calendar: USEquityCalendar | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    us_native_index_calendar: USNativeIndexCalendar | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     as_of: AwareDatetime
     evidence_as_of: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     mode: str
@@ -618,6 +654,7 @@ class Brief(Contract):
     feed: str
     adjustment: str
     daily_fallback: DailyFallbackAudit | None = Field(None, exclude_if=lambda value: value is None)
+    us_core_close: USCoreCloseView | None = Field(None, exclude_if=lambda value: value is None)
     latest_price: float = Field(gt=0)
     last_bar_end_at: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     last_bar_id: str | None = Field(None, exclude_if=lambda value: value is None)
@@ -648,6 +685,9 @@ class Brief(Contract):
     window_comparison: BriefWindowComparison | None = None
     previous: BriefPrevious | None = None
     forecasts: tuple[BriefForecast, ...] = ()
+    forecast_market: ForecastMarketEvidence | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     forecast_status: Literal["UNCALIBRATED", "APPROVED", "INSUFFICIENT_EVIDENCE"] = "UNCALIBRATED"
     model_approved_at: AwareDatetime | None = None
     retrospective: bool = False
@@ -661,6 +701,138 @@ class Brief(Contract):
 
     @model_validator(mode="after")
     def scoped_reading(self):
+        as_known = self.evidence_as_of or self.as_of
+        if self.index_context is not None:
+            context = self.index_context
+            if context.session_gaps or context.known_us_halts or context.event_evidence_as_of:
+                if (
+                    context.as_of != self.as_of
+                    or (
+                        context.event_evidence_as_of is not None
+                        and context.event_evidence_as_of != as_known
+                    )
+                    or (
+                        not self.us_equity_calendar
+                        and (context.session_gaps or context.known_us_halts)
+                    )
+                    or any(
+                        row.known_at is not None and row.known_at > as_known
+                        for row in context.session_gaps
+                    )
+                    or any(
+                        row.halt.symbol != self.symbol
+                        or row.known_at > as_known
+                        or row.resume.effective_at > self.as_of
+                        for row in context.known_us_halts
+                    )
+                    or any(
+                        max(event.announcement_at, event.received_at) > as_known
+                        for window in context.events
+                        for event in window.events
+                    )
+                ):
+                    raise ValueError(
+                        "market context uses evidence outside the declared report cutoff"
+                    )
+        if self.index_guidance is not None and any(
+            track.intraday_witness is not None and track.intraday_witness.readable_at > as_known
+            for track in self.index_guidance.tracks
+        ):
+            raise ValueError("carried intraday observation was not yet published")
+        tracking = self.index_context.intraday if self.index_context is not None else None
+        if tracking is not None and any(
+            track.prior_lifecycle is not None and track.prior_lifecycle.readable_at > as_known
+            for track in tracking.tracks
+        ):
+            raise ValueError("prior intraday observation was not yet published")
+        if (
+            self.index_context is not None
+            and self.index_context.intraday is not None
+            and any(
+                lifecycle is not None
+                and (
+                    not (self.us_equity_calendar or self.us_native_index_calendar)
+                    or self.timeframe != "15m"
+                    or lifecycle.snapshot_id != self.input_snapshot_id
+                    or any(
+                        event.observable_at > (self.evidence_as_of or self.as_of)
+                        for event in lifecycle.transitions
+                    )
+                )
+                for lifecycle in (track.lifecycle for track in self.index_context.intraday.tracks)
+            )
+        ):
+            raise ValueError("scoped intraday lifecycle is outside the report evidence")
+        if self.index_guidance is not None and any(
+            plan is not None
+            and (
+                (plan.equity.session_profile if plan.equity else None) != self.us_equity_calendar
+                or plan.native_index_calendar != self.us_native_index_calendar
+                or (
+                    plan.intraday_binding is not None
+                    and (plan.symbol, plan.feed, plan.adjustment)
+                    != (self.symbol, self.feed, self.adjustment)
+                )
+            )
+            for plan in (track.plan for track in self.index_guidance.tracks)
+        ):
+            raise ValueError("plan market scope does not match the brief")
+        if self.us_native_index_calendar and (
+            self.symbol != "VIX"
+            or self.us_equity_calendar is not None
+            or self.continuous_instrument_id is not None
+            or self.feed != "yahoo-index"
+            or self.adjustment != "none"
+        ):
+            raise ValueError("native index brief has non-native evidence")
+        profile = self.us_equity_calendar or self.us_native_index_calendar
+        forecast_market = self.forecast_market
+        if forecast_market is not None:
+            from elliottwaver.data.scoped_forecast_calendar import forecast_signal_phase
+
+            if (
+                profile is None
+                or self.last_bar_end_at is None
+                or self.last_bar_end_at > self.as_of
+                or forecast_signal_phase(
+                    self.symbol,
+                    profile,
+                    self.timeframe,
+                    self.market_asof,
+                    forecast_market.signal_start_at,
+                    self.last_bar_end_at,
+                )
+                != forecast_market.signal_phase
+            ):
+                raise ValueError("forecast signal is outside the declared market interval")
+        for item in self.forecasts:
+            scope = item.scope or {}
+            if scope.get("session_profile") != profile or (
+                profile is not None
+                and (
+                    forecast_market is None
+                    or item.signal_phase != forecast_market.signal_phase
+                    or scope.get("nominal_delay_minutes") != forecast_market.nominal_delay_minutes
+                    or (scope.get("instrument_ids") or {}).get(self.symbol)
+                    != forecast_market.instrument_id
+                    or self.timeframe not in scope.get("timeframes", ())
+                    or self.feed not in scope.get("feed", ())
+                    or self.adjustment not in scope.get("adjustment", ())
+                    or (item.status == "APPROVED") != bool(item.probabilities)
+                )
+            ):
+                raise ValueError("probability model scope does not match the brief signal")
+        if close := self.us_core_close:
+            if self.us_equity_calendar is None or (
+                close.evidence is not None
+                and (
+                    close.evidence.symbol != self.symbol
+                    or close.evidence.session_date != self.market_asof
+                    or close.evidence.source_at > self.as_of
+                    or close.evidence.observed_at > (self.evidence_as_of or self.as_of)
+                )
+            ):
+                raise ValueError("official close lies outside the brief subject or evidence cutoff")
         if decision := self.index_decision:
             if not self.reading or self.timeframe != "1d":
                 raise ValueError("index decision requires a daily evidence reading")

@@ -1,24 +1,38 @@
 """Freeze a slot denominator without inspecting the engine's wave counts."""
 
 import json
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
 from datetime import date, datetime
+from itertools import groupby
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, StrictInt, model_validator
 
 from elliottwaver.data.calendar import load_calendar, week_key
 from elliottwaver.data.periods import bar_available, intraday_windows
+from elliottwaver.data.scoped_forecast_calendar import forecast_phases
 from elliottwaver.data.snapshots import SnapshotStore
-from elliottwaver.schemas.market import Bar, Contract, MarketDataBundle
+from elliottwaver.evaluation.session_grid import SessionEvidence, SessionSlot, calendar_slots
+from elliottwaver.schemas.market import (
+    AssetType,
+    Bar,
+    Contract,
+    MarketDataBundle,
+    USEquityCalendar,
+    USNativeIndexCalendar,
+)
+from elliottwaver.timeframes import Timeframe, minutes
 from elliottwaver.util import digest
 
 Split = Literal["development", "calibration", "holdout"]
-Coverage = Literal["PRESENT", "MISSING", "PENDING", "GAPPED"]
+Coverage = Literal[
+    "PRESENT", "MISSING", "PENDING", "GAPPED", "VERIFIED_NO_TRADE", "CALENDAR_UNVERIFIED"
+]
 SPLITS: tuple[Split, ...] = ("development", "calibration", "holdout")
+LEGACY_SLOT_LABELS = ("session_close", "week_close", "open_2", "close_minus_1")
 
 
 class TheoryWindows(Contract):
@@ -43,14 +57,51 @@ class TheoryWindows(Contract):
         return None
 
 
+class TheorySessionScope(Contract):
+    profile: USEquityCalendar | USNativeIndexCalendar
+    instrument_id: str = Field(min_length=1)
+    calendar_version: str
+    nominal_delay_minutes: StrictInt = Field(ge=0, le=120)
+
+    @model_validator(mode="after")
+    def checked_profile(self):
+        if not self.calendar_version.startswith(f"{self.profile}/"):
+            raise ValueError("theory session calendar must belong to the declared profile")
+        return self
+
+    def matches(self, bundle: MarketDataBundle) -> bool:
+        return (
+            bundle.instrument.identity_verified
+            and bundle.instrument.scoped_us_calendar == self.profile
+            and bundle.instrument.instrument_id == self.instrument_id
+            and bundle.provenance.nominal_session_delay_minutes == self.nominal_delay_minutes
+        )
+
+
 class TheorySample(Contract):
     key: str = Field(min_length=1)
     symbol: str = Field(min_length=1)
-    timeframe: Literal["1d", "15m"]
+    timeframe: Timeframe
     feed: str = Field(min_length=1)
     adjustment: str = Field(min_length=1)
     root: Path
     snapshot_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    asset_type: AssetType | None = Field(None, exclude_if=lambda value: value is None)
+    session_scope: TheorySessionScope | None = Field(None, exclude_if=lambda value: value is None)
+
+    def matches(self, bundle: MarketDataBundle) -> bool:
+        return (
+            bundle.instrument.asset_type == (self.asset_type or "INDEX")
+            and bundle.instrument.canonical_symbol == self.symbol
+            and bundle.timeframe == self.timeframe
+            and bundle.provenance.feed == self.feed
+            and bundle.provenance.adjustment == self.adjustment
+            and (
+                self.session_scope.matches(bundle)
+                if self.session_scope is not None
+                else bundle.instrument.scoped_us_calendar is None
+            )
+        )
 
 
 class TheoryProfile(Contract):
@@ -78,7 +129,7 @@ class TheoryPerformance(Contract):
 
 
 class TheoryGridProtocol(Contract):
-    protocol_version: Literal["1"]
+    protocol_version: Literal["1", "2"]
     mode: Literal["FROZEN_DATA_REPLAY"]
     baseline: TheoryBaseline
     decision_windows: dict[Literal["daily", "intraday"], TheoryWindows]
@@ -96,15 +147,41 @@ class TheoryGridProtocol(Contract):
         keys = [sample.key for sample in self.samples]
         if len(set(keys)) != len(keys):
             raise ValueError("duplicate theory sample")
+        identities = set()
+        for sample in self.samples:
+            if self.protocol_version == "1" and (
+                sample.asset_type is not None
+                or sample.session_scope is not None
+                or sample.timeframe not in {"1d", "15m"}
+            ):
+                raise ValueError("theory protocol v1 only supports legacy index inputs")
+            if self.protocol_version == "2" and sample.asset_type is None:
+                raise ValueError("theory protocol v2 requires the source asset type")
+            if sample.session_scope is None and sample.timeframe == "1w":
+                raise ValueError("native weekly theory samples require a verified session profile")
+            if self.protocol_version == "2":
+                scope = sample.session_scope
+                identity = (
+                    sample.symbol,
+                    sample.timeframe,
+                    sample.feed,
+                    sample.adjustment,
+                    scope.profile if scope else None,
+                    scope.instrument_id if scope else None,
+                    scope.nominal_delay_minutes if scope else None,
+                )
+                if identity in identities:
+                    raise ValueError("duplicate theory sample cohort over the same frozen windows")
+                identities.add(identity)
         return self
 
 
 class TheorySlot(Contract):
     sample: str
-    timeframe: Literal["1d", "1w", "15m"]
+    timeframe: Timeframe
     split: Split
     session: date
-    slot: Literal["session_close", "week_close", "open_2", "close_minus_1"]
+    slot: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
     status: Coverage
     start: AwareDatetime | None = None
     end: AwareDatetime | None = None
@@ -112,6 +189,36 @@ class TheorySlot(Contract):
     signal_bar_id: str | None = None
     available_bars: int = Field(0, ge=0)
     missing_in_window: int = Field(0, ge=0)
+    phase: str | None = None
+    verified_empty_in_window: int | None = Field(None, ge=0)
+    session_scope: TheorySessionScope | None = None
+    constituent_sessions: tuple[date, ...] | None = None
+
+    @model_validator(mode="after")
+    def checked_scope(self):
+        if self.session_scope is None:
+            if self.slot not in LEGACY_SLOT_LABELS or any(
+                field is not None
+                for field in (self.phase, self.verified_empty_in_window, self.constituent_sessions)
+            ):
+                raise ValueError("scoped theory slot evidence requires a registered profile")
+        elif self.phase not in forecast_phases(self.session_scope.profile, self.timeframe):
+            if self.status != "CALENDAR_UNVERIFIED" or self.phase is not None:
+                raise ValueError("theory slot phase not registered for this profile and timeframe")
+        if (
+            self.session_scope is not None
+            and self.status == "PRESENT"
+            and not (
+                self.start is not None
+                and self.end is not None
+                and self.cutoff is not None
+                and self.signal_bar_id
+                and self.start < self.end <= self.cutoff
+                and self.missing_in_window == 0
+            )
+        ):
+            raise ValueError("present scoped slot requires complete frozen signal evidence")
+        return self
 
     @property
     def key(self) -> str:
@@ -130,9 +237,27 @@ def read_sealed_grid(path: Path, protocol: TheoryGridProtocol) -> dict:
     ) != stored.get("grid_digest"):
         raise ValueError("frozen grid hash or its protocol identity differs")
     seen = set()
+    samples = {sample.key: sample for sample in protocol.samples}
+    if samples.keys() != payload["samples"].keys():
+        raise ValueError("theory grid source denominator differs from the protocol")
+    for name, sample in samples.items():
+        source = payload["samples"][name]
+        expected = sample.model_dump(mode="json", exclude={"key", "root"})
+        if any(source.get(key) != value for key, value in expected.items()):
+            raise ValueError(f"frozen source binding differs for {name}")
     for row in payload["slots"]:
         slot = TheorySlot.model_validate({k: v for k, v in row.items() if k != "key"})
-        if slot.key != row["key"] or slot.key in seen:
+        sample = samples.get(slot.sample)
+        if (
+            slot.key != row["key"]
+            or slot.key in seen
+            or sample is None
+            or slot.session_scope != sample.session_scope
+            or not (
+                slot.timeframe == sample.timeframe
+                or (sample.timeframe, slot.timeframe) == ("1d", "1w")
+            )
+        ):
             raise ValueError(f"invalid or duplicate slot key {row['key']}")
         seen.add(slot.key)
     return stored
@@ -140,7 +265,7 @@ def read_sealed_grid(path: Path, protocol: TheoryGridProtocol) -> dict:
 
 def _slot(
     sample: TheorySample,
-    timeframe: Literal["1d", "1w", "15m"],
+    timeframe: Timeframe,
     split: Split,
     session: date,
     label: Literal["session_close", "week_close", "open_2", "close_minus_1"],
@@ -249,10 +374,14 @@ def _minute_slots(
             continue
         if day not in sessions:
             raise ValueError(f"Calendar does not match {sample.key} on {day}")
-        today = tuple(intraday_windows(sessions[day], 15))
+        width = minutes(sample.timeframe)
+        assert width is not None
+        today = tuple(intraday_windows(sessions[day], width))
         if len(today) < 4:
             for label in ("open_2", "close_minus_1"):
-                yield _slot(sample, "15m", split, day, label, (), bundle.as_of, gaps=0, bars=0)
+                yield _slot(
+                    sample, sample.timeframe, split, day, label, (), bundle.as_of, gaps=0, bars=0
+                )
             continue
         for label, interval in zip(("open_2", "close_minus_1"), (today[1], today[-2]), strict=True):
             stamp = interval[0]
@@ -263,7 +392,7 @@ def _minute_slots(
             if pos is None:
                 yield _slot(
                     sample,
-                    "15m",
+                    sample.timeframe,
                     split,
                     day,
                     label,
@@ -279,7 +408,7 @@ def _minute_slots(
             missing = sum(not _visible(by_start.get(bar), cutoff) for bar in prefix)
             yield _slot(
                 sample,
-                "15m",
+                sample.timeframe,
                 split,
                 day,
                 label,
@@ -291,6 +420,115 @@ def _minute_slots(
             )
 
 
+def scoped_observations(
+    bundle: MarketDataBundle,
+    timeframe: Timeframe,
+    first: date,
+    last: date,
+    delay: int,
+) -> Iterable[tuple[SessionSlot, str, datetime | None, Bar | None]]:
+    """Raw-grid observations. A derived week's signal is its final daily witness."""
+    calendar = load_calendar(bundle.instrument, first, last)
+    evidence = SessionEvidence(bundle)
+    derived = timeframe == "1w" and bundle.timeframe == "1d"
+    days = (
+        {item.day: item for item in calendar_slots(calendar, calendar.dates[0], last, "1d", delay)}
+        if derived and calendar.dates
+        else {}
+    )
+    for slot in calendar_slots(
+        calendar, first, last, timeframe, delay, week_start=bundle.instrument.week_start
+    ):
+        if derived and slot.verified:
+            observations = [evidence.observe(days[day]) for day in slot.sessions]
+            if all(row.status == "PRICED" for row in observations):
+                yield (
+                    slot,
+                    "PRICED",
+                    max(row.available for row in observations),
+                    observations[-1].raw,
+                )
+            else:
+                state = "SLOT_NOT_DUE" if slot.nominal_at > bundle.as_of else "MISSING_BAR"
+                yield slot, state, None, None
+        else:
+            observation = evidence.observe(slot)
+            yield slot, observation.status, observation.available, observation.raw
+
+
+def _scoped_slots(sample, bundle, windows, lookback, timeframe):
+    """Derive candidates from the trading clock before looking at priced bars."""
+    scope = sample.session_scope
+    first = min(bundle.bars[0].session_date, windows.development[0])
+    last = windows.holdout[1]
+    history = deque(maxlen=lookback)
+    for day, stream in groupby(
+        scoped_observations(bundle, timeframe, first, last, scope.nominal_delay_minutes),
+        key=lambda observation: observation[0].day,
+    ):
+        today = list(stream)
+        split = windows.split(day)
+        selected = {}
+        if split is not None:
+            by_phase = defaultdict(list)
+            for i, (slot, _, _, _) in enumerate(today):
+                by_phase[slot.phase].append(i)
+            for phase, indices in by_phase.items():
+                if phase in {None, "SESSION", "WEEK"}:
+                    label = (
+                        "session_close"
+                        if timeframe == "1d"
+                        else "week_close"
+                        if timeframe == "1w"
+                        else "schedule_unverified"
+                    )
+                    selected[indices[0]] = label
+                elif len(indices) == 1:
+                    selected[indices[0]] = f"{phase.lower()}_only"
+                elif len(indices) == 3:
+                    selected[indices[1]] = f"{phase.lower()}_middle"
+                else:
+                    selected[indices[1]] = f"{phase.lower()}_open_2"
+                    selected[indices[-2]] = f"{phase.lower()}_close_minus_1"
+        for i, (slot, state, available, raw) in enumerate(today):
+            history.append((state, available))
+            if i not in selected:
+                continue
+            cutoff = available or slot.nominal_at
+            prefix_cutoff = min(cutoff, bundle.as_of) if cutoff else bundle.as_of
+            priced = sum(status == "PRICED" and known <= prefix_cutoff for status, known in history)
+            empty = sum(
+                status == "VERIFIED_NO_TRADE" and known <= prefix_cutoff
+                for status, known in history
+            )
+            gaps = len(history) - priced - empty
+            status = {
+                "PRICED": "GAPPED" if gaps else "PRESENT",
+                "VERIFIED_NO_TRADE": "VERIFIED_NO_TRADE",
+                "CALENDAR_UNVERIFIED": "CALENDAR_UNVERIFIED",
+                "SLOT_NOT_DUE": "PENDING",
+                "BAR_PENDING": "PENDING",
+            }.get(state, "MISSING")
+            yield TheorySlot(
+                sample=sample.key,
+                timeframe=timeframe,
+                split=split,
+                session=day,
+                slot=selected[i],
+                status=status,
+                start=slot.start,
+                end=slot.end,
+                cutoff=cutoff,
+                signal_bar_id=raw.bar_id if raw else None,
+                available_bars=priced,
+                verified_empty_in_window=empty,
+                missing_in_window=gaps,
+                phase=slot.phase,
+                session_scope=scope,
+                constituent_sessions=slot.sessions if timeframe == "1w" and slot.verified else None,
+            )
+
+
 def freeze_theory_grid(protocol: TheoryGridProtocol, root: Path) -> dict:
     """Bind the protocol to verified snapshots and concrete source bar IDs."""
     samples = {}
@@ -299,14 +537,10 @@ def freeze_theory_grid(protocol: TheoryGridProtocol, root: Path) -> dict:
     for sample in protocol.samples:
         bundle = SnapshotStore(root / sample.root).load(sample.snapshot_id)
         provenance = bundle.provenance
-        if (
-            bundle.instrument.asset_type != "INDEX"
-            or bundle.instrument.canonical_symbol != sample.symbol
-            or bundle.timeframe != sample.timeframe
-            or provenance.provider in {"synthetic_demo", "synthetic_fixture"}
-            or provenance.feed != sample.feed
-            or provenance.adjustment != sample.adjustment
-        ):
+        if not sample.matches(bundle) or provenance.provider in {
+            "synthetic_demo",
+            "synthetic_fixture",
+        }:
             raise ValueError(f"input provenance mismatch for {sample.key}")
         samples[sample.key] = {
             "snapshot_id": sample.snapshot_id,
@@ -321,7 +555,22 @@ def freeze_theory_grid(protocol: TheoryGridProtocol, root: Path) -> dict:
             "bars": len(bundle.bars),
             "as_of": bundle.as_of.isoformat(),
         }
-        if bundle.timeframe == "1d":
+        if protocol.protocol_version == "2":
+            samples[sample.key]["asset_type"] = sample.asset_type
+        if scope := sample.session_scope:
+            windows = protocol.decision_windows[
+                "daily" if minutes(sample.timeframe) is None else "intraday"
+            ]
+            declared = load_calendar(bundle.instrument, windows.development[0], windows.holdout[1])
+            if declared.version != scope.calendar_version:
+                raise ValueError(f"registered calendar differs for {sample.key}")
+            samples[sample.key]["session_scope"] = scope.model_dump(mode="json")
+            slots.extend(
+                _scoped_slots(sample, bundle, windows, lookback, timeframe=bundle.timeframe)
+            )
+            if bundle.timeframe == "1d":
+                slots.extend(_scoped_slots(sample, bundle, windows, lookback, timeframe="1w"))
+        elif bundle.timeframe == "1d":
             slots.extend(_daily_slots(sample, bundle, protocol.decision_windows["daily"], lookback))
         else:
             slots.extend(
@@ -329,23 +578,25 @@ def freeze_theory_grid(protocol: TheoryGridProtocol, root: Path) -> dict:
             )
     counts = Counter((s.sample, s.timeframe, s.split, s.status) for s in slots)
     chosen = {}
-    for key in samples:
+    for sample in protocol.samples:
+        key = sample.key
         candidates = sorted(
             (
-                slot.key
+                slot
                 for slot in slots
                 if slot.sample == key
-                and slot.timeframe != "1w"
+                and (slot.timeframe == sample.timeframe or slot.session_scope is not None)
                 and slot.split == "holdout"
                 and slot.status == "PRESENT"
                 and slot.available_bars >= protocol.performance.min_prefix_bars
             ),
-            key=lambda key: (digest([protocol.sampling_seed, key]), key),
+            key=lambda slot: (digest([protocol.sampling_seed, slot.key]), slot.key),
         )
+        performance = [slot.key for slot in candidates if slot.timeframe == sample.timeframe]
         chosen[key] = {
-            "eligible_before_analysis": len(candidates),
-            "performance": candidates[: protocol.performance.min_cases],
-            "blind": candidates[: protocol.blind_cases_per_sample],
+            "eligible_before_analysis": len(performance),
+            "performance": performance[: protocol.performance.min_cases],
+            "blind": [slot.key for slot in candidates[: protocol.blind_cases_per_sample]],
         }
     payload = {
         "mode": protocol.mode,
@@ -358,4 +609,13 @@ def freeze_theory_grid(protocol: TheoryGridProtocol, root: Path) -> dict:
             {"key": slot.key, **slot.model_dump(mode="json", exclude_none=True)} for slot in slots
         ],
     }
+    if protocol.protocol_version == "2":
+        phase_counts = Counter(
+            (slot.sample, slot.timeframe, slot.split, slot.phase or "UNVERIFIED", slot.status)
+            for slot in slots
+            if slot.session_scope is not None
+        )
+        payload["phase_coverage"] = [
+            {"cell": key, "slots": count} for key, count in sorted(phase_counts.items())
+        ]
     return {**payload, "grid_digest": digest(payload)}

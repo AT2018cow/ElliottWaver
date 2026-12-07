@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -16,6 +16,7 @@ from elliottwaver.data.periods import (
     bar_available,
     coherent_bar_prices,
     covers_daily_session,
+    intraday_windows,
 )
 from elliottwaver.engine.rules import (
     COMPOUND_PROOF,
@@ -31,6 +32,7 @@ from elliottwaver.schemas.index_plan import (
     PLAN_BINDING_ID,
     ConfirmationEvidence,
     DevelopingEvidence,
+    EquityPlanBinding,
     IndexCompetition,
     IndexGuidance,
     IndexPlan,
@@ -38,10 +40,12 @@ from elliottwaver.schemas.index_plan import (
     IndexSizingInput,
     IndexTrack,
     IntradayPlanPolicy,
+    NativeIndexPlanBinding,
     NextIndexPrice,
     PlanObservation,
     PlanState,
     PlanTransition,
+    PublishedEquityLifecycle,
     RankedCountWitness,
     TargetDistance,
 )
@@ -188,7 +192,7 @@ def _initial_next_price(brief, prepared, confirmation, target):
 
 
 def index_observation_periods(
-    bundle: MarketDataBundle, issued_at: datetime, horizon: int
+    bundle: MarketDataBundle, issued_at: datetime, horizon: int, *, allow_partial: bool = False
 ) -> tuple[tuple[OutlookPeriod, ...], str]:
     local_day = issued_at.astimezone(ZoneInfo(bundle.instrument.timezone)).date()
     signal_day = bundle.bars[-1].session_date
@@ -198,6 +202,9 @@ def index_observation_periods(
             calendar = load_calendar(bundle.instrument, start, start + timedelta(days=extension))
         except DataError:
             continue
+        next_unknown = min(
+            (day for day in calendar.unverified_sessions if day >= start), default=date.max
+        )
         periods = tuple(
             OutlookPeriod(
                 start_at=session.open_at,
@@ -206,11 +213,106 @@ def index_observation_periods(
                 sessions=(session.date,),
             )
             for session in calendar.sessions
-            if session.date > signal_day and session.open_at >= issued_at
+            if signal_day < session.date < next_unknown and session.open_at >= issued_at
         )[:horizon]
-        if len(periods) >= horizon:
+        if len(periods) >= horizon or (allow_partial and next_unknown != date.max):
             return periods, calendar.version
     return (), bundle.provenance.calendar_version
+
+
+def equity_plan_binding(
+    bundle: MarketDataBundle, issue: datetime, first_full_period: OutlookPeriod
+) -> EquityPlanBinding | None:
+    """Bind the full daily close and the first not-yet-open intraday slot separately."""
+    profile = bundle.instrument.us_equity_calendar
+    generation = bundle.provenance.provider_adjustment_generation
+    signal, raw = bundle.bars[-1], bundle.raw_bars[-1]
+    if (
+        not profile
+        or not generation
+        or bundle.timeframe != "1d"
+        or not bundle.instrument.identity_verified
+        or not bundle.instrument.instrument_id.startswith("alpaca:")
+        or (bundle.provenance.feed, bundle.provenance.adjustment) != ("sip", "provider_all")
+        or max(signal.usable_at, raw.usable_at) > issue
+    ):
+        return None
+    opening = _intraday_window(bundle, issue, first_full_period)
+    if opening is None:
+        return None
+    start, partial = opening
+    return EquityPlanBinding(
+        asset_id=bundle.instrument.instrument_id,
+        session_profile=profile,
+        price_generation=generation,
+        signal_analysis_bar_id=signal.bar_id,
+        intraday_start_at=start,
+        opening_partial_session=partial,
+    )
+
+
+def native_index_plan_binding(
+    bundle: MarketDataBundle, issue: datetime, first_full_period: OutlookPeriod
+) -> NativeIndexPlanBinding | None:
+    instrument = bundle.instrument
+    signal = bundle.bars[-1]
+    calendar = instrument.us_native_index_calendar
+    if (
+        not calendar
+        or bundle.timeframe != "1d"
+        or not instrument.identity_verified
+        or instrument.instrument_id != "US_INDEX:VIX"
+        or (bundle.provenance.feed, bundle.provenance.adjustment) != ("yahoo-index", "none")
+    ):
+        return None
+    opening = _intraday_window(bundle, issue, first_full_period)
+    if opening is None:
+        return None
+    start, partial = opening
+    return NativeIndexPlanBinding(
+        asset_id=instrument.instrument_id,
+        session_profile=calendar,
+        signal_analysis_bar_id=signal.bar_id,
+        intraday_start_at=start,
+        opening_partial_session=partial,
+    )
+
+
+def _intraday_window(
+    bundle: MarketDataBundle, issue: datetime, first_full_period: OutlookPeriod
+) -> tuple[datetime, OutlookPeriod | None] | None:
+    signal, raw = bundle.bars[-1], bundle.raw_bars[-1]
+    if bar_available(signal, raw, False) > issue:
+        return None
+    calendar = load_calendar(bundle.instrument, signal.session_date, first_full_period.end_session)
+    session = calendar.session(signal.session_date)
+    if not covers_daily_session(
+        signal, raw, bundle, session.date, session.open_at, session.close_at
+    ):
+        return None
+    first = next(
+        (
+            (candidate, opened)
+            for candidate in calendar.sessions
+            if signal.session_date < candidate.date <= first_full_period.end_session
+            for opened, _ in intraday_windows(candidate, 15)
+            if issue <= opened <= first_full_period.start_at
+        ),
+        None,
+    )
+    if first is None:
+        return None
+    candidate, start = first
+    return start, (
+        OutlookPeriod(
+            start_at=candidate.open_at,
+            end_at=candidate.close_at,
+            end_session=candidate.date,
+            sessions=(candidate.date,),
+        )
+        if candidate.date != first_full_period.end_session
+        else None
+    )
 
 
 def compare_qualified_counts(
@@ -345,6 +447,12 @@ def build_index_guidance(
     daily_buffer_minutes: int = DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES,
 ) -> IndexGuidance:
     policy_hash = policy.policy_hash_for(daily_buffer_minutes)
+    is_full_session_equity = prepared.instrument.us_equity_calendar is not None
+    native_calendar = prepared.instrument.us_native_index_calendar
+    if is_full_session_equity:
+        policy_hash = digest(["us-equity-full-session-plan-v1", policy_hash])
+    elif native_calendar:
+        policy_hash = digest([native_calendar, "last-complete-minute-close-v1", policy_hash])
     primary = brief.cards[0] if brief.cards else None
     case = (
         next((item for item in brief.outlook.cases if item.slot == "PRIMARY"), None)
@@ -435,10 +543,29 @@ def build_index_guidance(
         elif brief.latest_price >= targets[0].low:
             reason = "TARGET_ALREADY_REACHED"
     periods, calendar_id = (), prepared.provenance.calendar_version
+    equity = None
+    native_binding = None
     if not reason:
         periods, calendar_id = index_observation_periods(
-            prepared, issue, policy.activation_sessions + policy.swing_sessions - 1
+            prepared,
+            issue,
+            policy.activation_sessions + policy.swing_sessions - 1,
+            allow_partial=bool(native_calendar),
         )
+        if periods and is_full_session_equity:
+            try:
+                equity = equity_plan_binding(prepared, issue, periods[0])
+            except DataError:
+                reason = "CALENDAR_UNAVAILABLE"
+            if not equity and not reason:
+                reason = "PRICE_BASIS_UNVERIFIED"
+        elif periods and native_calendar:
+            try:
+                native_binding = native_index_plan_binding(prepared, issue, periods[0])
+            except DataError:
+                reason = "CALENDAR_UNAVAILABLE"
+            if not native_binding and not reason:
+                reason = "PRICE_BASIS_UNVERIFIED"
     sizing = policy.sizing.get(brief.symbol)
     sizing_ready = sizing is not None and sizing.as_of <= brief.as_of <= sizing.valid_until
     count_evidence = (
@@ -474,7 +601,10 @@ def build_index_guidance(
         )
         last_activation = periods[policy.activation_sessions - 1]
         nominal = receipt_deadline = None
-        if brief.feed in {"sina-index", "eastmoney-index", "yahoo-index", "massive-index"}:
+        if equity is not None or native_calendar:
+            nominal = last_activation.end_at + timedelta(minutes=daily_buffer_minutes)
+            receipt_deadline = nominal + timedelta(minutes=policy.daily_receipt_grace_minutes)
+        elif brief.feed in {"sina-index", "eastmoney-index", "yahoo-index", "massive-index"}:
             # Native daily envelopes can extend past the trading session. Keep
             # the original market deadline for all intraday uses of the plan.
             session = Session(
@@ -498,6 +628,9 @@ def build_index_guidance(
                     brief.as_of,
                     brief.input_snapshot_id,
                     intraday_policy,
+                    *([equity] if equity else []),
+                    *([native_calendar] if native_calendar else []),
+                    *([native_binding] if native_binding else []),
                     *(["daily-close-receipt-v1", nominal, receipt_deadline] if nominal else []),
                     *(
                         (PLAN_BINDING_ID, brief.engine_version, brief.config_hash)
@@ -542,6 +675,9 @@ def build_index_guidance(
             max_entry_index_price=ceiling,
             confirmation=confirmation,
             intraday_policy=intraday_policy,
+            equity=equity,
+            native_index_calendar=native_calendar,
+            native_index_binding=native_binding,
         )
         state = _wait_state(plan, brief.latest_price)
         tracks.append(
@@ -706,6 +842,17 @@ def transition_plan_digest(
 
 
 def compatible_plan_input(plan: IndexPlan, bundle: MarketDataBundle) -> bool:
+    if plan.intraday_binding is not None:
+        return bundle.timeframe == "1d" and compatible_scoped_intraday_series(plan, bundle)
+    if bundle.instrument.us_equity_calendar is not None:
+        return False
+    if plan.native_index_calendar != bundle.instrument.us_native_index_calendar:
+        return False
+    if plan.native_index_calendar and (
+        not bundle.instrument.identity_verified
+        or bundle.provenance.price_coordinate_id != plan.index_coordinate_id
+    ):
+        return False
     return (
         bundle.timeframe == "1d"
         and bundle.instrument.canonical_symbol == plan.symbol
@@ -715,6 +862,36 @@ def compatible_plan_input(plan: IndexPlan, bundle: MarketDataBundle) -> bool:
             bundle.provenance.price_coordinate_id == plan.index_coordinate_id
             or (bundle.instrument.asset_type == "INDEX" and plan.adjustment == "none")
         )
+    )
+
+
+def compatible_equity_series(plan: IndexPlan, bundle: MarketDataBundle) -> bool:
+    return (
+        plan.equity is not None
+        and bundle.instrument.identity_verified
+        and bundle.instrument.canonical_symbol == plan.symbol
+        and bundle.instrument.us_equity_calendar == plan.equity.session_profile
+        and bundle.provenance.session_profile == plan.equity.session_profile
+        and bundle.instrument.instrument_id == plan.equity.asset_id
+        and bundle.provenance.provider_adjustment_generation == plan.equity.price_generation
+        and bundle.provenance.feed == plan.feed
+        and bundle.provenance.adjustment == plan.adjustment
+    )
+
+
+def compatible_scoped_intraday_series(plan: IndexPlan, bundle: MarketDataBundle) -> bool:
+    if plan.equity:
+        return compatible_equity_series(plan, bundle)
+    binding = plan.native_index_binding
+    return bool(
+        binding
+        and bundle.instrument.identity_verified
+        and bundle.instrument.canonical_symbol == plan.symbol
+        and bundle.instrument.instrument_id == binding.asset_id
+        and bundle.instrument.us_native_index_calendar == binding.session_profile
+        and bundle.provenance.session_profile == binding.session_profile
+        and (bundle.provenance.feed, bundle.provenance.adjustment) == (plan.feed, plan.adjustment)
+        and bundle.provenance.price_coordinate_id == plan.index_coordinate_id
     )
 
 
@@ -763,7 +940,14 @@ def observe_plan(
         ), ()
     pairs = plan_bar_pairs(bundle)
     signal = pairs.get(plan.decision_session)
-    if signal is None or signal[1].bar_id != plan.signal_bar_id:
+    if (
+        signal is None
+        or signal[1].bar_id != plan.signal_bar_id
+        or (
+            plan.intraday_binding is not None
+            and signal[0].bar_id != plan.intraday_binding.signal_analysis_bar_id
+        )
+    ):
         quality = "NOT_COMPARABLE" if signal is None else "DATA_REVISED"
         return obs.model_copy(update={"quality": quality, "reason": quality}), ()
     scheduled = set(bundle.sessions)
@@ -791,6 +975,13 @@ def observe_plan(
             continue
         if period.end_at > bundle.as_of:
             break
+        nominal = (
+            period.end_at + (plan.activation_nominal_available_at - plan.activation_deadline)
+            if plan.equity is not None or plan.native_index_calendar
+            else None
+        )
+        if nominal is not None and nominal > bundle.as_of:
+            break
         if obs.state in WAIT_STATES and index >= plan.activation_sessions:
             break
         if session not in scheduled:
@@ -811,6 +1002,8 @@ def observe_plan(
             if pair
             else max(prefix_available, period.end_at)
         )
+        if nominal is not None:
+            available = max(available, nominal)
         if available > receipts_through:
             pending = "MISSING_SESSION_BAR"
             break
@@ -917,6 +1110,7 @@ def _next_track(
     comparison: DecisionComparison,
     previous: Brief,
     prior_config_hashes: frozenset[str],
+    intraday_witness: PublishedEquityLifecycle | None = None,
 ) -> IndexTrack:
     old_plan = older.plan
     if comparison.data_revision in {"REVISED", "NOT_COMPARABLE"}:
@@ -933,13 +1127,24 @@ def _next_track(
         if previous.last_bar_end_at == brief.last_bar_end_at:
             return older.model_copy(update={"transitions": ()})
         return draft
-    observation, changes = observe_plan(
-        old_plan,
-        bundle,
-        older.observation,
-        receipt_cutoff=max(brief.as_of, brief.generated_at),
+    witness = older.intraday_witness
+    if intraday_witness is not None and (
+        witness is not None or older.observation.state in WAIT_STATES
+    ):
+        if compatible_scoped_intraday_series(old_plan, bundle):
+            witness = intraday_witness
+    if witness is not None:
+        observation, changes = witness.lifecycle.observation, ()
+    else:
+        observation, changes = observe_plan(
+            old_plan,
+            bundle,
+            older.observation,
+            receipt_cutoff=max(brief.as_of, brief.generated_at),
+        )
+    kept = older.model_copy(
+        update={"observation": observation, "transitions": changes, "intraday_witness": witness}
     )
-    kept = older.model_copy(update={"observation": observation, "transitions": changes})
     policy_changed = (
         old_plan.policy_hash != brief.index_guidance.policy_hash
         or old_plan.analysis_config_hash != brief.config_hash
@@ -1086,13 +1291,15 @@ def reconcile_index_guidance(
     comparison: DecisionComparison,
     *,
     prior_config_hashes: frozenset[str] = frozenset(),
+    intraday_witnesses: Mapping[str, PublishedEquityLifecycle] | None = None,
 ) -> IndexGuidance | None:
     guidance = brief.index_guidance
     if guidance is None or previous is None or previous.index_guidance is None:
         return guidance
     earlier = previous.index_guidance
     if (
-        previous.last_bar_end_at == brief.last_bar_end_at
+        not intraday_witnesses
+        and previous.last_bar_end_at == brief.last_bar_end_at
         and previous.input_snapshot_id == brief.input_snapshot_id
         and earlier.policy_hash == guidance.policy_hash
         and previous.config_hash == brief.config_hash
@@ -1123,7 +1330,14 @@ def reconcile_index_guidance(
             "tracks": tuple(
                 _with_distances(
                     _next_track(
-                        draft, old, brief, prepared, comparison, previous, prior_config_hashes
+                        draft,
+                        old,
+                        brief,
+                        prepared,
+                        comparison,
+                        previous,
+                        prior_config_hashes,
+                        (intraday_witnesses or {}).get(digest(old.plan)) if old.plan else None,
                     ),
                     brief.latest_price,
                 )

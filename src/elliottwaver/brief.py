@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from elliottwaver.data.periods import (
     intraday_gap_bounds,
 )
 from elliottwaver.data.quality import missing_intervals
+from elliottwaver.data.us_market_evidence import select_official_close
 from elliottwaver.engine.classical_guidance import (
     attach_period_b_triangle_ratios,
     attach_period_diagonal_retracement,
@@ -54,9 +56,10 @@ from elliottwaver.evaluation.outcomes import (
     outcome_window,
     period_dates,
     scheduled_dates,
+    scoped_following_periods,
     target_hit,
 )
-from elliottwaver.forecast import forecasts_for_brief
+from elliottwaver.forecast import forecast_market_evidence, forecasts_for_brief
 from elliottwaver.index_guidance import (
     build_index_guidance,
     compare_qualified_counts,
@@ -79,9 +82,11 @@ from elliottwaver.schemas.brief import (
     GroupingAlternative,
     GroupingFollowup,
     GroupingReading,
+    USCoreCloseView,
     WindowParticipant,
     forecast_message,
 )
+from elliottwaver.schemas.index_plan import PublishedEquityLifecycle
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
 from elliottwaver.schemas.wave import AnalysisResult, LevelCondition, PivotPoint, WaveScenario
 from elliottwaver.service import AnalysisService, engine_rules_version, prepare_bundle
@@ -269,7 +274,11 @@ def _grouping_alternatives(
     # existing alternate. Keep that history independent of the reader's display limit.
     motive_candidates = (
         qualified[:20]
-        if prepared.instrument.asset_type == "INDEX" and result.timeframe == "1d"
+        if (
+            prepared.instrument.asset_type == "INDEX"
+            or prepared.instrument.us_equity_calendar is not None
+        )
+        and result.timeframe == "1d"
         else result.scenarios
     )
     ranks = {item.scenario_id: i for i, item in enumerate(motive_candidates, 1)}
@@ -733,12 +742,16 @@ def build_brief(
     outlook_issued_at: datetime | None = None,
 ) -> BriefRun:
     service = AnalysisService(settings)
-    request = service.with_receipt_cutoff(request)
+    scoped = source.instrument.scoped_us_calendar is not None
+    request = service.with_receipt_cutoff(request, bundle=source if scoped else None)
     advanced = settings.analysis.engine_profile != "classic_v4"
     classical = settings.analysis.engine_profile == "classical_v1"
-    with_reading = classical and source.instrument.asset_type in {"INDEX", "CONTINUOUS"}
+    with_reading = classical and (
+        source.instrument.asset_type in {"INDEX", "CONTINUOUS"}
+        or source.instrument.us_equity_calendar is not None
+    )
     buffer = settings.data.delayed_access_buffer_minutes
-    live_evidence = classical and request.mode == "LIVE"
+    live_evidence = (classical or scoped) and request.mode == "LIVE"
     proof_at = request.knowledge_cutoff if live_evidence else request.as_of
     day_budget = (
         SearchBudget(settings.search.max_expansions, live_evidence=live_evidence)
@@ -1052,6 +1065,24 @@ def build_brief(
     else:
         forecast_status = "UNCALIBRATED"
 
+    close_view = None
+    if prepared.instrument.us_equity_calendar is not None:
+        state, close = select_official_close(
+            prepared.us_official_closes,
+            result.market_asof,
+            result.as_of,
+            observed_by=result.evidence_as_of or result.as_of,
+        )
+        close_view = USCoreCloseView(state=state, evidence=close)
+    outcome_dates = ()
+    if result.timeframe in {"1d", "1w"}:
+        if not scoped:
+            outcome_dates = scheduled_dates(prepared, result.market_asof, 20)
+        elif outlook.periods:
+            outcome_dates = tuple(
+                period.end_session
+                for period in scoped_following_periods(prepared, result.market_asof, 20, issued_at)
+            )
     brief = Brief(
         schema_version="1.2" if advanced else "1.1",
         brief_digest="",
@@ -1060,6 +1091,8 @@ def build_brief(
         continuous_instrument_id=(
             result.instrument.instrument_id if result.instrument.continuous_calendar else None
         ),
+        us_equity_calendar=result.instrument.us_equity_calendar,
+        us_native_index_calendar=result.instrument.us_native_index_calendar,
         as_of=request.as_of,
         evidence_as_of=result.evidence_as_of,
         mode=request.mode,
@@ -1077,6 +1110,7 @@ def build_brief(
         feed=result.feed,
         adjustment=result.adjustment,
         daily_fallback=source.provenance.daily_fallback if result.timeframe == "1d" else None,
+        us_core_close=close_view,
         latest_price=result.latest_price,
         last_bar_end_at=prepared.bars[-1].end_at,
         last_bar_id=prepared.bars[-1].bar_id,
@@ -1113,22 +1147,24 @@ def build_brief(
         outlook=outlook,
         window_comparison=window_comparison,
         forecasts=forecasts,
+        forecast_market=forecast_market_evidence(prepared),
         forecast_status=forecast_status,
         forecast_note=forecast_message(forecast_status),
         model_approved_at=model_approved_at,
         retrospective=retrospective,
         decision_atr=float(indicators.atr[-1]) if math.isfinite(indicators.atr[-1]) else None,
-        outcome_dates=scheduled_dates(prepared, result.market_asof, 20)
-        if result.timeframe in {"1d", "1w"}
-        else (),
+        outcome_dates=outcome_dates,
     )
-    daily_index = prepared.instrument.asset_type == "INDEX" and brief.timeframe == "1d"
+    daily_subject = brief.timeframe == "1d" and (
+        prepared.instrument.asset_type == "INDEX"
+        or prepared.instrument.us_equity_calendar is not None
+    )
     competition = (
         compare_qualified_counts(context.qualified, prepared, settings.index_guidance)
-        if daily_index
+        if daily_subject
         else None
     )
-    if daily_index and with_reading:
+    if daily_subject and with_reading:
         counts = _decision_counts(
             request, context, prepared, analysis_source, brief, buffer, competition
         )
@@ -1142,7 +1178,7 @@ def build_brief(
             buffer,
         )
         brief = brief.model_copy(update={"index_decision": decision})
-    if settings.index_guidance.enabled and daily_index:
+    if settings.index_guidance.enabled and daily_subject:
         projection = context.projections.get(cards[0].scenario_id) if cards else None
         guidance = build_index_guidance(
             brief,
@@ -1171,7 +1207,7 @@ def build_brief(
         prior_pool_config_hashes=frozenset(
             settings.computation_hash_at_display_limit(k) for k in range(1, 21)
         )
-        if daily_index and classical
+        if daily_subject and classical
         else frozenset(),
     )
 
@@ -1197,6 +1233,19 @@ def _source_revision(
         differences.append("adjustment")
     if previous.timeframe != current.timeframe:
         differences.append("timeframe")
+    if previous.instrument.us_equity_calendar != current.instrument.us_equity_calendar:
+        differences.append("us_equity_calendar")
+    if previous.instrument.us_native_index_calendar != current.instrument.us_native_index_calendar:
+        differences.append("us_native_index_calendar")
+    if previous.instrument.us_equity_calendar and (
+        previous.instrument.instrument_id != current.instrument.instrument_id
+    ):
+        differences.append("instrument_id")
+    if previous.instrument.us_equity_calendar and (
+        previous.provenance.provider_adjustment_generation
+        != current.provenance.provider_adjustment_generation
+    ):
+        differences.append("provider_adjustment_generation")
     if differences:
         return "NOT_COMPARABLE", 0, 0, "数据口径不同：" + ", ".join(differences)
     previous_bars = {
@@ -1273,6 +1322,10 @@ def _brief_scope_change(previous: Brief, current: Brief) -> tuple[str, str] | No
         differences.append("adjustment")
     if previous.timeframe != current.timeframe:
         differences.append("timeframe")
+    if previous.us_equity_calendar != current.us_equity_calendar:
+        differences.append("us_equity_calendar")
+    if previous.us_native_index_calendar != current.us_native_index_calendar:
+        differences.append("us_native_index_calendar")
     if differences:
         return "NOT_COMPARABLE", "数据口径不同：" + ", ".join(differences)
     return None
@@ -2088,6 +2141,7 @@ def attach_previous(
     previous_source: MarketDataBundle | None = None,
     current_source: MarketDataBundle | None = None,
     previous_result: AnalysisResult | None = None,
+    intraday_witnesses: Mapping[str, PublishedEquityLifecycle] | None = None,
 ) -> BriefRun:
     previous_visible_at = None
     if previous is not None and previous_path is not None and previous.mode == "LIVE":
@@ -2107,7 +2161,8 @@ def attach_previous(
         previous_visible_at=previous_visible_at,
     )
     if (
-        previous is not None
+        not intraday_witnesses
+        and previous is not None
         and previous.index_guidance is not None
         and run.brief.index_guidance is not None
     ):
@@ -2162,6 +2217,7 @@ def attach_previous(
                 run.prepared,
                 comparison,
                 prior_config_hashes=run.prior_pool_config_hashes,
+                intraday_witnesses=intraday_witnesses,
             ),
             "index_decision": reconcile_watches(
                 run.brief,

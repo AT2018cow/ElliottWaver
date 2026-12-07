@@ -6,6 +6,7 @@ from pathlib import Path
 from elliottwaver.config import load_settings
 from elliottwaver.evaluation.theory_blind import (
     export_review_packet,
+    import_scoped_reviews,
     select_review_slots,
     validate_review_submission,
 )
@@ -30,6 +31,9 @@ def main() -> int:
     labels = commands.add_parser(
         "check-labels", help="verify the submitted labels without scoring counts"
     )
+    importer = commands.add_parser("import", help="merge verified scoped cases and ratings")
+    importer.add_argument("--review", nargs=2, type=Path, action="append", required=True)
+    importer.add_argument("--out", type=Path, required=True)
     for cmd in (seal, export):
         for name in ("protocol", "grid", "out"):
             cmd.add_argument(f"--{name}", type=Path, required=True)
@@ -46,7 +50,9 @@ def main() -> int:
     labels.add_argument("--out", type=Path)
     args = parser.parse_args()
     try:
-        if args.command == "check-labels":
+        if args.command == "import":
+            result = import_scoped_reviews(args.review, args.out)
+        elif args.command == "check-labels":
             result = validate_review_submission(args.packet, args.labels)
             if args.out is not None:
                 if args.out.exists() or args.out.resolve().is_relative_to(

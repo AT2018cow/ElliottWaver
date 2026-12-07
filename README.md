@@ -4,7 +4,9 @@
 
 ElliottWaver 是面向人工中短线分析的本地艾略特波浪工具，覆盖沪深个股、沪深京指数、美股个股与 ETF、SPX 和 NDX 等原生美股指数，以及已配置的连续交易品种。日常输入一个代码就能看中文简报，也可查阅完整规则、历史变化、原始行情和冻结回放。
 
-**ElliottWaver 1.0.1**｜[已发布的安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-101) · [验收记录](docs/reviews/v1.0.1-release-validation.md)
+**ElliottWaver 1.1.0**｜[已发布的安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-110) · [验收记录](docs/reviews/v1.1.0-release-validation.md)
+
+1.1.0 提供美股股票及 ETF 的全时段分析入口。本次按离线验收发布，未验证真实账户的完整交易周或实盘效果。没有已验证的本标的账户资格时，默认仍用常规盘；全时段可按需显式指定。原生指数与参考工具的价格和预案各自独立。[实施与验收范围](docs/US_EQUITY_23H_IMPLEMENTATION_PLAN.md)
 
 连续交易品种登记一次后即可输入代码分析，可用 Coinbase Exchange 公共行情、标准 CSV 或第三方行情适配器。[连续交易品种使用与接入](docs/USER_GUIDE.md#continuous-instruments)
 

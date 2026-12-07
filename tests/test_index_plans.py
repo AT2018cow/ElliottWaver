@@ -1,30 +1,39 @@
 import json
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
+from subprocess import run as run_subprocess
+from sys import executable
 from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
-from elliottwaver.brief import build_brief
+from elliottwaver.brief import attach_previous, build_brief
+from elliottwaver.cli.index_context import _parents
 from elliottwaver.cli.main import app
 from elliottwaver.config import IndexGuidanceConfig, Settings
+from elliottwaver.data.calendar import bar_window, load_calendar
 from elliottwaver.data.demo import demo_bundle
-from elliottwaver.data.router import route_symbol
+from elliottwaver.data.periods import background_bundle, intraday_windows
+from elliottwaver.data.router import route_symbol, with_us_session
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.engine.rules import RUNNING_FLAT_PROOF
+from elliottwaver.equity_intraday_plan import observe_equity_intraday
 from elliottwaver.evaluation.index_plans import (
     TimedOutcome,
     apply_published_cancellation,
     competing_risks,
     published_plan_transitions,
+    settle_equity_intraday_track,
     settle_index_track,
 )
 from elliottwaver.history import HistoryStore
 from elliottwaver.index_guidance import (
     _initial_transition,
+    _transition,
     build_index_guidance,
     confirmation_evidence,
     next_index_price,
@@ -33,11 +42,29 @@ from elliottwaver.index_guidance import (
     size_index_tool,
     target_distance,
 )
+from elliottwaver.index_intraday import (
+    ParentIssuance,
+    _check_track,
+    build_intraday_tracking,
+    verify_price_basis,
+)
 from elliottwaver.schemas.brief import (
+    Brief,
     BriefMarketReading,
     BriefPrevious,
     BriefReading,
     BriefSearchReading,
+)
+from elliottwaver.schemas.index_context import IndexContext
+from elliottwaver.schemas.index_execution import (
+    ExecutionPolicy,
+    FeeSchedule,
+    IssuanceSlot,
+    USShadowArchive,
+    USShadowClock,
+    USShadowMapping,
+    USShadowObservation,
+    USShadowProtocol,
 )
 from elliottwaver.schemas.index_plan import IndexSizingInput
 from elliottwaver.schemas.market import AnalysisRequest, Bar, MarketDataBundle
@@ -51,15 +78,19 @@ from elliottwaver.schemas.wave import (
     StructurePoint,
     WaveStructure,
 )
+from elliottwaver.settlement import SettlementStore
 from elliottwaver.util import digest
 from elliottwaver.visualization.brief_formatter import (
     DataError,
+    PublicationWindowElapsed,
+    _check_publication_time,
     brief_html,
     brief_markdown,
     publish_brief,
     read_brief_report,
 )
 from elliottwaver.visualization.brief_text import opening_reading
+from elliottwaver.visualization.report_index import write_report_index
 
 TARGET = PriceZone(low=108, high=110, label="目标", methods=("test",), independent_method_count=1)
 
@@ -127,7 +158,7 @@ def projected(origin, policy=None, *, structure="A", close=98.0, card_updates=No
         policy or IndexGuidanceConfig(),
     )
     assert all(t.plan is not None for t in guidance.tracks), [
-        t.observation for t in guidance.tracks
+        t.observation.reason for t in guidance.tracks
     ]
     brief = brief.model_copy(update={"index_guidance": guidance})
     return brief.model_copy(
@@ -177,6 +208,12 @@ def subsequent(origin, plan, quotes, *, dates=None, as_of=None):
             continue
         low, high, close = quote
         period = plan.periods[i]
+        scoped = plan.equity is not None or plan.native_index_calendar is not None
+        ready = period.end_at + (
+            plan.activation_nominal_available_at - plan.activation_deadline
+            if scoped
+            else timedelta()
+        )
         bars.append(
             Bar(
                 start_at=period.start_at,
@@ -186,8 +223,9 @@ def subsequent(origin, plan, quotes, *, dates=None, as_of=None):
                 close=close,
                 high=high,
                 low=low,
-                volume=1,
-                observed_at=period.end_at,
+                volume=None if plan.native_index_calendar else 1,
+                observed_at=ready,
+                available_at=ready if scoped else None,
             )
         )
     last = bars[-1]
@@ -277,6 +315,1037 @@ def test_index_and_stock_use_separate_guidance_paths(origin):
     ).brief
     assert b.index_guidance is None
     assert "index_guidance" not in b.model_dump(mode="json")
+
+
+@pytest.fixture(scope="module")
+def native_vix_plan_origin():
+    settings = Settings(data={"us_index_feed": "yahoo-index"})
+    synthetic = demo_bundle("VIX")
+    instrument = with_us_session(route_symbol("VIX"), settings.data, "native").model_copy(
+        update={"identity_verified": True}
+    )
+    end = date(2027, 4, 5)
+    calendar = load_calendar(instrument, date(2026, 2, 26), end)
+    days = tuple(s for s in calendar.sessions if s.date <= end)[-len(synthetic.bars) :]
+    bars = tuple(
+        b.model_copy(
+            update={
+                "start_at": s.open_at,
+                "end_at": s.close_at,
+                "session_date": s.date,
+                "available_at": s.close_at + timedelta(minutes=20),
+                "observed_at": s.close_at + timedelta(minutes=20),
+                "volume": None,
+            }
+        )
+        for b, s in zip(synthetic.bars, days, strict=False)
+    )
+    source = MarketDataBundle(
+        instrument=instrument,
+        timeframe="1d",
+        as_of=bars[-1].usable_at,
+        bars=bars,
+        raw_bars=bars,
+        sessions=calendar.dates,
+        provenance=synthetic.provenance.model_copy(
+            update={
+                "provider": "yahoo",
+                "feed": "yahoo-index",
+                "adjustment": "none",
+                "volume_comparable": False,
+                "basis_date": bars[-1].session_date,
+                "session_profile": instrument.us_native_index_calendar,
+                "calendar_version": calendar.version,
+            }
+        ),
+    )
+    run = build_brief(
+        AnalysisRequest(
+            symbol="VIX",
+            session="native",
+            as_of=source.as_of,
+            mode="FROZEN_DATA_REPLAY",
+            allow_gaps=True,
+        ),
+        source,
+        settings,
+        include_weekly=False,
+        check_windows=False,
+    )
+    # The dated calendar contains unverified special days in the lookback.
+    # Keep the public gate closed for that input. Isolate the issuance policy
+    # with a qualified reading to test its frozen future terms independently.
+    assert all(track.plan is None for track in run.brief.index_guidance.tracks)
+    ready = run.brief.model_copy(
+        update={
+            "reading": None,
+            "issues": tuple(issue for issue in run.brief.issues if issue.code != "ALLOWED_GAPS"),
+        }
+    )
+    return run, projected(replace(run, brief=ready))
+
+
+def test_native_vix_daily_plan_freezes_own_close_receipt_and_holding_days(native_vix_plan_origin):
+    run, native = native_vix_plan_origin
+    for track in native.index_guidance.tracks:
+        plan = track.plan
+        assert plan.native_index_calendar == native.us_native_index_calendar
+        assert plan.activation_nominal_available_at == plan.activation_deadline + timedelta(
+            minutes=20
+        )
+        followup = subsequent(run, plan, [(97, 105, 101)] * plan.holding_sessions)
+        obs, events = observe_plan(plan, followup)
+        assert [t.to_state for t in events] == ["TRIGGERED", "EXPIRED"]
+        assert obs.due_session == plan.periods[plan.holding_sessions - 1].end_session
+        regular = followup.model_copy(update={"instrument": route_symbol("VIX")})
+        assert observe_plan(plan, regular)[0].quality == "NOT_COMPARABLE"
+
+
+def equity_origin(symbol, *, weekend=False):
+    synthetic = demo_bundle(symbol)
+    instrument = synthetic.instrument.model_copy(
+        update={
+            "instrument_id": f"alpaca:{symbol.lower()}",
+            "identity_verified": True,
+            "us_equity_calendar": "nyse-arca-23h-v1",
+        }
+    )
+    calendar = load_calendar(instrument, date(2026, 12, 7), date(2028, 10, 1))
+    bars = tuple(
+        bar.model_copy(
+            update={
+                "start_at": session.open_at,
+                "end_at": session.close_at,
+                "session_date": session.date,
+                "available_at": session.close_at + timedelta(minutes=15),
+                "observed_at": session.close_at + timedelta(minutes=16),
+            }
+        )
+        for bar, session in zip(
+            synthetic.bars, calendar.sessions[0 if weekend else 1 :], strict=False
+        )
+    )
+    # A brief becomes available after the next night session has already opened.
+    issued = bars[-1].end_at + timedelta(minutes=70)
+    source = MarketDataBundle(
+        instrument=instrument,
+        as_of=issued,
+        bars=bars,
+        raw_bars=bars,
+        sessions=calendar.dates,
+        provenance=synthetic.provenance.model_copy(
+            update={
+                "feed": "sip",
+                "adjustment": "provider_all",
+                "session_profile": "nyse-arca-23h-v1",
+                "calendar_version": calendar.version,
+                "basis_date": bars[-1].session_date,
+                "provider_adjustment_generation": "a" * 64,
+            }
+        ),
+    )
+    return build_brief(
+        AnalysisRequest(symbol=symbol, as_of=issued, mode="FROZEN_DATA_REPLAY"),
+        source,
+        Settings(data={"delayed_access_buffer_minutes": 15}),
+        include_weekly=False,
+        check_windows=False,
+    )
+
+
+@pytest.mark.parametrize("symbol", ("AAPL", "SPY"))
+def test_full_hours_equity_plans_freeze_subject_clocks_and_both_holding_horizons(symbol, tmp_path):
+    origin = equity_origin(symbol)
+    assert origin.brief.index_guidance is not None  # Normal build wires in the new subjects.
+    b = projected(origin)
+    short, swing = (t.plan for t in b.index_guidance.tracks)
+    for plan in (short, swing):
+        assert plan.equity.asset_id == f"alpaca:{symbol.lower()}"
+        assert plan.equity.close_rule == "FULL_SESSION_CLOSE"
+        assert plan.equity.intraday_start_at == plan.issued_at + timedelta(minutes=5)
+        assert plan.equity.intraday_start_at < plan.periods[0].start_at
+        assert plan.activation_nominal_available_at == plan.activation_deadline + timedelta(
+            minutes=20
+        )
+    assert "单标的预案" in brief_markdown(b)
+
+    fresh = subsequent(origin, swing, [(97, 105, 101)] * 20)
+    fresh = MarketDataBundle.model_validate(
+        fresh.model_copy(
+            update={
+                "provenance": fresh.provenance.model_copy(
+                    update={"price_coordinate_id": "a-new-daily-window"}
+                )
+            }
+        )
+    )
+    for plan, index in ((short, 4), (swing, 19)):
+        obs, transitions = observe_plan(plan, fresh)
+        assert [row.to_state for row in transitions] == ["TRIGGERED", "EXPIRED"]
+        assert obs.exit_session == plan.periods[index].end_session
+        assert obs.due_session == plan.periods[index].end_session
+        assert transitions[0].observable_at == plan.periods[0].end_at + timedelta(minutes=20)
+
+    close_not_due = origin.prepared.model_copy(
+        update={"as_of": short.periods[0].end_at + timedelta(minutes=19)}
+    )
+    waiting, changes = observe_plan(short, close_not_due)
+    assert (waiting.state, waiting.quality, changes) == ("WAITING", "OK", ())
+
+    for wrong in (
+        fresh.instrument.model_copy(update={"instrument_id": "alpaca:different-asset"}),
+        route_symbol(symbol).model_copy(update={"instrument_id": short.equity.asset_id}),
+        route_symbol("SPX"),
+    ):
+        bad = fresh.model_copy(update={"instrument": wrong})
+        assert observe_plan(short, bad)[0].quality == "NOT_COMPARABLE"
+    bad_generation = fresh.model_copy(
+        update={
+            "provenance": fresh.provenance.model_copy(
+                update={"provider_adjustment_generation": "b" * 64}
+            )
+        }
+    )
+    assert observe_plan(short, bad_generation)[0].quality == "NOT_COMPARABLE"
+
+    history = HistoryStore(tmp_path / "cache")
+    store = SnapshotStore(tmp_path / "cache")
+    store.save(origin.prepared)
+    out = publish_brief(replace(origin, brief=b), tmp_path / "reports", formats=())
+    history.register(b, out)
+    assert (
+        history.plan_origin(symbol, b.mode, short.plan_id, short.revision, plan=short)[
+            "brief_digest"
+        ]
+        == b.brief_digest
+    )
+    probe = b.model_copy(update={"timeframe": "15m", "as_of": b.as_of + timedelta(hours=2)})
+    assert _parents(probe, history, store)[0] == b
+    assert len(_parents(probe, history, store)[1]) == 2
+    assert _parents(probe.model_copy(update={"us_equity_calendar": None}), history, store) == (
+        None,
+        (),
+    )
+
+
+def test_equity_intraday_trigger_only_uses_next_closed_slot_and_own_paired_prices():
+    origin = equity_origin("SPY")
+    brief = projected(origin)
+    plan = brief.index_guidance.tracks[0].plan
+    signal = origin.prepared.bars[-1]
+    calendar = load_calendar(
+        origin.prepared.instrument, signal.session_date, plan.periods[0].end_session
+    )
+    signal_session = calendar.session(signal.session_date)
+    prefix = tuple(
+        signal.model_copy(
+            update={
+                "start_at": opened,
+                "end_at": closed,
+                "available_at": closed + timedelta(minutes=15),
+            }
+        )
+        for opened, closed in intraday_windows(signal_session, 15)
+    )
+    opened = plan.equity.intraday_start_at
+    next_session = next(s for s in calendar.sessions if s.open_at <= opened < s.close_at)
+    trigger = Bar(
+        start_at=opened,
+        end_at=opened + timedelta(minutes=15),
+        session_date=next_session.date,
+        open=98,
+        high=103,
+        low=97,
+        close=101,
+        volume=5,
+        available_at=opened + timedelta(minutes=35),
+        observed_at=opened + timedelta(minutes=35),
+    )
+    child = MarketDataBundle.model_validate(
+        origin.prepared.model_copy(
+            update={
+                "timeframe": "15m",
+                "bars": (*prefix, trigger),
+                "raw_bars": (*prefix, trigger),
+                "as_of": trigger.usable_at,
+                "expected_bar_starts": tuple(x.start_at for x in (*prefix, trigger)),
+                "provenance": origin.prepared.provenance.model_copy(
+                    update={
+                        "basis_date": next_session.date,
+                        "price_coordinate_id": "different-intraday-window",
+                    }
+                ),
+            }
+        )
+    )
+    records = ParentIssuance(brief.brief_digest, plan.issued_at, origin.prepared, digest(plan))
+    assert verify_price_basis(plan, records, child)[0] == "SAME_FEED"
+    hourly = background_bundle(child, "60m", as_of=child.as_of)
+    track = _check_track(plan, records, child, hourly, child.as_of)
+    assert track.status == "TRIGGERED"
+    selected = next(row for row in track.variants if row.method == plan.intraday_policy.method)
+    assert selected.raw_bar_id == trigger.bar_id
+    assert selected.observable_at == trigger.usable_at
+    assert next_session.date < plan.periods[0].end_session
+
+
+def test_equity_plan_has_no_fictitious_weekend_slots():
+    brief = projected(equity_origin("SPY", weekend=True))
+    (short, _) = (row.plan for row in brief.index_guidance.tracks)
+    assert short.issued_at.weekday() == 5  # After Friday close in New York.
+    assert short.equity.intraday_start_at == short.periods[0].start_at
+    assert short.periods[0].end_session.weekday() == 0
+
+
+def test_publication_crossing_first_equity_intraday_slot_requires_reissue():
+    brief = projected(equity_origin("AAPL"))
+    short = brief.index_guidance.tracks[0].plan
+    boundary = short.equity.intraday_start_at
+    assert boundary < short.periods[0].start_at
+    _check_publication_time(brief, boundary)
+    with pytest.raises(PublicationWindowElapsed, match="BRIEF_WINDOW_ELAPSED"):
+        _check_publication_time(brief, boundary + timedelta(microseconds=1))
+
+
+@pytest.fixture(scope="module")
+def equity_lifecycle_origin():
+    run = equity_origin("SPY")
+    brief = projected(run)
+    return run, brief, tuple(track.plan for track in brief.index_guidance.tracks)
+
+
+def lifecycle_snapshot(run, plan, market_until, *, overrides=None, missing=(), late=None):
+    signal = run.prepared.bars[-1]
+    instrument = run.prepared.instrument
+    periods = plan.intraday_periods
+    daily_signals = run.prepared.bars[-2:] if plan.native_index_calendar else (signal,)
+    calendar = load_calendar(instrument, daily_signals[0].session_date, periods[-1].end_session)
+    delay = timedelta(minutes=20)
+    signal_rows = [
+        daily.model_copy(
+            update={
+                "start_at": start,
+                "end_at": end,
+                "available_at": end + delay,
+                "observed_at": end + delay,
+            }
+        )
+        for daily in daily_signals
+        for start, end in intraday_windows(calendar.session(daily.session_date), 15)
+    ]
+    first = plan.intraday_binding.intraday_start_at
+    selected_days = {period.end_session for period in periods}
+    later = []
+    for session in calendar.sessions:
+        if session.date not in selected_days:
+            continue
+        for start, end in intraday_windows(session, 15):
+            if start < first or end + delay > market_until or start in missing:
+                continue
+            low, high, price = (overrides or {}).get(
+                start, (97, 102, 101) if start == first else (97, 105, 101)
+            )
+            row = Bar(
+                start_at=start,
+                end_at=end,
+                session_date=session.date,
+                available_at=end + delay,
+                observed_at=(late or {}).get(start, end + delay),
+                open=price,
+                high=high,
+                low=low,
+                close=price,
+                volume=None if plan.native_index_calendar else 10,
+            )
+            later.append(row)
+    bars = (*signal_rows, *later)
+    return MarketDataBundle.model_validate(
+        run.prepared.model_copy(
+            update={
+                "timeframe": "15m",
+                "as_of": market_until,
+                "bars": bars,
+                "raw_bars": bars,
+                "expected_bar_starts": tuple(row.start_at for row in bars),
+                "provenance": run.prepared.provenance.model_copy(
+                    update={
+                        "basis_date": bars[-1].session_date,
+                        "fetched_at": market_until,
+                        "price_coordinate_id": (
+                            plan.index_coordinate_id
+                            if plan.native_index_calendar
+                            else "rolling-intraday"
+                        ),
+                    }
+                ),
+            }
+        )
+    )
+
+
+def observe_equity_for_test(plan, source, *, cutoff=None):
+    return observe_equity_intraday(
+        plan,
+        source,
+        background_bundle(source, "60m", as_of=source.as_of),
+        receipt_cutoff=cutoff or source.as_of,
+        parent_visible_at=plan.issued_at,
+        basis_visible_at=plan.issued_at,
+    )
+
+
+@pytest.mark.parametrize("relationship", ("SELF", "INDEX_TO_ETF"))
+def test_scoped_shadow_cli_fills_from_verified_intraday_receipt_not_tool_price(
+    relationship,
+    equity_lifecycle_origin,
+    native_vix_plan_origin,
+    tmp_path,
+):
+    if relationship == "SELF":
+        origin, parent, (short, swing) = equity_lifecycle_origin
+        tool_symbol, minutes_after = "SPY", 35
+        settings = Settings()
+    else:
+        origin, parent = native_vix_plan_origin
+        short, swing = (track.plan for track in parent.index_guidance.tracks)
+        tool_symbol, minutes_after = "VIXY", 80
+        settings = Settings(data={"us_index_feed": "yahoo-index"})
+    signal_cutoff = short.intraday_binding.intraday_start_at + timedelta(minutes=minutes_after)
+    signal_input = lifecycle_snapshot(origin, short, signal_cutoff)
+    scan = build_brief(
+        AnalysisRequest(
+            symbol=parent.symbol,
+            timeframe="15m",
+            as_of=signal_cutoff,
+            mode="FROZEN_DATA_REPLAY",
+        ),
+        signal_input,
+        settings,
+        include_weekly=False,
+        check_windows=False,
+    )
+    parent_issuances = {
+        digest(plan): ParentIssuance(
+            parent.brief_digest, plan.issued_at, origin.prepared, digest(plan)
+        )
+        for plan in (short, swing)
+    }
+    tracking = build_intraday_tracking(
+        scan.brief, scan.prepared, parent, parent_issuances, settings.index_guidance
+    )
+    assert tracking.tracks[0].lifecycle.observation.state == "TRIGGERED"
+    tracked = scan.brief.model_copy(
+        update={
+            "schema_version": "1.4",
+            "index_context": IndexContext(
+                as_of=scan.brief.as_of,
+                main_snapshot_id=scan.prepared.snapshot_id,
+                intraday=tracking,
+            ),
+        }
+    )
+    tracked = Brief.model_validate(
+        tracked.model_copy(
+            update={
+                "brief_digest": digest(
+                    tracked.model_dump(mode="json", exclude={"brief_digest", "generated_at"})
+                ),
+            }
+        )
+    )
+    reports, root = tmp_path / "reports", tmp_path / "cache"
+    publish_brief(replace(origin, brief=parent), reports, formats=())
+    publish_brief(replace(scan, brief=tracked), reports, formats=())
+    store = SnapshotStore(root)
+    for bundle in (origin.prepared, scan.prepared, scan.weekly_prepared):
+        if bundle is not None:
+            store.save(bundle)
+    label_by = swing.periods[-1].end_at + timedelta(hours=6)
+    settlement = subsequent(origin, swing, [(97, 105, 101)] * 20, as_of=label_by)
+    market = settlement.instrument
+    source_id = store.save(settlement)
+    tool = route_symbol(tool_symbol).model_copy(update={"us_equity_calendar": "nyse-arca-23h-v1"})
+    first_day, last_day = parent.market_asof, swing.periods[-1].end_session
+    calendar = load_calendar(tool, first_day, last_day)
+    fill_at = signal_cutoff + timedelta(seconds=1)
+    session = calendar.session_at(fill_at)
+    phase = next(p.phase for p in session.phases if p.open_at <= fill_at < p.close_at)
+    mapping = USShadowMapping(
+        relationship=relationship,
+        signal_symbol=market.canonical_symbol,
+        signal_instrument_id=market.instrument_id,
+        signal_profile=market.scoped_us_calendar,
+        signal_feed=parent.feed,
+        signal_adjustment=parent.adjustment,
+        tool_symbol=tool_symbol,
+        tool_instrument_id=f"alpaca:{tool_symbol.lower()}",
+        tool_profile=tool.us_equity_calendar,
+        tool_feed="sip",
+    )
+    tool_path = tmp_path / "tool.json"
+    tool_path.write_text(
+        USShadowArchive(
+            mapping=mapping,
+            evidence="SYNTHETIC",
+            capture_started_at=parent.as_of,
+            cutoff=label_by,
+            calendar_version=calendar.version,
+            bar_timeframe="15m",
+            book_observations=(
+                USShadowObservation(
+                    observation_id="actual-book-input",
+                    response_sha256="c" * 64,
+                    source_at=fill_at,
+                    observed_at=fill_at,
+                    session=session.date,
+                    phase=phase,
+                    bid=31,
+                    ask=32,
+                    bid_size=4,
+                    ask_size=4,
+                    bid_venue="U",
+                    ask_venue="V",
+                ),
+            ),
+        ).model_dump_json()
+    )
+    missed_day = next(s for s in calendar.sessions if s.date > first_day)
+    protocol_path = tmp_path / "protocol.json"
+    protocol_path.write_text(
+        USShadowProtocol(
+            mapping=mapping,
+            mode="FROZEN",
+            index_feed=parent.feed,
+            index_adjustment=parent.adjustment,
+            intraday_feed=parent.feed,
+            analysis_config_hash=parent.config_hash,
+            guidance_policy_hash=parent.index_guidance.policy_hash,
+            intraday_policy=short.intraday_policy,
+            settings=ExecutionPolicy(
+                capital=1000,
+                quantity=4,
+                risk_budget=200,
+                max_entry_price=100,
+                stop_pct="0.1",
+                target_pct="0.2",
+                max_open_participation=1,
+            ),
+            rules=(
+                FeeSchedule(
+                    version="fixed",
+                    effective_from=date(2026, 1, 1),
+                    tick="0.01",
+                    lot=1,
+                    sell_lag_sessions=0,
+                ),
+            ),
+            grid=(
+                IssuanceSlot(
+                    session=parent.market_asof,
+                    cutoff=parent.as_of,
+                    issue_by=parent.as_of,
+                    label_by=label_by,
+                    split="HOLDOUT",
+                ),
+                IssuanceSlot(
+                    session=missed_day.date,
+                    cutoff=missed_day.close_at,
+                    issue_by=missed_day.close_at,
+                    label_by=label_by,
+                    split="HOLDOUT",
+                ),
+            ),
+            index_snapshot_id=source_id,
+            tool_calendar_version=calendar.version,
+            tool_archive_sha256=sha256(tool_path.read_bytes()).hexdigest(),
+            tool_first_session=first_day,
+            tool_last_session=last_day,
+            experiment_attempts=("fixture",),
+            clock=USShadowClock(allowed_phases=(phase,), max_quote_age_seconds=2),
+        ).model_dump_json()
+    )
+    output = tmp_path / "output"
+    process = run_subprocess(
+        [
+            executable,
+            "-m",
+            "scripts.evaluate_briefs",
+            "--protocol",
+            str(protocol_path),
+            "--output-dir",
+            str(output),
+            "--index-reports",
+            str(reports),
+            "--snapshot-store",
+            str(root),
+            "--tool-archive",
+            str(tool_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert process.returncode == 0, process.stderr
+    summary = json.loads(process.stdout)
+    assert summary["issuance_counts"] == {"AVAILABLE": 1, "MISSED": 1}
+    assert summary["relationship"] == relationship and summary["status"] == "INSUFFICIENT_EVIDENCE"
+    books = json.loads((output / "books.json").read_text())["HOLDOUT"]
+    full = books["FULL"]["fills_and_actions"]
+    assert [
+        (row["tool"], row["quote_id"], Decimal(row["price"]), row["quantity"]) for row in full
+    ] == [(tool_symbol, "actual-book-input", Decimal(32), 4)]
+    plans = json.loads((output / "plans.json").read_text())
+    assert plans[0]["intraday_activation_report"] == tracked.brief_digest
+    assert plans[0]["observation"]["activation_bar_id"] != "actual-book-input"
+    assert (
+        sha256((output / "books.json").read_bytes()).hexdigest()
+        == json.loads((output / "manifest.json").read_text())["files"]["books.json"]
+    )
+
+
+def test_native_vix_intraday_trigger_settles_from_same_publication_series(
+    native_vix_plan_origin, tmp_path
+):
+    run, parent = native_vix_plan_origin
+    plan = parent.index_guidance.tracks[0].plan
+    assert plan.native_index_binding.close_rule == "LAST_COMPLETE_IN_WINDOW_MINUTE"
+    first = plan.intraday_binding.intraday_start_at
+    # First 60-minute GTH background finishes 60 minutes after the start.
+    # The first crossing it can corroborate arrives at 04:35 New York time.
+    before = lifecycle_snapshot(run, plan, first + timedelta(minutes=79))
+    assert not observe_equity_for_test(plan, before).transitions
+    initial = lifecycle_snapshot(run, plan, first + timedelta(minutes=80))
+    origin = ParentIssuance(parent.brief_digest, plan.issued_at, run.prepared, digest(plan))
+    track = _check_track(
+        plan, origin, initial, background_bundle(initial, "60m", as_of=initial.as_of), initial.as_of
+    )
+    assert track.lifecycle.observation.state == "TRIGGERED"
+    assert track.lifecycle.observation.activation_at == first + timedelta(minutes=80)
+    assert track.lifecycle.observation.due_session == plan.periods[4].end_session
+    exit_at = first + timedelta(minutes=90)
+    follow = lifecycle_snapshot(
+        run,
+        plan,
+        exit_at + timedelta(minutes=35),
+        overrides={exit_at: (97, 112, 101)},
+    )
+
+    root = tmp_path / "cache"
+    settings = Settings(cache={"directory": root}, data={"us_index_feed": "yahoo-index"})
+    child = build_brief(
+        AnalysisRequest(
+            symbol="VIX",
+            session="native",
+            as_of=initial.as_of,
+            timeframe="15m",
+            mode="FROZEN_DATA_REPLAY",
+        ),
+        initial,
+        settings,
+        include_weekly=False,
+        check_windows=False,
+    )
+    issuances = {
+        digest(row.plan): ParentIssuance(
+            parent.brief_digest, row.plan.issued_at, run.prepared, digest(row.plan)
+        )
+        for row in parent.index_guidance.tracks
+    }
+    context = build_intraday_tracking(
+        child.brief, child.prepared, parent, issuances, settings.index_guidance
+    )
+    payload = child.brief.model_copy(
+        update={
+            "schema_version": "1.4",
+            "index_context": IndexContext(
+                as_of=child.brief.as_of,
+                main_snapshot_id=child.prepared.snapshot_id,
+                intraday=context,
+            ),
+        }
+    )
+    payload = Brief.model_validate(
+        payload.model_copy(
+            update={
+                "brief_digest": digest(
+                    payload.model_dump(mode="json", exclude={"brief_digest", "generated_at"})
+                )
+            }
+        )
+    )
+    cache = SnapshotStore(root)
+    for snapshot in (run.prepared, initial, child.prepared, follow):
+        cache.save(snapshot)
+    archive = tmp_path / "reports"
+    history = HistoryStore(root)
+    history.register(parent, publish_brief(replace(run, brief=parent), archive, formats=()))
+    report = publish_brief(replace(child, brief=payload), archive, formats=())
+    history.register(payload, report)
+    args = [
+        "settle",
+        str(report / "brief.json"),
+        "--snapshot",
+        follow.snapshot_id,
+        "--cache-root",
+        str(root),
+        "--json",
+    ]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    rows = json.loads(result.output)["native_index_intraday_plans"]
+    assert len(rows) == 2
+    assert rows[0]["observation"]["state"] == "TARGET_REACHED"
+    assert [event["to_state"] for event in rows[0]["transitions"]] == [
+        "TRIGGERED",
+        "TARGET_REACHED",
+    ]
+    assert rows[0]["native_index_calendar"] == "cboe-vix-spot-v6"
+    assert (
+        history.latest_equity_lifecycle(plan, retrospective=False, visible_by=initial.as_of)
+        is not None
+    )
+    corrected = lifecycle_snapshot(run, plan, follow.as_of, overrides={first: (97, 102, 100)})
+    with pytest.raises(DataError, match="PREFIX_REVISED"):
+        settle_equity_intraday_track(plan, track, origin, corrected, receipt_cutoff=corrected.as_of)
+
+
+def test_equity_intraday_holding_counts_partial_activation_day_and_has_prefix_parity(
+    equity_lifecycle_origin,
+):
+    run, _, (short, swing) = equity_lifecycle_origin
+    first = short.equity.intraday_start_at
+    entire = lifecycle_snapshot(
+        run, swing, swing.intraday_periods[19].end_at + timedelta(minutes=20)
+    )
+    for plan, number in ((short, 5), (swing, 20)):
+        scanned = observe_equity_for_test(plan, entire)
+        observation = scanned.observation
+        assert [event.to_state for event in scanned.transitions] == ["TRIGGERED", "EXPIRED"]
+        assert observation.activation_session == plan.intraday_periods[0].end_session
+        assert observation.activation_at == first + timedelta(minutes=35)
+        assert (
+            observation.due_session
+            == observation.exit_session
+            == plan.intraday_periods[number - 1].end_session
+        )
+        assert observation.due_at == plan.intraday_periods[number - 1].end_at
+
+    at = first + timedelta(minutes=65)
+    partial = lifecycle_snapshot(run, swing, at)
+    by_prefix = observe_equity_for_test(swing, partial)
+    by_cutoff = observe_equity_for_test(swing, entire, cutoff=at)
+    assert by_prefix.model_dump(exclude={"snapshot_id"}) == by_cutoff.model_dump(
+        exclude={"snapshot_id"}
+    )
+    assert by_prefix.observation.state == "TRIGGERED"
+
+
+def test_equity_seen_entry_survives_a_gap_and_does_not_use_earlier_unobservable_wicks(
+    equity_lifecycle_origin,
+):
+    run, _, (plan, _) = equity_lifecycle_origin
+    first = plan.equity.intraday_start_at
+    precise_exit = first + timedelta(minutes=45, seconds=0)
+    at = first + timedelta(minutes=80)
+    widened = lifecycle_snapshot(
+        run,
+        plan,
+        at,
+        overrides={
+            first + timedelta(minutes=15): (95, 110, 101),
+            precise_exit: (95, 109, 101),
+        },
+    )
+    outcome = observe_equity_for_test(plan, widened)
+    assert [row.to_state for row in outcome.transitions] == ["TRIGGERED", "AMBIGUOUS"]
+    assert outcome.observation.reason == "SAME_BAR_TARGET_AND_EXIT"
+    assert outcome.transitions[-1].effective_at == precise_exit + timedelta(minutes=15)
+    stopped = lifecycle_snapshot(run, plan, at, missing=(first + timedelta(minutes=15),))
+    outcome = observe_equity_for_test(plan, stopped)
+    assert outcome.observation.state == "TRIGGERED"
+    assert (outcome.observation.quality, outcome.observation.reason) == (
+        "DATA_PENDING",
+        "MISSING_15M_SLOT",
+    )
+    untriggered = lifecycle_snapshot(run, plan, at, missing=(first,))
+    assert not observe_equity_for_test(plan, untriggered).transitions
+
+
+def test_late_equity_signal_uses_actual_prefix_receipt_clock(equity_lifecycle_origin):
+    run, _, (prior, _) = equity_lifecycle_origin
+    plan = prior.model_copy(update={"mode": "LIVE"})
+    first = plan.equity.intraday_start_at
+    later_wick = first + timedelta(minutes=30)
+    source = lifecycle_snapshot(
+        run,
+        plan,
+        first + timedelta(minutes=96),
+        overrides={later_wick: (95, 110, 101)},
+        late={first: first + timedelta(minutes=60)},
+    )
+    before = observe_equity_for_test(plan, source, cutoff=first + timedelta(minutes=59))
+    assert not before.transitions
+    assert before.observation.reason == "RECEIPT_NOT_VISIBLE"
+    after = observe_equity_for_test(plan, source)
+    assert [event.to_state for event in after.transitions] == ["TRIGGERED"]
+    assert after.observation.activation_at == first + timedelta(minutes=60)
+    assert after.transitions[0].effective_at == first + timedelta(minutes=15)
+
+
+def test_spy_night_trigger_cannot_advance_spx_or_settle_its_report(
+    equity_lifecycle_origin, origin, tmp_path
+):
+    tool_run, _, (tool_plan, _) = equity_lifecycle_origin
+    cutoff = tool_plan.equity.intraday_start_at + timedelta(minutes=36)
+    tool_source = lifecycle_snapshot(tool_run, tool_plan, cutoff)
+    triggered = observe_equity_for_test(tool_plan, tool_source)
+    assert triggered.observation.state == "TRIGGERED"
+
+    # Construct the same market-clock prefix for a distinct native series.
+    native = origin.prepared.instrument
+    calendar = load_calendar(native, tool_run.prepared.sessions[0], tool_run.prepared.sessions[-1])
+    peers = []
+    for row, session in zip(origin.prepared.bars, calendar.sessions, strict=False):
+        start, end, available = bar_window(session, "US", 20)
+        if available > tool_plan.issued_at:
+            break
+        peers.append(
+            row.model_copy(
+                update={
+                    "start_at": start,
+                    "end_at": end,
+                    "available_at": available,
+                    "observed_at": available,
+                    "session_date": session.date,
+                }
+            )
+        )
+    native_source = MarketDataBundle.model_validate(
+        origin.prepared.model_copy(
+            update={
+                "as_of": tool_plan.issued_at,
+                "bars": tuple(peers),
+                "raw_bars": tuple(peers),
+                "expected_bar_starts": (),
+                "sessions": calendar.dates,
+                "provenance": origin.prepared.provenance.model_copy(
+                    update={"basis_date": peers[-1].session_date, "feed": "yahoo-index"}
+                ),
+            }
+        )
+    )
+    native_run = build_brief(
+        AnalysisRequest(symbol="SPX", as_of=native_source.as_of, mode="FROZEN_DATA_REPLAY"),
+        native_source,
+        Settings(),
+        include_weekly=False,
+        check_windows=False,
+    )
+    native_brief = projected(native_run)
+    native_track = native_brief.index_guidance.tracks[0]
+    native_plan = native_track.plan
+    obs, transitions = observe_plan(native_plan, native_source.model_copy(update={"as_of": cutoff}))
+    assert obs.state in {"WAITING", "NEAR"} and not transitions
+    issuance = ParentIssuance(
+        native_brief.brief_digest, native_plan.issued_at, native_run.prepared, digest(native_plan)
+    )
+    assert verify_price_basis(native_plan, issuance, tool_source) == (
+        "PRICE_BASIS_UNVERIFIED",
+        (),
+        None,
+    )
+    directory = publish_brief(replace(native_run, brief=native_brief), tmp_path, formats=())
+    with pytest.raises(DataError, match="SETTLEMENT_SOURCE_MISMATCH"):
+        SettlementStore(tmp_path / "cache").settle_brief(native_brief, directory, tool_source)
+
+
+def test_native_landing_only_links_full_session_tool_with_valid_live_receipt(
+    equity_lifecycle_origin, tmp_path, monkeypatch
+):
+    run, _, _ = equity_lifecycle_origin
+    symbol_dir = tmp_path / "SPX"
+    (symbol_dir / "archive").mkdir(parents=True)
+    publish_brief(run, tmp_path, formats=())
+
+    def page():
+        return write_report_index(symbol_dir, night_reference="SPY").read_text()
+
+    assert "暂无可核验" in page() and "../SPY/archive/" not in page()
+    now = run.prepared.as_of
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("elliottwaver.brief.datetime", Clock)
+    live = build_brief(
+        AnalysisRequest(symbol="SPY", as_of=now, evidence_as_of=now, mode="LIVE"),
+        run.prepared,
+        Settings(data={"delayed_access_buffer_minutes": 15}),
+        include_weekly=False,
+        check_windows=False,
+    )
+    issued = publish_brief(live, tmp_path, formats=("md",), clock=lambda: now)
+    href = "../" + (issued / "report.md").relative_to(tmp_path).as_posix()
+    assert href in page() and "不替代 SPX 点位" in page()
+    tool_entry = write_report_index(tmp_path / "SPY").read_text()
+    assert "23 小时 · 最近日线判断" in tool_entry and "美元" in tool_entry
+    (issued / "issuance.json").write_text("{}")
+    assert href not in page()
+
+
+def test_equity_plan_does_not_activate_after_its_published_replacement(equity_lifecycle_origin):
+    run, brief, (plan, _) = equity_lifecycle_origin
+    first = plan.equity.intraday_start_at
+    cutoff = first + timedelta(minutes=34)
+    initial = lifecycle_snapshot(run, plan, cutoff)
+    origin = ParentIssuance(brief.brief_digest, plan.issued_at, run.prepared, digest(plan))
+    old = _check_track(
+        plan, origin, initial, background_bundle(initial, "60m", as_of=cutoff), cutoff
+    )
+    assert old.lifecycle.observation.state == "NEAR"
+    cancelled = _transition(
+        plan,
+        "NEAR",
+        "CANCELLED",
+        "STRUCTURE_REPLACED",
+        plan.periods[0],
+        cutoff,
+        None,
+        effective_at=cutoff,
+    )
+    newer = lifecycle_snapshot(run, plan, first + timedelta(minutes=95))
+    row = settle_equity_intraday_track(
+        plan,
+        old,
+        origin,
+        newer,
+        receipt_cutoff=newer.as_of,
+        cancellation=cancelled,
+    )
+    assert row["observation"]["state"] == "CANCELLED"
+    assert row["observation"]["activation_at"] is None
+    assert [event["to_state"] for event in row["transitions"]] == ["CANCELLED"]
+
+
+def test_intraday_equity_plan_settlement_rechecks_original_prefix_and_is_repeatable(
+    equity_lifecycle_origin, tmp_path
+):
+    run, brief, (short, _) = equity_lifecycle_origin
+    first = short.equity.intraday_start_at
+    initial = lifecycle_snapshot(run, short, first + timedelta(minutes=35))
+    follow_up = lifecycle_snapshot(
+        run,
+        short,
+        first + timedelta(minutes=85),
+        overrides={
+            first + timedelta(minutes=45): (97, 110, 101),
+        },
+    )
+    cache = tmp_path / "cache"
+    settings = Settings(cache={"directory": cache})
+    analysis = build_brief(
+        AnalysisRequest(
+            symbol="SPY", as_of=initial.as_of, timeframe="15m", mode="FROZEN_DATA_REPLAY"
+        ),
+        initial,
+        settings,
+        include_weekly=False,
+        check_windows=False,
+    )
+    plan_inputs = {
+        digest(row.plan): ParentIssuance(
+            brief.brief_digest, row.plan.issued_at, run.prepared, digest(row.plan)
+        )
+        for row in brief.index_guidance.tracks
+    }
+    tracking = build_intraday_tracking(
+        analysis.brief, analysis.prepared, brief, plan_inputs, settings.index_guidance
+    )
+    payload = analysis.brief.model_copy(
+        update={
+            "schema_version": "1.4",
+            "index_context": IndexContext(
+                as_of=analysis.brief.as_of,
+                main_snapshot_id=analysis.prepared.snapshot_id,
+                intraday=tracking,
+            ),
+        }
+    )
+    payload = Brief.model_validate(
+        payload.model_copy(
+            update={
+                "brief_digest": digest(
+                    payload.model_dump(mode="json", exclude={"brief_digest", "generated_at"})
+                )
+            }
+        )
+    )
+    assert payload.index_context.intraday.tracks[0].lifecycle.observation.state == "TRIGGERED"
+    assert "本标的预案已触发" in brief_markdown(payload)
+    store = SnapshotStore(cache)
+    history = HistoryStore(cache)
+    for snapshot in (run.prepared, initial, analysis.prepared, follow_up):
+        store.save(snapshot)
+    parent_dir = publish_brief(replace(run, brief=brief), tmp_path / "reports", formats=())
+    child_dir = publish_brief(replace(analysis, brief=payload), tmp_path / "reports", formats=())
+    history.register(brief, parent_dir)
+    history.register(payload, child_dir)
+    assert (
+        history.latest_equity_lifecycle(
+            short,
+            retrospective=False,
+            visible_by=initial.as_of - timedelta(microseconds=1),
+        )
+        is None
+    )
+    witness = history.latest_equity_lifecycle(short, retrospective=False, visible_by=initial.as_of)
+    assert witness.report_digest == payload.brief_digest
+    refreshed = replace(run, brief=brief.model_copy(update={"as_of": follow_up.as_of}))
+    carried = attach_previous(
+        refreshed,
+        brief,
+        previous_source=run.source,
+        current_source=run.source,
+        intraday_witnesses={digest(short): witness},
+    )
+    assert carried.brief.index_guidance.tracks[0].intraday_witness == witness
+    assert (
+        carried.brief.index_guidance.tracks[0].observation.activation_bar_id
+        == witness.lifecycle.observation.activation_bar_id
+    )
+    assert carried.brief.index_guidance.tracks[0].observation.state == "TRIGGERED"
+    daily_reading = brief_markdown(carried.brief)
+    assert "日栏不替代该证据" in daily_reading
+    assert "本标的预案已触发" in daily_reading
+    args = [
+        "settle",
+        str(child_dir / "brief.json"),
+        "--snapshot",
+        follow_up.snapshot_id,
+        "--cache-root",
+        str(cache),
+        "--json",
+    ]
+    cli = CliRunner()
+    result = cli.invoke(app, args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    rows = json.loads(result.output)["equity_intraday_plans"]
+    assert len(rows) == 2
+    assert all(row["observation"]["state"] == "TARGET_REACHED" for row in rows)
+    assert [step["to_state"] for step in rows[0]["transitions"]] == ["TRIGGERED", "TARGET_REACHED"]
+    assert json.loads(cli.invoke(app, args).output)["equity_intraday_plans"] == rows
+
+    corrected = lifecycle_snapshot(run, short, follow_up.as_of, overrides={first: (97, 102, 100)})
+    with pytest.raises(DataError, match="PREFIX_REVISED"):
+        settle_equity_intraday_track(
+            short,
+            tracking.tracks[0],
+            plan_inputs[digest(short)],
+            corrected,
+            receipt_cutoff=corrected.as_of,
+        )
 
 
 def test_freeze_and_settle_the_same_two_horizons(origin):

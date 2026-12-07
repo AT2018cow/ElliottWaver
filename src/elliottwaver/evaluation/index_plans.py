@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
+from elliottwaver.data.periods import background_bundle
+from elliottwaver.equity_intraday_plan import observe_equity_intraday, verify_equity_prefix
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import condition_hit
 from elliottwaver.index_guidance import (
@@ -16,8 +18,10 @@ from elliottwaver.index_guidance import (
     plan_prefix_evidence,
     transition_plan_digest,
 )
+from elliottwaver.index_intraday import ParentIssuance, verify_price_basis
 from elliottwaver.schemas.brief import Brief
-from elliottwaver.schemas.index_plan import IndexTrack, PlanTransition
+from elliottwaver.schemas.index_context import IntradayTrack
+from elliottwaver.schemas.index_plan import IndexPlan, IndexTrack, PlanTransition
 from elliottwaver.schemas.market import MarketDataBundle
 from elliottwaver.util import digest
 
@@ -31,6 +35,85 @@ class TimedOutcome:
     event: Event
 
 
+def settle_equity_intraday_track(
+    plan: IndexPlan,
+    track: IntradayTrack,
+    origin: ParentIssuance,
+    source: MarketDataBundle,
+    *,
+    receipt_cutoff: datetime,
+    cancellation: PlanTransition | None = None,
+) -> dict:
+    """Reproduce the report's prefix before issuing a new holding or exit observation."""
+    recorded = track.lifecycle
+    if (
+        plan.intraday_binding is None
+        or recorded is None
+        or source.timeframe != "15m"
+        or (track.plan_id, track.revision, track.plan_digest, track.parent_brief_digest)
+        != (plan.plan_id, plan.revision, digest(plan), origin.digest)
+    ):
+        raise DataError("EQUITY_PLAN_INTRADAY_ORIGIN_MISMATCH")
+    basis, _, proof_at = verify_price_basis(plan, origin, source, observed_cutoff=receipt_cutoff)
+    if basis == "PRICE_BASIS_UNVERIFIED" or proof_at is None:
+        raise DataError("EQUITY_PLAN_INTRADAY_BASIS_UNVERIFIED")
+    try:
+        hourly = background_bundle(source, "60m", as_of=source.as_of)
+    except DataError:
+        hourly = None
+    cancelled_at = cancellation.observable_at if cancellation else None
+    verify_equity_prefix(
+        plan,
+        recorded,
+        source,
+        hourly,
+        receipt_cutoff=receipt_cutoff,
+        parent_visible_at=origin.visible_at,
+        basis_visible_at=proof_at,
+    )
+    settled = observe_equity_intraday(
+        plan,
+        source,
+        hourly,
+        receipt_cutoff=receipt_cutoff,
+        parent_visible_at=origin.visible_at,
+        basis_visible_at=proof_at,
+        stop_before=cancelled_at,
+    )
+    row = {
+        "symbol": plan.symbol,
+        "mode": plan.mode,
+        "feed": plan.feed,
+        "adjustment": plan.adjustment,
+        "policy_hash": plan.policy_hash,
+        "config_hash": plan.analysis_config_hash,
+        "engine_version": plan.engine_version,
+        "coordinate_id": plan.index_coordinate_id,
+        "horizon": plan.horizon,
+        "holding_sessions": plan.holding_sessions,
+        "plan_id": plan.plan_id,
+        "plan_digest": digest(plan),
+        "revision": plan.revision,
+        "source_snapshot_id": source.snapshot_id,
+        "issuance_snapshot_id": plan.input_snapshot_id,
+        "parent_brief_digest": origin.digest,
+        "source_timeframe": "15m",
+        **(
+            {"native_index_calendar": plan.native_index_calendar}
+            if plan.native_index_calendar
+            else {}
+        ),
+        "observation": settled.observation.model_dump(mode="json"),
+        "transitions": [event.model_dump(mode="json") for event in settled.transitions],
+        "period_sessions": [p.end_session.isoformat() for p in plan.intraday_periods],
+    }
+    return (
+        apply_published_cancellation(row, cancellation)
+        if cancellation is not None and cancellation.observable_at <= receipt_cutoff
+        else row
+    )
+
+
 def settle_index_track(
     track: IndexTrack,
     source: MarketDataBundle,
@@ -39,6 +122,10 @@ def settle_index_track(
 ) -> dict:
     plan = track.plan
     assert plan is not None
+    if track.intraday_witness is not None:
+        raise DataError(
+            "EQUITY_PLAN_INTRADAY_REPORT_REQUIRED: settle the verified 15-minute report"
+        )
     prior = track.observation
     recorded_at = max(
         filter(

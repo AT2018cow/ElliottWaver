@@ -7,12 +7,15 @@ from uuid import uuid4
 from elliottwaver import CLASSICAL_RULES_ID, ENGINE_VERSION
 from elliottwaver.config import CLASSICAL_STRATIFIED_ID, Settings
 from elliottwaver.data.adjustment import adjust_to_basis, factor_price_digest
-from elliottwaver.data.alpaca_provider import INTRADAY_PARSER_VERSION
+from elliottwaver.data.alpaca_provider import (
+    EXTENDED_MINUTE_PARSER_VERSION,
+    INTRADAY_PARSER_VERSION,
+)
 from elliottwaver.data.calendar import anchor_session_date
 from elliottwaver.data.periods import as_weekly, available_pairs, background_bundle, bar_available
 from elliottwaver.data.quality import missing_intervals, proof_gap_times
 from elliottwaver.data.resample import weekly_bars
-from elliottwaver.data.router import route_symbol
+from elliottwaver.data.router import route_symbol, validate_snapshot_session
 from elliottwaver.data.tushare_provider import PARSER_VERSION as TUSHARE_PARSER_VERSION
 from elliottwaver.engine.classical_guidance import (
     ALTERNATION_EVIDENCE_ID,
@@ -202,6 +205,12 @@ def _analysis_availability(
 
 
 def _provider_receipt_version(bundle: MarketDataBundle) -> str | None:
+    if bundle.instrument.us_native_index_calendar:
+        from elliottwaver.data.us_native_index import NATIVE_VIX_PARSER
+
+        return NATIVE_VIX_PARSER
+    if bundle.provenance.provider == "alpaca" and bundle.instrument.us_equity_calendar is not None:
+        return EXTENDED_MINUTE_PARSER_VERSION
     if bundle.provenance.provider == "tushare":
         return TUSHARE_PARSER_VERSION
     if bundle.provenance.provider == "alpaca" and bundle.timeframe.endswith("m"):
@@ -210,6 +219,7 @@ def _provider_receipt_version(bundle: MarketDataBundle) -> str | None:
 
 
 def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> MarketDataBundle:
+    validate_snapshot_session(bundle.instrument, request.session)
     if request.timeframe != bundle.timeframe:
         if request.timeframe == "1w" and bundle.timeframe == "1d":
             daily = prepare_bundle(request.model_copy(update={"timeframe": "1d"}), bundle)
@@ -342,6 +352,45 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
         provenance = provenance.model_copy(update={"basis_date": bars[-1].session_date})
     bars = _analysis_availability(bars, pairs)
     context = _analysis_availability(context, daily)
+    if (
+        bundle.instrument.us_equity_calendar
+        and provenance.adjustment == "provider_all"
+        and provenance.provider_adjustment_generation
+    ):
+        # The source snapshot can hold a later prefix. Seal only the prices
+        # admitted to this decision, while retaining the verified scale generation.
+        prefix_basis = digest([[b.bar_id for b in raw], [b.bar_id for b in bars]])
+        provenance = provenance.model_copy(
+            update={
+                "factor_hash": prefix_basis,
+                "price_coordinate_id": digest(
+                    [
+                        "scoped-equity-prefix-basis-v1",
+                        bundle.instrument.instrument_id,
+                        provenance.provider_adjustment_generation,
+                        bundle.timeframe,
+                        prefix_basis,
+                    ]
+                ),
+            }
+        )
+    us_halts = tuple(
+        row
+        for row in bundle.us_halts
+        if row.resume.effective_at <= request.as_of
+        and row.known_at <= (observed_by or request.as_of)
+    )
+    halt_ids = {row.evidence_id for row in us_halts}
+    empty = tuple(
+        row
+        for row in bundle.no_trade_intervals
+        if row.available_at <= request.as_of
+        and (request.end is None or row.session_date <= request.end)
+        and (request.bar_end_at is None or row.end_at <= request.bar_end_at)
+        and (observed_by is None or row.observed_at <= observed_by)
+        and set(row.halt_evidence_ids) <= halt_ids
+    )
+    last_expected = max(bars[-1].start_at, empty[-1].start_at) if empty else bars[-1].start_at
     return MarketDataBundle(
         instrument=bundle.instrument,
         timeframe=bundle.timeframe,
@@ -360,7 +409,25 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
         ),
         daily_context=context,
         raw_daily_context=raw_context,
-        expected_bar_starts=tuple(t for t in bundle.expected_bar_starts if t <= bars[-1].start_at),
+        expected_bar_starts=tuple(t for t in bundle.expected_bar_starts if t <= last_expected),
+        no_trade_intervals=empty,
+        us_official_closes=tuple(
+            row
+            for row in bundle.us_official_closes
+            if row.source_at <= request.as_of
+            and row.observed_at <= (observed_by or request.as_of)
+            and (request.end is None or row.session_date <= request.end)
+            and (request.bar_end_at is None or row.source_at <= request.bar_end_at)
+        ),
+        us_halts=us_halts,
+        native_index_boundary_points=tuple(
+            row
+            for row in bundle.native_index_boundary_points
+            if row.nominal_at <= request.as_of
+            and (observed_by is None or row.observed_at <= observed_by)
+            and (request.end is None or row.session_date <= request.end)
+            and (request.bar_end_at is None or row.source_at <= request.bar_end_at)
+        ),
     )
 
 
@@ -393,6 +460,7 @@ class AnalysisService:
                 or (
                     _provider_receipt_version(bundle) is None
                     and bundle.instrument.continuous_calendar is None
+                    and bundle.instrument.scoped_us_calendar is None
                 )
             )
         ):
@@ -414,7 +482,11 @@ class AnalysisService:
 
     def analyze_bundle(self, request: AnalysisRequest, bundle: MarketDataBundle) -> AnalysisResult:
         request = self.with_receipt_cutoff(
-            request, bundle=bundle if bundle.instrument.continuous_calendar is not None else None
+            request,
+            bundle=bundle
+            if bundle.instrument.continuous_calendar is not None
+            or bundle.instrument.scoped_us_calendar
+            else None,
         )
         return self.analyze_prepared(request, prepare_bundle(request, bundle))
 
@@ -424,7 +496,9 @@ class AnalysisService:
         return self.analyze_with_context(request, bundle).result
 
     def weekly_background(self, request: AnalysisRequest, source: MarketDataBundle):
-        request = self.with_receipt_cutoff(request)
+        request = self.with_receipt_cutoff(
+            request, bundle=source if source.instrument.scoped_us_calendar else None
+        )
         weekly_request = request.model_copy(
             update={"timeframe": "1w", "anchor": None, "anchor_at": None}
         )
@@ -434,7 +508,9 @@ class AnalysisService:
     def background(self, request: AnalysisRequest, source: MarketDataBundle):
         from elliottwaver.timeframes import BACKGROUND_TIMEFRAMES
 
-        request = self.with_receipt_cutoff(request)
+        request = self.with_receipt_cutoff(
+            request, bundle=source if source.instrument.scoped_us_calendar else None
+        )
         target = BACKGROUND_TIMEFRAMES.get(request.timeframe)
         if target is None:
             return None
@@ -456,8 +532,9 @@ class AnalysisService:
         config = self.settings
         classical = config.analysis.engine_profile == "classical_v1"
         advanced = config.analysis.engine_profile != "classic_v4"
-        request = self.with_receipt_cutoff(request)
-        live_evidence = classical and request.mode == "LIVE"
+        scoped = bundle.instrument.scoped_us_calendar is not None
+        request = self.with_receipt_cutoff(request, bundle=bundle if scoped else None)
+        live_evidence = (classical or scoped) and request.mode == "LIVE"
         proof_at = request.knowledge_cutoff if live_evidence else request.as_of
         if live_evidence and any(
             bar_available(bar, raw, True) > proof_at

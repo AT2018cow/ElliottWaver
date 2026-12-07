@@ -16,6 +16,13 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from elliottwaver.config import Settings
+from elliottwaver.data.calendar import session_date_at
+from elliottwaver.data.scoped_forecast_calendar import (
+    forecast_instrument,
+    forecast_phases,
+    forecast_session_window,
+    forecast_signal_phase,
+)
 from elliottwaver.evaluation.calibration import (
     binary_logit_affine,
     block_bootstrap_paired_improvement,
@@ -128,11 +135,26 @@ def _market_zone(decision: dict) -> ZoneInfo:
     return ZoneInfo("Asia/Shanghai" if decision.get("market") == "CN" else "America/New_York")
 
 
+def _cohort_clock(decision, start, end):
+    return forecast_session_window(
+        decision["symbol"], decision["session_scope"]["profile"], start, end
+    )
+
+
 def _intraday_times(event: dict, decision: dict) -> dict | None:
     spec = EVENT_SPECS[event["event_id"]]
     if spec.timeframe != decision.get("timeframe"):
         raise ValueError("Event timeframe does not match its decision")
     if spec.unit != "BARS":
+        if decision.get("session_scope"):
+            if not event.get("due_at") or not event.get("label_available_at"):
+                return None
+            ready = _timestamp(decision.get("decision_at") or decision["as_of"])
+            due = _timestamp(event["due_at"])
+            label = _timestamp(event["label_available_at"])
+            if not ready < due <= label:
+                raise ValueError("Scoped event timestamps do not match its complete frozen window")
+            return {"decision_at": ready, "due_at": due, "label_available_at": label}
         return {}
     if (
         event.get("horizon") != spec.horizon
@@ -149,6 +171,15 @@ def _intraday_times(event: dict, decision: dict) -> dict | None:
     due = _timestamp(event["due_at"])
     label = _timestamp(event["label_available_at"])
     bar_end = _timestamp(decision["last_bar_end_at"])
+    scope = decision.get("session_scope")
+    due_date = (
+        session_date_at(
+            forecast_instrument(decision["symbol"], scope["profile"]),
+            due - timedelta(microseconds=1),
+        )
+        if scope
+        else due.astimezone(_market_zone(decision)).date()
+    )
     if (
         len(ends) != spec.horizon
         or len(starts) != spec.horizon
@@ -157,7 +188,7 @@ def _intraday_times(event: dict, decision: dict) -> dict | None:
         or any(start >= end for start, end in zip(starts, ends, strict=True))
         or any(a > b for a, b in zip(ends, starts[1:], strict=False))
         or not ready < due == ends[-1] <= label
-        or due.astimezone(_market_zone(decision)).date().isoformat() != event["due_date"]
+        or due_date.isoformat() != event["due_date"]
     ):
         raise ValueError("Intraday event timestamps do not match its complete frozen window")
     return {"decision_at": ready, "due_at": due, "label_available_at": label}
@@ -185,10 +216,16 @@ def _split_rows(rows, windows):
                 continue
             available = row.get("label_available_at")
             if row.get("decision_at") is not None:
-                zone = _market_zone(row["decision"])
-                lower = datetime.combine(start, time.min, zone)
-                upper = datetime.combine(end + timedelta(days=1), time.min, zone)
-                if not lower <= row["decision_at"] < row["due_at"] <= available < upper:
+                if row["decision"].get("session_scope"):
+                    lower, upper = _cohort_clock(row["decision"], start, end)
+                else:
+                    zone = _market_zone(row["decision"])
+                    lower = datetime.combine(start, time.min, zone)
+                    upper = datetime.combine(end + timedelta(days=1), time.min, zone)
+                if (
+                    lower is None
+                    or not lower <= row["decision_at"] < row["due_at"] <= available < upper
+                ):
                     continue
             elif available and date.fromisoformat(str(available)[:10]) > end:
                 continue
@@ -247,18 +284,28 @@ def _metrics(probabilities: np.ndarray, y: np.ndarray) -> dict:
     }
 
 
-def _release(protocol: dict) -> dict:
-    release = dict(DEFAULT_RELEASE)
+def _release(protocol: dict, *, session_profile: str | None = None) -> dict:
+    defaults = dict(DEFAULT_RELEASE)
+    if session_profile == "cboe-vix-spot-v6":
+        # This publication profile is unique to VIX, not a cross-symbol cohort.
+        defaults["min_test_symbols"] = 1
+    release = dict(defaults)
     release.update(protocol.get("release", {}))
     if any(EVENT_SPECS[event].unit == "BARS" for event in protocol["events"]):
         for name in ("min_test_rows", "min_test_dates", "min_test_symbols"):
-            release[name] = max(release[name], DEFAULT_RELEASE[name])
+            release[name] = max(release[name], defaults[name])
     release["reliability_bins"] = [float(value) for value in release["reliability_bins"]]
     return release
 
 
 COHORT_KEYS = ("market", "asset_type", "timeframe", "feed", "adjustment")
 SCOPE_KEYS = ("markets", "asset_types", "timeframes", "feed", "adjustment")
+
+
+def _cohort_key(decision):
+    key = tuple(decision[field] for field in COHORT_KEYS)
+    scope = decision.get("session_scope")
+    return (*key, scope["profile"], scope["nominal_delay_minutes"]) if scope else key
 
 
 def _bin_supported(value: float, supported: list[dict]) -> bool:
@@ -494,21 +541,31 @@ def train(
     decisions, events = _load_rows(decisions_dir)
     cohorts = defaultdict(list)
     cohort_symbols: dict[tuple, set[str]] = defaultdict(set)
+    cohort_instruments: dict[tuple, dict[str, str]] = defaultdict(dict)
     sample_keys = {
-        (s["symbol"], s["asset_type"], s["source_timeframe"], s["snapshot_id"])
+        (s["symbol"], s["asset_type"], s["source_timeframe"], s["snapshot_id"]): s.get(
+            "session_scope"
+        )
         for s in protocol["samples"]
     }
     for decision in decisions.values():
-        if (
-            tuple(
-                decision[key] for key in ("symbol", "asset_type", "timeframe", "source_snapshot_id")
-            )
-            not in sample_keys
-        ):
+        key = tuple(
+            decision[name] for name in ("symbol", "asset_type", "timeframe", "source_snapshot_id")
+        )
+        scope = decision.get("session_scope")
+        if key not in sample_keys or scope != sample_keys[key]:
             raise ValueError("Decision is outside the frozen sample")
-        cohort = tuple(decision[key] for key in COHORT_KEYS)
+        cohort = _cohort_key(decision)
         cohorts[cohort]
         cohort_symbols[cohort].add(decision["symbol"])
+        if (
+            scope
+            and cohort_instruments[cohort].setdefault(decision["symbol"], scope["instrument_id"])
+            != scope["instrument_id"]
+        ):
+            raise ValueError(
+                "A ticker cannot mix separate instrument identities in the same cohort"
+            )
     seen_events = set()
     label_cutoff = protocol["grid"].get("outcome_as_of")
     for event in events:
@@ -540,7 +597,7 @@ def train(
             continue
         if event["event_id"] in NEW_OUTLOOK_EVENTS and event.get("slot") != outlook_slot:
             continue
-        cohorts[tuple(decision[key] for key in COHORT_KEYS)].append(
+        cohorts[_cohort_key(decision)].append(
             {
                 "event_id": event["event_id"],
                 "decision_date": date.fromisoformat(decision["decision_date"]),
@@ -567,6 +624,7 @@ def train(
             output_dir,
             symbols=sorted(cohort_symbols[key]),
             outlook_slot=outlook_slot,
+            instrument_ids=cohort_instruments[key],
         )
     summaries = {}
     for key, rows in sorted(cohorts.items()):
@@ -580,6 +638,7 @@ def train(
             output_dir / cohort_id,
             symbols=sorted(cohort_symbols[key]),
             outlook_slot=outlook_slot,
+            instrument_ids=cohort_instruments[key],
         )
     summary = {
         "schema_version": "1.2",
@@ -590,13 +649,31 @@ def train(
     return summary
 
 
-def _train_cohort(protocol, windows, manifest, cohort, rows, output_dir, *, symbols, outlook_slot):
-    release = _release(protocol)
+def _train_cohort(
+    protocol,
+    windows,
+    manifest,
+    cohort,
+    rows,
+    output_dir,
+    *,
+    symbols,
+    outlook_slot,
+    instrument_ids=None,
+):
+    profile = cohort[-2] if len(cohort) > len(SCOPE_KEYS) else None
+    release = _release(protocol, session_profile=profile)
     cadence = protocol["grid"]["cadence"]
     output_dir.mkdir(parents=True, exist_ok=True)
     feature_version = str(protocol.get("feature_version", FEATURE_VERSION))
     models = {}
     timeframe = cohort[2]
+    scope = {key: [value] for key, value in zip(SCOPE_KEYS, cohort[: len(SCOPE_KEYS)], strict=True)}
+    if profile is not None:
+        scope.update(
+            session_profile=profile, nominal_delay_minutes=cohort[-1], instrument_ids=instrument_ids
+        )
+    scope["symbols"] = list(symbols)
     for event_id in sorted(
         event for event in protocol["events"] if EVENT_SPECS[event].timeframe == timeframe
     ):
@@ -684,6 +761,22 @@ def _train_cohort(protocol, windows, manifest, cohort, rows, output_dir, *, symb
             release,
             cadence,
         )
+        if profile is not None:
+            evidence["phase_holdout"] = _phase_holdout(
+                event_id,
+                test_rows,
+                classes,
+                test_prob,
+                {"frequency": frequency_prob, "momentum": momentum_prob, "price": price_prob},
+                release,
+                cadence,
+                scope,
+            )
+            if evidence["status"] == "APPROVED":
+                evidence["status"] = "INSUFFICIENT_EVIDENCE"
+                evidence["reasons"] = [
+                    "Development score requires an independent sealed forward holdout"
+                ]
         baseline_metrics = evidence.pop("baseline_metrics")
         patterns, stages = candidate_categories(feature_version)
         models[event_id] = {
@@ -719,8 +812,6 @@ def _train_cohort(protocol, windows, manifest, cohort, rows, output_dir, *, symb
                 },
             },
         }
-    scope = {key: [value] for key, value in zip(SCOPE_KEYS, cohort, strict=True)}
-    scope["symbols"] = list(symbols)
     if any(event_id in NEW_OUTLOOK_EVENTS for event_id in models):
         scope.update(
             {
@@ -741,6 +832,7 @@ def _train_cohort(protocol, windows, manifest, cohort, rows, output_dir, *, symb
         "decisions_sha256": manifest["files"]["decisions.jsonl"],
         "events_sha256": manifest["files"]["events.parquet"],
         "models": models,
+        **({"operational_allowed": False} if profile is not None else {}),
     }
     model["model_id"] = digest(model)
     atomic_write(output_dir / "model.json", canonical_json(model) + "\n")
@@ -765,6 +857,7 @@ def _train_cohort(protocol, windows, manifest, cohort, rows, output_dir, *, symb
                 "improvement": value.get("improvement"),
                 "support_bins": value.get("support_bins"),
                 "supported_coverage": value.get("supported_coverage"),
+                **({"phase_holdout": value["phase_holdout"]} if "phase_holdout" in value else {}),
             }
             for event_id, value in models.items()
         },
@@ -840,6 +933,8 @@ def freeze(
     timeframe: str | None = None,
     feed: str | None = None,
     adjustment: str | None = None,
+    session_profile: str | None = None,
+    nominal_delay_minutes: int | None = None,
 ) -> dict:
     """Train on the development protocol and freeze its parameters."""
     protocol = _load_protocol(protocol_path)
@@ -864,26 +959,42 @@ def freeze(
         training_dir,
         outlook_slot=outlook_slot,
     )
+
+    def scope_matches(scope):
+        return (
+            (market is None or scope.get("markets") == [market])
+            and (asset_type is None or scope.get("asset_types") == [asset_type])
+            and (timeframe is None or scope.get("timeframes") == [timeframe])
+            and (feed is None or scope.get("feed") == [feed])
+            and (adjustment is None or scope.get("adjustment") == [adjustment])
+            and (
+                session_profile is None
+                or session_profile == (scope.get("session_profile") or "regular")
+            )
+            and (
+                nominal_delay_minutes is None
+                or nominal_delay_minutes == scope.get("nominal_delay_minutes")
+            )
+        )
+
     if "cohorts" in summary:
-        matches = [
+        matching_cohorts = [
             (cohort_id, cohort)
             for cohort_id, cohort in summary["cohorts"].items()
-            if (market is None or cohort["scope"]["markets"] == [market])
-            and (asset_type is None or cohort["scope"]["asset_types"] == [asset_type])
-            and (timeframe is None or cohort["scope"]["timeframes"] == [timeframe])
-            and (feed is None or cohort["scope"]["feed"] == [feed])
-            and (adjustment is None or cohort["scope"]["adjustment"] == [adjustment])
+            if scope_matches(cohort["scope"])
         ]
-        if len(matches) != 1:
+        if len(matching_cohorts) != 1:
             raise ValueError(
-                "Freeze requires explicit market/asset-type/timeframe/feed/adjustment "
-                "for a multi-cohort protocol"
+                "Select one cohort by market, asset type, timeframe, feed, adjustment, "
+                "session profile, or nominal delay"
             )
-        cohort_id = matches[0][0]
+        cohort_id = matching_cohorts[0][0]
         model_path = training_dir / cohort_id / "model.json"
     else:
         model_path = training_dir / "model.json"
     model = json.loads(model_path.read_text())
+    if not scope_matches(model["scope"]):
+        raise ValueError("Selected cohort does not match the frozen model scope")
     models = model["models"]
     if event_id is not None:
         if event_id not in models:
@@ -947,6 +1058,15 @@ def _scope_matches(decision: dict, candidate: dict) -> bool:
     symbols = set(candidate.get("symbols") or scope.get("symbols") or ())
     if symbols and decision["symbol"] not in symbols:
         return False
+    session_scope = decision.get("session_scope")
+    if scope.get("session_profile") != (session_scope or {}).get("profile"):
+        return False
+    if session_scope and (
+        scope.get("nominal_delay_minutes") != session_scope.get("nominal_delay_minutes")
+        or (scope.get("instrument_ids") or {}).get(decision["symbol"])
+        != session_scope.get("instrument_id")
+    ):
+        return False
     for decision_key, scope_key in (
         ("market", "markets"),
         ("asset_type", "asset_types"),
@@ -956,6 +1076,32 @@ def _scope_matches(decision: dict, candidate: dict) -> bool:
     ):
         allowed = scope.get(scope_key)
         if allowed and decision.get(decision_key) not in allowed:
+            return False
+    return True
+
+
+def _holdout_starts_after(candidate: dict, protocol: dict, at: datetime) -> bool:
+    start = date.fromisoformat(protocol["grid"]["start"])
+    scope = candidate.get("scope") or {}
+    samples = protocol.get("samples") or ()
+    if not scope.get("session_profile"):
+        return at.date() < start and all(not sample.get("session_scope") for sample in samples)
+    if not samples:
+        return False
+    end = date.fromisoformat(protocol["grid"]["end"])
+    for sample in samples:
+        registered = sample.get("session_scope") or {}
+        if (
+            scope["session_profile"] != registered.get("profile")
+            or scope.get("nominal_delay_minutes") != registered.get("nominal_delay_minutes")
+            or (scope.get("instrument_ids") or {}).get(sample["symbol"])
+            != registered.get("instrument_id")
+        ):
+            return False
+        first, _ = _cohort_clock(
+            {"symbol": sample["symbol"], "session_scope": registered}, start, end
+        )
+        if first is None or at >= first:
             return False
     return True
 
@@ -1014,7 +1160,7 @@ def seal(candidate_path: Path, protocol_path: Path, output: Path) -> dict:
         or candidate.get("historical_split_at")
         or not candidate.get("development_source_sha256")
         or frozen_at > sealed_at
-        or sealed_at.date() >= start
+        or not _holdout_starts_after(candidate, protocol, sealed_at)
         or date.fromisoformat(candidate["development_end"]) >= start
         or protocol.get("data_status")
         not in {"AWAITING_FORWARD_SNAPSHOT", "SEALED_FORWARD_HOLDOUT"}
@@ -1060,7 +1206,7 @@ def _forward_evidence(
     sealed_at = _as_utc(datetime.fromisoformat(record["sealed_at"]))
     if sealed_at < _as_utc(
         datetime.fromisoformat(candidate["frozen_at"])
-    ) or sealed_at.date() >= date.fromisoformat(protocol["grid"]["start"]):
+    ) or not _holdout_starts_after(candidate, protocol, sealed_at):
         raise ValueError("Holdout must be sealed after freezing and before the first decision")
     receipts = live_reports(reports)
     verified = set()
@@ -1073,6 +1219,7 @@ def _forward_evidence(
                     decision["timeframe"],
                     decision["decision_date"],
                     decision.get("last_bar_end_at"),
+                    session_scope=decision.get("session_scope"),
                 )
             )
             receipt = issued.brief if issued is not None else None
@@ -1099,6 +1246,18 @@ def _forward_evidence(
                     "Scored decision lacks a matching live report from the sealed holdout"
                 )
             event_id = row["event_id"]
+            if scope := decision.get("session_scope"):
+                market = receipt.forecast_market
+                if (
+                    market is None
+                    or scope["instrument_id"] != issued.analysis.instrument.instrument_id
+                    or scope["instrument_id"] != market.instrument_id
+                    or scope["nominal_delay_minutes"] != market.nominal_delay_minutes
+                    or decision.get("grid_phase") != market.signal_phase
+                    or _timestamp(decision["grid_slot_start_at"]) != market.signal_start_at
+                    or _timestamp(decision["grid_slot_end_at"]) != receipt.last_bar_end_at
+                ):
+                    raise ValueError("Scored session phase lacks a matching sealed signal interval")
             if (
                 event_id not in NEW_OUTLOOK_EVENTS
                 and event_id != "CLOSE_BAND_2W_V1"
@@ -1160,6 +1319,64 @@ def _index_holdout(event_id, rows, classes, probabilities, baselines, release, c
     return results
 
 
+def _phase_holdout(event_id, rows, classes, probabilities, baselines, release, cadence, scope):
+    timeframe = EVENT_SPECS[event_id].timeframe
+    phases = forecast_phases(scope["session_profile"], timeframe)
+    by_group = defaultdict(list)
+    for i, row in enumerate(rows):
+        decision = row["decision"]
+        phase = forecast_signal_phase(
+            decision["symbol"],
+            scope["session_profile"],
+            timeframe,
+            date.fromisoformat(decision["decision_date"]),
+            _timestamp(decision["grid_slot_start_at"]),
+            _timestamp(decision["grid_slot_end_at"]),
+        )
+        if phase not in phases or phase != decision.get("grid_phase"):
+            raise ValueError("Mature forecast label has no matching registered signal phase")
+        by_group[(row["symbol"], phase)].append(i)
+    local_release = {**release, "min_test_symbols": 1}
+    results = {}
+    for symbol in scope["symbols"]:
+        results[symbol] = {}
+        for phase in phases:
+            indices = by_group[(symbol, phase)]
+            selected = [rows[i] for i in indices]
+            result = {
+                "eligible": False,
+                "test_rows": len(selected),
+                "test_dates": len({row["decision_date"] for row in selected}),
+                "reasons": ["symbol/session phase holdout sample too small"],
+            }
+            if (
+                result["test_rows"] >= release["min_test_rows"]
+                and result["test_dates"] >= release["min_test_dates"]
+            ):
+                evidence = forecast_evidence(
+                    event_id,
+                    selected,
+                    classes,
+                    probabilities[indices],
+                    {name: values[indices] for name, values in baselines.items()},
+                    local_release,
+                    cadence,
+                )
+                result.update(eligible=evidence["status"] == "APPROVED")
+                for name in (
+                    "reasons",
+                    "improvement",
+                    "supported_coverage",
+                    "support_bins",
+                    "reliability",
+                    "metrics",
+                    "baseline_metrics",
+                ):
+                    result[name] = evidence[name]
+            results[symbol][phase] = result
+    return results
+
+
 def score(
     candidate_path: Path,
     holdout_dir: Path,
@@ -1205,7 +1422,7 @@ def score(
         if len(cutoff_value) == 10
         else _timestamp(cutoff_value).astimezone(cutoff_zone).date()
     )
-    if independent_after.date() >= start:
+    if not _holdout_starts_after(candidate, protocol, independent_after):
         raise ValueError("Holdout must start after the frozen candidate")
     reused_decisions = candidate["decisions_sha256"] in {
         manifest.get("decisions_sha256"),
@@ -1269,9 +1486,12 @@ def score(
         decision_time = timestamps.get("decision_at") or _as_utc(
             datetime.fromisoformat(decision["as_of"])
         )
-        if decision_time <= independent_after or (
-            timestamps and not start <= decision_time.astimezone(zone).date() <= stop
-        ):
+        if decision.get("session_scope"):
+            lower, upper = _cohort_clock(decision, start, stop)
+            within = lower is not None and lower <= decision_time < upper
+        else:
+            within = not timestamps or start <= decision_time.astimezone(zone).date() <= stop
+        if decision_time <= independent_after or not within:
             continue
         identity = (
             decision["symbol"],
@@ -1306,6 +1526,8 @@ def score(
     )
     models = {}
     for event_id, frozen in candidate["models"].items():
+        # Never report the development phase rows as holdout evidence after an outage.
+        frozen = {key: value for key, value in frozen.items() if key != "phase_holdout"}
         rows = rows_by_event.get(event_id, [])
         counts = {**frozen.get("sample_counts", {}), "test": len(rows)}
         if not rows:
@@ -1346,6 +1568,7 @@ def score(
         if (
             needs_index_holdout(candidate["feature_version"], event_id)
             and candidate["scope"].get("asset_types") == ["INDEX"]
+            and not candidate["scope"].get("session_profile")
             and metrics["status"] == "APPROVED"
         ):
             metrics["index_holdout"] = _index_holdout(
@@ -1363,6 +1586,23 @@ def score(
         if not forward and metrics["status"] == "APPROVED":
             metrics["status"] = "INSUFFICIENT_EVIDENCE"
             metrics["reasons"] = ["Retrospective study is ineligible for operational approval"]
+        if candidate["scope"].get("session_profile"):
+            phase_holdout = _phase_holdout(
+                event_id,
+                rows,
+                frozen["classes"],
+                probabilities,
+                baselines,
+                candidate["release"],
+                protocol["grid"]["cadence"],
+                candidate["scope"],
+            )
+            metrics["phase_holdout"] = phase_holdout
+            if metrics["status"] == "APPROVED" and not any(
+                row["eligible"] for phases in phase_holdout.values() for row in phases.values()
+            ):
+                metrics["status"] = "INSUFFICIENT_EVIDENCE"
+                metrics["reasons"].append("no symbol/session phase clears its holdout gates")
         models[event_id] = {
             **frozen,
             **metrics,
@@ -1403,7 +1643,10 @@ def score(
         "scope": scope,
         "splits": {
             **candidate["splits"],
-            "test": {"start": str(start), "end": str(cutoff)},
+            "test": {
+                "start": str(start),
+                "end": str(stop if scope.get("session_profile") else cutoff),
+            },
         },
         "engine_version": candidate["engine_version"],
         "config_hash": candidate["config_hash"],
@@ -1418,6 +1661,11 @@ def score(
         "holdout_source_sha256": manifest.get("source_sha256", ""),
         "data_status": data_status,
         "study_mode": study_mode,
+        **(
+            {"holdout_cutoff_at": _timestamp(cutoff_value).isoformat()}
+            if scope.get("session_profile") and len(cutoff_value) != 10
+            else {}
+        ),
         "operational_allowed": evidence is not None,
         "actual_span": {
             "test": _span(
@@ -1425,7 +1673,7 @@ def score(
             ),
             "label_available_at": max(
                 (
-                    row["label_available_at"].isoformat()
+                    row["label_available_at"].astimezone(UTC).isoformat()
                     for rows in rows_by_event.values()
                     for row in rows
                 ),
@@ -1438,7 +1686,11 @@ def score(
         model["forward_evidence"] = evidence
     if expiry := protocol.get("model_expires_at"):
         checked = _timestamp(expiry)
-        if checked.date() <= cutoff:
+        if (
+            checked <= _timestamp(cutoff_value)
+            if scope.get("session_profile") and len(cutoff_value) != 10
+            else checked.date() <= cutoff
+        ):
             raise ValueError("Model expiration must follow the complete holdout")
         model["expires_at"] = checked.isoformat()
     model["model_id"] = digest(model)
@@ -1458,6 +1710,7 @@ def score(
                 "metrics": value.get("metrics"),
                 "improvement": value.get("improvement"),
                 "supported_coverage": value.get("supported_coverage"),
+                **({"phase_holdout": value["phase_holdout"]} if "phase_holdout" in value else {}),
             }
             for event_id, value in models.items()
         },
@@ -1496,6 +1749,10 @@ def main() -> int:
         freezer.add_argument("--timeframe", type=str, default=None)
         freezer.add_argument("--feed", type=str, default=None)
         freezer.add_argument("--adjustment", type=str, default=None)
+        freezer.add_argument(
+            "--session-profile", choices=("regular", "nyse-arca-23h-v1", "cboe-vix-spot-v6")
+        )
+        freezer.add_argument("--nominal-delay-minutes", type=int)
         sealer = commands.add_parser("seal")
         sealer.add_argument("--candidate", type=Path, required=True)
         sealer.add_argument("--protocol", type=Path, required=True)
@@ -1520,6 +1777,8 @@ def main() -> int:
                 timeframe=args.timeframe,
                 feed=args.feed,
                 adjustment=args.adjustment,
+                session_profile=args.session_profile,
+                nominal_delay_minutes=args.nominal_delay_minutes,
             )
         elif args.command == "seal":
             result = seal(args.candidate, args.protocol, args.output)

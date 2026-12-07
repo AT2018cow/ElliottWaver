@@ -99,7 +99,7 @@ def test_daily_cli_runs_real_reports_with_mocked_market_data(tmp_path, monkeypat
     runner = CliRunner()
     setup = runner.invoke(app, ["init", "SPX", "--yes"])
     assert setup.exit_code == 0, setup.output
-    now = None
+    now = demo_bundle("SPX", timeframe="15m").as_of + timedelta(minutes=1)
 
     class Clock(datetime):
         @classmethod
@@ -125,7 +125,6 @@ def test_daily_cli_runs_real_reports_with_mocked_market_data(tmp_path, monkeypat
     no_history = runner.invoke(app, ["history"])
     assert no_history.exit_code == 0 and "elliottwaver brief" in no_history.stdout
 
-    now = demo_bundle("SPX", timeframe="15m").as_of + timedelta(minutes=1)
     intraday = runner.invoke(app, ["intraday"])
     assert intraday.exit_code == 0, intraday.output
     assert "60 分钟背景" in intraday.stdout and "暂无已发行日线预案" in intraday.stdout

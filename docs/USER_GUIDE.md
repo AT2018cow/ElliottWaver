@@ -1,6 +1,6 @@
 # ElliottWaver 中文使用手册
 
-本手册覆盖 ElliottWaver 1.0.1 的日常分析。单指数日用入口默认采用经典规则，支持指数简称、日周和盘中的统一阅读入口，以及短线与波段观察的跨日复核。连续交易品种可配置日内计划停市。 [升级到 1.0.1](#upgrade-to-101) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
+本手册覆盖 ElliottWaver 1.1.0 的日常分析。单指数日用入口默认采用经典规则。美股股票及 ETF 可显式选用全时段分析，本版未做正式前向验证。连续交易品种可配置日内计划停市。 [升级到 1.1.0](#upgrade-to-110) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
 ElliottWaver 从股票、指数和已配置的连续交易品种的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
 
@@ -221,6 +221,10 @@ python3 -m venv .venv
 
 ### 从已有安装升级
 
+<a id="upgrade-to-110"></a>
+
+从 1.0.1 升级到 1.1.0 时保留原有配置、缓存和报告目录。仍可按原口径使用日常命令。首次写入新格式历史库前可备份历史 SQLite。回退旧版时使用升级前的备份，不用旧版写迁移后的库。未获相应账户资格时，默认仍用常规盘。别把同一标的的常规盘与全时段报告直接对比为行情变化。 [美股全时段用法](#选择股票或-etf-的全时段行情) · [离线发布验收范围](reviews/v1.1.0-release-validation.md)
+
 <a id="upgrade-to-101"></a>
 
 从 1.0.0 升级至 1.0.1，命令、配置及报告和快照格式不变。保持原缓存与报告路径即可读回旧档，无需迁移历史库。新简报和重算使用修正后的时点和核销口径，旧报告和回执不会被回写。 [1.0.1 版本说明](../CHANGELOG.md#release-101)
@@ -243,19 +247,19 @@ python3 -m venv .venv
 
 ### 从发布 Wheel 安装
 
-从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.0.1 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
+从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.1.0 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
 
 ```bash
 python3 -m venv .venv
-sha256sum -c elliottwaver-1.0.1-py3-none-any.whl.sha256
-.venv/bin/python -m pip install './elliottwaver-1.0.1-py3-none-any.whl[cn,us]'
+sha256sum -c elliottwaver-1.1.0-py3-none-any.whl.sha256
+.venv/bin/python -m pip install './elliottwaver-1.1.0-py3-none-any.whl[cn,us]'
 .venv/bin/elliottwaver --version
 .venv/bin/elliottwaver demo --symbol 600519.SH
 ```
 
 单市场安装可选择 `[cn]` 或 `[us]`。用源码包可运行 `scripts/` 中的研究、回放和验收脚本。开发和测试用 `-e '.[dev,cn,us]'`。
 
-如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.0.1-py3-none-any.whl` 更新。
+如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.1.0-py3-none-any.whl` 更新。
 
 ### 完全免费、无需 API Key
 
@@ -418,6 +422,78 @@ data:
 Yahoo 免费源 1m 只覆盖最近约 7 天，5m/15m/30m/60m 约 60 天；15m/30m/60m 有少量缺失时需显式 `--allow-gaps`。Massive 授权源使用 `MASSIVE_API_KEY` 和 `data.us_index_feed: massive-index`。
 
 指数聚合不提供成交量，报告把 `volume_comparable` 标为 `False`，不会用 ETF 成交量替代。未配置 `us_index_feed` 时，请求 `SPX`/`NDX` 返回 `US_INDEX_FEED_UNCONFIGURED`。
+
+#### 在原生指数入口并列查看夜盘参考 ETF
+
+如果希望输入一个指数代码时同时查看独立的全时段工具，可以在 `config.local.yaml` 增加映射。默认不运行参考工具。
+
+```yaml
+data:
+  us_index_feed: yahoo-index
+  us_index_night_tools: {SPX: SPY, NDX: QQQ, DJI: DIA, RUT: IWM}
+```
+
+运行 `elliottwaver SPX` 时，SPX 呈现原生指数判断。SPY 用自己的 Alpaca SIP 全时段行情独立运行日线和当时可用的盘中分析。两者分别生成预案、归档和核销。SPY 夜盘触价不会触发或撤销 SPX 预案。即使其中一个来源失败，CLI 也会继续尝试另一方。SPX 首页只链接可核验发行回执的 SPY 全时段实时报表，其历史可以用 `elliottwaver history SPY --session exchange-23h` 查看。也可显式配置 `VIX: VIXY`，但 VIXY 是波动率期货 ETF，跟踪的不是 VIX 现货值。
+
+`elliottwaver doctor --market US` 列出五个原生序列、编制方发布时间及本地配置的取数口径。编制方窗口和供应商能否按时提供合格点位是两件事。默认的原生指数入口沿用常规盘中取数口径及各自的供应商原生日线。填报 Yahoo、Massive 或参考工具配置不代表已经实测权限。
+
+VIX 可显式用 Yahoo 的原生发布口径，独立于常规 VIX 和 VIXY。正常日纽约时间的两个发布区间为 03:15–09:25 和 09:31–16:15。`data inspect` 单列供应商在发布终点标记的价格，它们不当作下一分钟的 K 线。特殊日的 VIX 发布时间没有核实前标为未知。[Cboe VIX 方法文件](https://cdn.cboe.com/resources/indices/governance/Volatility_Index_Methodology_Cboe_Volatility_Index.pdf) · [Cboe 特殊交易时段](https://www.cboe.com/about/hours/us-options/)
+
+```bash
+elliottwaver data fetch VIX --session native --timeframe 15m
+elliottwaver analyze VIX --offline --snapshot <snapshot-id>
+elliottwaver history VIX --session native
+```
+
+这个口径从实际可见的分钟栏生成七种周期。日、周必须收齐才生成。日收盘取最后一根窗内分钟栏的收盘，不用边界点替代。Yahoo 的分钟回看很短。后续实时运行会在本地保留此前收到的分钟和完整日栏，供应商滚动窗口不再返回旧日时，这些证据仍可读取。若供应商明确把已有分钟改为空，该时槽会在新版视图中变成缺口，旧报告和旧快照不改写。冻结回放不更新实时证据库。盘中查询一次读取有界的近期分钟历史，日周从较长的已保存完整日栏取数。与常规口径不共用历史、预案、核销快照或模型审批。
+
+如果同口径历史已足够且日线预案已发行，15 分钟简报可以承接该预案。日线和盘中各有冻结的生效时刻。确认触发后的 5／20 会话从实际触发的发布日计起。盘中核销需要该 15 分钟报告以及后续同口径快照，结果单列为 `native_index_intraday_plans`。这只是 VIX 指数点位预案，不代表 VIXY 成交或持仓。当前 5 日实收样本足以验证聚合和盘中数浪，不足以验收真实日线预案或 5／20 会话的前向结果。
+
+#### 选择股票或 ETF 的全时段行情
+
+1.1.0 的全时段入口按离线证据发布。尚未验收实际账户的完整周、5／20 日成熟或交易表现，不应据此推断所有标的或行情订阅都能覆盖四个时段。
+
+有相应 Alpaca SIP 行情权限时，可显式选择 `exchange-23h` 进行取数、分析或简报。也可以在本地配置中将 `data.us_session` 设为 `exchange-23h`，让单代码入口按所选交易日历运行。新工作区默认 `auto`，没有本标的、同账户、同一行情源和时钟的四段实收与日栏核对凭证时，仍用常规盘。已有历史的工作区不会凭一条资格记录改口径，在 `auto` 下明确执行 `elliottwaver us23h adopt SPY` 后才切换。明确配置 `regular` 则仍按常规盘运行。
+
+```bash
+elliottwaver data fetch SPY --session exchange-23h --timeframe 1m
+elliottwaver analyze SPY --offline --snapshot <snapshot-id>
+elliottwaver history SPY --session exchange-23h --json
+```
+
+快照冻结其时段口径。离线读取时沿用快照；显式指定不同的时段会报错。报告和历史分别保留常规和全时段记录。夜盘按纽约时间归入下一交易日。全时段数据缺栏时，程序会说明受影响的周期；例如分钟数据足以出盘中报告，日线仍可能缺少完整会话。原生指数的可用时段由其数据系列决定。[美股 23 小时实施及核验状态](US_EQUITY_23H_IMPLEMENTATION_PLAN.md#五执行检查点)
+
+**刚启用全时段，没有日线或周线简报怎么办？** 数浪至少需要当前周期的 60 根已闭合 K 线。完整交易周可以取到日周行情，但通常还没有足够的日线或周线历史可供数浪。用 `elliottwaver data inspect SNAPSHOT_ID` 查看该快照的 `bars` 和 `unknown_gap_count`。已有证据的无价时槽不算一根 K 线，栏数达到 60 也不保证其他证据齐备。若 15 分钟数据已够，可以先看 `elliottwaver brief SPY --session exchange-23h --timeframe 15m`，此时可能没有日线预案可承接。常规盘历史可另行查看，不会拼入全时段数浪。
+
+已采用的全时段口径失去资格或行情暂不可用时，不会静默回退。`elliottwaver us23h status SPY` 查看本地资格。`elliottwaver us23h withdraw SPY --reason "说明"` 暂停新的全时段实时发行，原预案按冻结条款保留，历史和核销继续可用。重新启用需要撤回后的新封存和实际证据。需要阅读另一口径时显式用 `--session regular` 或 `--session exchange-23h` 查询对应历史。[资格登记及撤回](protocols/us23h-forward.md#资格登记与撤回)
+
+需要核对正式收盘或停复牌时，可按需使用下面两个取证命令。日常运行仍只需输入代码。
+
+```bash
+elliottwaver data fetch-us-close SPY 2026-12-07
+elliottwaver data capture-us-status SPY --feed delayed_sip --seconds 60
+elliottwaver data capture-us-book SPY --samples 3 --every-seconds 2
+```
+
+`fetch-us-close` 从上市市场的 SIP 成交消息查常规时段正式收盘及明确更正，默认查询收盘后的前两分钟，并遵守账户的访问缓冲。查较晚更正时用 `--start-at`、`--end-at` 指定带时区的窄窗，单次不超过 15 分钟。可核实的结果随之后取得的全时段快照保存，简报将它列为**正式收盘原始价**，与数浪使用的全时段分析价分开。缺少或冲突的正式价不会用盘后最后一笔替代。
+
+`capture-us-status` 只读、限时接收指定标的的状态消息。本地缓存保留实际收到的停牌、报价恢复和成交恢复。实时 `sip` 与延迟 `delayed_sip` 的权限独立，订阅成功但零消息不能证明期间正常开市。能配对并覆盖整个已冻结时槽的明确全市场停牌可用于核销，不会补造一根 K 线，也不会移动已经发行的窗口。`elliottwaver data inspect SNAPSHOT_ID` 可查看快照保存的正式收盘和停复牌证据。
+
+`capture-us-book` 是影子研究的可选只读采集命令，不会发单。它只请求 SIP，逐次保存 HTTP 原文和请求／实收时间，默认写入 `<缓存目录>/us-sip-book.sqlite3`，可用 `--ledger` 改路径。输出中的 `HTTP_403`、过期报价或无可证明的来源不能作为可成交报价。测试采集不会启动计划任务，也不计入尚未封存的前向研究。 [美股影子执行与证据用法](protocols/README.md#美股-23-小时影子执行)
+
+核验安装包和真实交易周时，先用 `us23h seal` 登记候选、账户口径及应有网格，用 `us23h clock` 在封存的维护或周末窗口取证，再用 `us23h audit` 对账。完整日周、漏发、5／20 日未成熟和缺少盘口分开报告。这些命令不会启动后台任务。`qualify` 是独立的资格登记步骤。 [全时段前向验收](protocols/us23h-forward.md)
+
+全时段股票和 ETF 的日线简报可在数据及数浪证据齐备时给出单标的预案。日线触发以完整全时段日收盘为准，不借用常规正式收盘或相关指数点位。盘中只承接当时已经可读、同一标的和复权口径的日线发行，且只检查尚未开场的栏。盘中按发行时冻结的触价、收盘确认或突破回踩规则判定。确认触发后，短线和波段默认分别以触发交易日为第 1 个交易日计满 5 日和 20 日，并继续跟踪失效、阶段退出、目标及到期。后续行情有缺口时保留已确认的触发，并标记后续证据待核，不能假定先触及哪个价位。日线简报可以引用已有的盘中见证，但不会用日线反推盘中事件的顺序。
+
+核对盘中结果时，使用已归档的 15 分钟简报及后续同口径快照，快照需保留原父预案及已消费的盘中价格证据所需的行情范围。
+
+```bash
+elliottwaver settle <15分钟简报的brief.json> --snapshot <后续同口径15m快照ID> --json
+```
+
+结果见 `equity_intraday_plans`。同一栏同时跨过互斥条件时会保留先后歧义。这些是预案行情结果，不是券商委托或成交回执。真实前向覆盖及仍在实施的环节见[验收记录](US_EQUITY_23H_IMPLEMENTATION_PLAN.md#五执行检查点)。
+
+全时段取数和快照检查分别显示未知缺口、已证零成交，以及有逐笔成交但不产生合格分钟价格的时槽。已证无价格的时槽不补造 K 线，需要特定收盘价的条件仍按缺证处理。[Alpaca 分钟价规则](https://docs.alpaca.markets/us/docs/market-data-faq#how-are-bars-aggregated)
 
 ### 4.3 沪深京指数
 
@@ -634,6 +710,10 @@ LIVE 历史只从上一简报实际可读后判断触达。缺发行回执或现
 
 配置中的 `market_context`、`event_context` 和 `intraday_tracking` 可独立开启或关闭。背景与事件只用于展示。盘中触发结果以指数点位及原始 K 线留证。
 
+**美股全时段简报。** 分时段跳空分别对照上一全时段收盘和上市地常规正式收盘。正式价保留原始见证，与全时段分析价比较时要求价格转换有可核对的原始及复权行情。首栏证据不齐时不以较晚价格冒充开盘。相对量按同一交易阶段、槽序和时长比较。提前收盘日 13:00 的盘后第一槽，比较正常日 16:00 的盘后第一槽，不比较正常日 13:00 的常规栏。已成交、缺量和未实收分别影响结果与样本覆盖。指数没有原生量时不能把工具或成分代理量写成指数原生量。
+
+全时段股票、ETF 与原生扩展时段指数的可选背景文件使用 `version: "1.1"`。`subject_role` 取 `STOCK`、`ETF` 或 `INDEX`，`session_profile` 必须等于快照中的 `provenance.session_profile`。股票只引用自身财报，不设成分权重。ETF 读取整份当时已知的持仓，指数读取整份当时已知的成分。两者使用上文的 `wave_rosters` 和 `wave_bars`，不把旧 `membership`、`closes` 当成完整名单。21:00 后的事件按下一交易日归属。确认过的停复牌另列原始状态的发生和实收时刻。背景 JSON 的版本与摘要保留在本地，冻结复跑时可把 `context_files` 指向当时归档的那份文件。
+
 ### 4.6.3 单指数 ETF 回放与影子研究
 
 使用 `scripts/evaluate_briefs.py` 的单指数执行协议，将已发行日线预案或已存档的盘中触发关联至一只 ETF。指数条件用于判断何时启动及退出，ETF 自身的原始价格用于成交、止损、目标及资金约束。默认只模拟现金账户做多，并从触发可见后的下一次合格 ETF 开盘撮合。短线和波段共享现金和风险额度，优先级随协议冻结。ETF 的持有会话从首笔买入开始计数。开盘报价超过工具追价上限时取消该入场，指数提前退出及研究截止仍各有时间约束。
@@ -698,7 +778,9 @@ OUTCOME_SNAPSHOT_ID='替换为新下载行情的完整snapshot_id'
   --brief-report "$BRIEF_DIR" --json
 ```
 
-`BRIEF_DIR` 指含 `manifest.json` 的简报目录。模型默认按该简报的行情截止时间核查，可用带时区的 `--at` 复核撤回前后的状态。缺少当前源码对应的测试回执时，矩阵显示 `UNVERIFIED`。
+`BRIEF_DIR` 指含 `manifest.json` 的简报目录。模型默认按该简报的行情截止时间核查，全时段实时简报按冻结的发行时点核查。可用带时区的 `--at` 复核撤回前后的状态。全时段研究行另列 `session_profile`、`phase_holdout`，有匹配简报时列出 `signal_phase`。缺少当前源码对应的测试回执时，矩阵显示 `UNVERIFIED`。
+
+全时段验收可另传 `--us23h-seal` 和 `--us23h-audit`。输出中的 `us23h` 分开显示定向离线签收、阶段行情实收、发行、日周、维护／周末时钟、两档成熟、原生指数及模型状态。对指数的独立工具有行情，并不改变原生点位的支持范围。 [封存和审计命令](protocols/us23h-forward.md)
 
 新实时简报保存 `issuance.json`，记录报告可读时刻并绑定清单。日线、周线和盘中推演均以尚未开始的完整观察期为准。跨过首期开盘时，CLI 用新的发行时点重算。历史归档仍可查询和结算，正式前向评分要求可校验的实时发行回执。
 
@@ -755,6 +837,8 @@ PROTOCOL=docs/protocols/roadmap-repair-2026-heldout-smoke.json
 - 支持档覆盖率至少 0.5。
 
 训练结束后先看各事件的 `status` 和 `reasons`。仓库当前没有批准的真实行情模型，日常摘要保持未校准。合格的模型由维护者通过 `elliottwaver.forecast.ModelRegistry.register` 登记到缓存的 `models/` 子目录，须包含至少一个 `APPROVED` 事件，批准日须晚于留出期最后一天。训练目录中的模型文件应保留原路径，供注册表读取。
+
+美股全时段用独立候选和登记。批准时间须晚于协议的精确留出截止。简报按信号栏所属阶段选择已验证范围，例如 04:00 结束的夜盘栏即使到盘前才可用，也不借用盘前审批。只有同一标的、行情源、周期和阶段都匹配，并且总体与本阶段支持档都覆盖模型输出时才显示数值。否则继续保留数浪、观察与失效条件，概率留空。 [全时段研究协议](protocols/README.md#美股全时段与原生指数评估网格)
 
 - `brief` 在默认缓存的 `models/` 中按决策时间查找兼容的已批准模型，并按事件和候选位置批量选择。不同事件可以由不同模型提供，同一事件的主选和备选也可分别注册；旧事件仍可回退到旧模型。可用 `--model-registry DIR` 指定其他注册表。显式 `brief --model /path/to/model.json` 会在加载成功后将摘要标记为回顾性重算。三分类事件中任一分量落入未获支持的档位，整个事件显示 `UNSUPPORTED_BIN`。
 - 短期事件的历史评分使用 `data_status: HISTORICAL_HOLDOUT`，输出 `study_mode: RETROSPECTIVE` 和 `operational_allowed: false`。训练的 `freeze` 记录实际完成时刻，`--frozen-at` 可指定模拟的历史切分时刻。旧版候选仍可做历史评分。 [短期事件的实验和验证命令](protocols/README.md#短期事件的历史与前向评分)
@@ -831,6 +915,22 @@ PROTOCOL=docs/protocols/roadmap-repair-2026-heldout-smoke.json
 `--cases` 可提供 case 清单，用于按 case 的 `split` 分组和统计 `missing_cases`；`score` 顶层输出 `by_split`、`abstain`、`empty_selection`、`cases_without_valid` 和 `cases_with_extra_annotations`。`directions` 单独报告标注者涨跌方向的一致率和 Cohen κ。
 
 每个模板的识别模型估计独立标注者认可该浪型的概率。只有通过双人标注门槛和留出校准的 `APPROVED` 模板才会出现在 `predict` 输出中。当前真实标签模型尚未获批，收盘摘要中的价格事件概率另按 4.8 节评估。
+
+美股全时段的独立读图用 `scripts/wave_theory_blind.py` 导出。登记网格后，开发样本用 `export --development-slot "$SLOT"`，正式盲留出用 `seal` 后的 `export --seal`。只把 `review/` 交给判读人。返回标注 JSON 后合并私有档案，不能把同一物理市场区间放入不同切分。 [全时段理论研究与证据格式](protocols/README.md#美股全时段理论回放与匿名盲标)
+
+```bash
+.venv/bin/python scripts/wave_theory_blind.py import \
+  --review "$PACKET_A" "$REVIEW_A_JSON" --review "$PACKET_B" "$REVIEW_B_JSON" \
+  --out reports/scoped-annotations
+.venv/bin/python scripts/label_wave_cases.py score \
+  --cases reports/scoped-annotations/cases.json --labels reports/scoped-annotations/labels.json \
+  --output reports/scoped-agreement.json
+.venv/bin/python scripts/train_label_models.py \
+  --cases reports/scoped-annotations/cases.json --labels reports/scoped-annotations/labels.json \
+  --output-dir reports/scoped-recognition
+```
+
+识别训练的 `summary.json` 按队列给出 `model_path`。预测时选择同一标的、时段及来源的模型。对照输出中的汇总一致率只用于描述，是否支持某个模板要读对应队列的样本和门槛，证据不足不显示概率。
 
 ## 5. 找到并查看报告
 
@@ -1137,6 +1237,8 @@ SNAPSHOT_ID='替换为刚才返回的完整snapshot_id'
 ```
 
 回放在每个选中时点，仅向同一个分析引擎提供当时已可用的 K 线前缀。至少需要 60 根历史 K 线。`--step 5` 表示每隔 5 根符合日期条件的主周期 K 线计算一次，周线和分钟线也按主周期根数计数。回放默认严格检查缺口。原生周线快照未附 K 线时间格时，从快照声明的交易会话推断预期交易周。复现使用 `--allow-gaps` 的分析时，给 `replay` 也传 `--allow-gaps`，并使用与分析相同的搜索配置和主周期快照。
+
+美股全时段和原生 VIX 分钟回放中，步长从有足够前缀起按**应有时槽**计。缺栏和经证明无成交的槽保留原位置，既不产出价格判断，也不会把下一根有价栏移来补数。manifest 的 `scoped_slot_audit` 列出应选、实得、已核无价、缺栏及前缀不足的数量。即使所选时槽全缺也保留空结果和分母。未保存名义延时的旧快照只按其存档时槽审计，不外推分母。这个回放仍是冻结数据回放，不是历史实收认证。
 
 输出两个文件：
 

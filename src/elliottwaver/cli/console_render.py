@@ -54,6 +54,8 @@ from elliottwaver.visualization.brief_text import (
     summary_cards,
     target_range_text,
     timeframe_text,
+    us_core_close_text,
+    us_scoped_phase_text,
     zigzag_ambiguity_lines,
     zigzag_c_evidence_line,
 )
@@ -75,7 +77,9 @@ def render_result(result: AnalysisResult) -> None:
         markup=False,
     )
     console.print(
-        f"{mode_text(result.mode)} · {feed_text(result.feed)} · {adjustment_text(result.adjustment)}",
+        f"{mode_text(result.mode)} · {feed_text(result.feed)} · {adjustment_text(result.adjustment)}"
+        + (" · 美股 23 小时" if result.instrument.us_equity_calendar else "")
+        + (" · 原生 VIX 发布时段" if result.instrument.us_native_index_calendar else ""),
         markup=False,
     )
     ambiguity = {"LOW": "较小", "MEDIUM": "中等", "HIGH": "较大"}[result.ambiguity]
@@ -173,7 +177,9 @@ def _summary_lines(
     budget_note: str | None = None,
 ) -> Iterator[str]:
     intraday = brief.index_context.intraday if brief.index_context else None
-    if automatic and is_index and brief.timeframe == "15m":
+    if close := us_core_close_text(brief):
+        yield close
+    if automatic and (is_index or brief.us_equity_calendar) and brief.timeframe == "15m":
         yield from intraday_update(brief)
         return
     if brief.index_decision:
@@ -267,13 +273,16 @@ def _summary_lines(
         for track in intraday.tracks:
             yield intraday_track_text(track)
         if all(track.status == "NO_DAILY_PLAN" for track in intraday.tracks):
+            subject = "同标的" if brief.us_equity_calendar else "同指数"
             if brief.mode == "LIVE" and not automatic:
                 command = f"elliottwaver brief {brief.symbol}"
+                if brief.us_native_index_calendar:
+                    command += " --session native"
                 if config is not None:
                     command += f" --config {quote(str(config))}"
-                yield f"先运行 {command} 查看同指数的收盘判断和预案状态。"
+                yield f"先运行 {command} 查看{subject}的收盘判断和预案状态。"
             elif brief.mode != "LIVE":
-                yield "盘中回放需有当时已经发行的同指数日线回放预案。"
+                yield f"盘中回放需有当时已经发行的{subject}日线回放预案。"
     elif brief.timeframe == "15m":
         background_bias = brief.cross_timeframe.background_bias if brief.cross_timeframe else None
         background = (
@@ -325,6 +334,8 @@ def render_brief_summary(
     console.print(
         f"{mode_text(brief.mode)} · {brief_feed_text(brief)} · {price_label}", markup=False
     )
+    if phase := us_scoped_phase_text(brief):
+        console.print(phase, markup=False)
     if brief.retrospective:
         console.print("模型结果为回顾性重算。", style="yellow")
     for line in _summary_lines(
@@ -351,6 +362,8 @@ def render_brief(
         f"{mode_text(brief.mode)} · {brief_feed_text(brief)} · {adjustment_text(brief.adjustment)}",
         markup=False,
     )
+    if phase := us_scoped_phase_text(brief):
+        console.print(phase, markup=False)
     if brief.evidence_as_of is not None:
         console.print(f"实时证据截止 {brief.evidence_as_of.isoformat()}", markup=False)
     if intraday:
@@ -370,6 +383,8 @@ def render_brief(
                 markup=False,
             )
     console.print(f"分析价格 {price_text(brief.latest_price)}", markup=False)
+    if close := us_core_close_text(brief):
+        console.print(close, markup=False)
     console.print()
     for line in decision_reading(brief):
         console.print(line, markup=False)

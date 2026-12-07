@@ -258,7 +258,9 @@ def test_etf_evidence_recomputes_frozen_witness_from_prices(tmp_path, daily):  #
         )
 
     for live in (False, True):
-        assert check(track, live) is True
+        preserved = check(track, live)
+        assert preserved.snapshot_id == child.snapshot_id
+        assert preserved.raw_bars[5] == child.raw_bars[5]
         with pytest.raises(InputError, match="frozen method"):
             check(rebind(candidate.bar_id), live)
         with pytest.raises(InputError, match="preserved bar"):

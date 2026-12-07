@@ -19,6 +19,7 @@ from elliottwaver.label_models import (
     aligned_review_pairs,
     load_label_model,
     predict_label_probabilities,
+    recognition_scope,
     validate_label_identities,
 )
 from elliottwaver.schemas.market import asset_type_for
@@ -796,8 +797,22 @@ def score_labels(labels_path: Path, output_path: Path, cases_path: Path | None =
             }
         )
     case_splits = _case_ids(cases_path) if cases_path is not None else {}
+    scoped_cases = {}
+    if cases_path is not None:
+        payload = json.loads(cases_path.read_text())
+        defined = payload.get("cases", payload) if isinstance(payload, dict) else payload
+        scoped_cases = {
+            str(case["case_id"]): recognition_scope(case)
+            for case in defined
+            if case.get("session_scope") is not None
+        }
     if case_splits:
         for row in normalized:
+            if scoped_cases and (
+                row["case_id"] not in scoped_cases
+                or row["split"] not in {"ALL", case_splits.get(row["case_id"])}
+            ):
+                raise ValueError("scoped agreement requires an exact registered case and split")
             if row["split"] == "ALL" and row["case_id"] in case_splits:
                 row["split"] = case_splits[row["case_id"]]
     patterns = sorted(
@@ -841,6 +856,21 @@ def score_labels(labels_path: Path, output_path: Path, cases_path: Path | None =
         "patterns": all_result["patterns"],
         "by_split": by_split,
     }
+    if scoped_cases:
+        by_scope = defaultdict(list)
+        definitions = {digest(scope): scope for scope in scoped_cases.values()}
+        for row in normalized:
+            by_scope[digest(scoped_cases[row["case_id"]])].append(row)
+        output.update(
+            pooled_status="DESCRIPTIVE_ONLY",
+            by_scope=[
+                {
+                    "scope": scope,
+                    **_score_split(by_scope[key], patterns, protocol_version),
+                }
+                for key, scope in sorted(definitions.items())
+            ],
+        )
     atomic_write(output_path, canonical_json(output) + "\n")
     return output
 

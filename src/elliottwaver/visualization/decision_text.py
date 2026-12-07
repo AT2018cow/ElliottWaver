@@ -197,9 +197,10 @@ def decision_reading(brief: Brief) -> tuple[str, ...]:
             due = track.observation.due_session
             deadline = market_time_text(plan.activation_deadline, brief)
             conditions = "、".join(condition_price_text(c) for c in plan.invalidations)
+            chase_label = "追价上限" if plan.equity else "指数追价上限"
             lines.append(
                 f"{title} · {question} · {plan.decision_session} 冻结预案{state} · {condition_price_text(plan.trigger)} · "
-                f"指数追价上限 {price_text(plan.max_entry_index_price)} · "
+                f"{chase_label} {price_text(plan.max_entry_index_price)} · "
                 f"失效条件 {conditions} · 最迟触发 {deadline}"
                 + (f" · 持有到期 {due}" if due else f" · 激活日起 {plan.holding_sessions} 个交易日")
                 + (f" · {reason}" if track.observation.quality != "OK" else "")

@@ -14,8 +14,14 @@ from typing import Annotated, Literal
 import yaml
 from pydantic import AwareDatetime, Field, model_validator
 
-from elliottwaver.budget_reading import BudgetReference, budget_cache_path, read_budget_reference
+from elliottwaver.budget_reading import (
+    BudgetReference,
+    BudgetSessionScope,
+    budget_cache_path,
+    read_budget_reference,
+)
 from elliottwaver.config import CLASSICAL_STRATIFIED_ID
+from elliottwaver.evaluation.theory_grid import TheorySessionScope
 from elliottwaver.schemas.market import AnalysisRequest, Contract
 from elliottwaver.timeframes import Timeframe
 from elliottwaver.util import atomic_write, canonical_json, digest, package_source_digest
@@ -33,6 +39,7 @@ class Source(Contract):
     feed: str
     adjustment: str
     timeframe: Timeframe
+    session_scope: TheorySessionScope | None = Field(None, exclude_if=lambda value: value is None)
 
 
 class Cell(Contract):
@@ -44,6 +51,7 @@ class Cell(Contract):
     request: AnalysisRequest
     signal_bar_id: str | None = None
     prepared_start: AwareDatetime | None = None
+    signal_phase: str | None = Field(None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def registered_request(self):
@@ -61,6 +69,14 @@ class Cell(Contract):
             raise ValueError("no certified point-in-time replay in this manifest")
         if self.signal_bar_id is not None and self.request.bar_end_at is None:
             raise ValueError("a registered signal bar requires an exact interval end")
+        if self.source.session_scope is not None and not (
+            self.signal_phase and self.signal_bar_id and self.prepared_start
+        ):
+            raise ValueError(
+                "a scoped comparison requires a registered phase and exact signal interval"
+            )
+        if self.signal_phase is not None and self.source.session_scope is None:
+            raise ValueError("a signal phase requires a registered session scope")
         return self
 
 
@@ -410,6 +426,16 @@ def _cache_budget_reference(root: Path, run_id: str, case: Cell, rows: dict, sum
         return
     baseline = rows["baseline"][0]
     delta = pair["decision_delta"]
+    scope = case.source.session_scope
+    binding = (
+        BudgetSessionScope(
+            profile=scope.profile,
+            instrument_id=scope.instrument_id,
+            nominal_delay_minutes=scope.nominal_delay_minutes,
+        )
+        if scope
+        else None
+    )
     reference = BudgetReference(
         run_id=run_id,
         case_id=case.id,
@@ -439,14 +465,17 @@ def _cache_budget_reference(root: Path, run_id: str, case: Cell, rows: dict, sum
         ),
         unexamined_ranks=tuple(delta["unexamined_ranks"]),
         finding=delta["finding"],
+        session_scope=binding,
     )
     series = (reference.symbol, reference.feed, reference.adjustment)
     paths = []
     if reference.mode == "FROZEN_DATA_REPLAY":
-        paths.append(budget_cache_path(root, *series))
+        paths.append(budget_cache_path(root, *series, session_scope=binding))
     if reference.entrypoint == "brief" and reference.baseline_identity:
         paths.append(
-            budget_cache_path(root, *series, baseline_identity=reference.baseline_identity)
+            budget_cache_path(
+                root, *series, baseline_identity=reference.baseline_identity, session_scope=binding
+            )
         )
     for path in paths:
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from elliottwaver.brief import BriefRun
 from elliottwaver.config import Settings
+from elliottwaver.context_rosters import context_dataset_matches
 from elliottwaver.data.periods import available_pairs, background_bundle, bar_available
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
@@ -18,6 +19,7 @@ from elliottwaver.index_guidance import transition_plan_digest
 from elliottwaver.index_intraday import ParentIssuance, build_intraday_tracking
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_context import IndexContextDataset
+from elliottwaver.schemas.index_plan import PublishedEquityLifecycle
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
 from elliottwaver.util import atomic_write, digest
 from elliottwaver.visualization.brief_formatter import read_issuance
@@ -37,6 +39,7 @@ class ResolvedIndexContext:
     dataset_status: str | None = None
     parent: Brief | None = None
     origins: tuple[tuple[str, ParentIssuance], ...] = ()
+    prior_lifecycles: tuple[tuple[str, PublishedEquityLifecycle], ...] = ()
 
     @property
     def identity(self) -> str:
@@ -52,6 +55,16 @@ class ResolvedIndexContext:
                 self.dataset_status,
                 self.parent.brief_digest if self.parent else None,
                 [(key, origin.digest, origin.visible_at) for key, origin in self.origins],
+                *(
+                    [
+                        [
+                            (key, prior.report_digest, prior.readable_at)
+                            for key, prior in self.prior_lifecycles
+                        ]
+                    ]
+                    if self.prior_lifecycles
+                    else []
+                ),
             ]
         )
 
@@ -69,6 +82,13 @@ def _parents(
         limit=100,
         retrospective=brief.retrospective,
         visible_by=brief.as_of,
+        session=(
+            "native"
+            if brief.us_native_index_calendar
+            else "exchange-23h"
+            if brief.us_equity_calendar
+            else "regular"
+        ),
     ):
         try:
             parent = history.load(row)
@@ -145,7 +165,10 @@ def resolve_index_context(
     brief = run.brief
     if (
         not policy.enabled
-        or run.prepared.instrument.asset_type != "INDEX"
+        or (
+            run.prepared.instrument.asset_type != "INDEX"
+            and run.prepared.instrument.us_equity_calendar is None
+        )
         or brief.timeframe not in {"1d", "15m"}
         or not (
             policy.market_context
@@ -176,8 +199,23 @@ def resolve_index_context(
                 ref = store.load(reference_snapshot)
                 reference_symbol = reference_symbol or ref.instrument.canonical_symbol
             elif request.mode == "LIVE":
+                ref_instrument = route_symbol(reference_symbol)
+                match_equity_hours = (
+                    run.prepared.instrument.us_equity_calendar
+                    and ref_instrument.asset_type == "EQUITY"
+                    and ref_instrument.market == "US"
+                )
                 ref = fetch_bundle(
-                    AnalysisRequest(symbol=reference_symbol, as_of=request.as_of, timeframe="1d"),
+                    AnalysisRequest(
+                        symbol=reference_symbol,
+                        as_of=request.as_of,
+                        timeframe="1d",
+                        session="exchange-23h"
+                        if match_equity_hours
+                        else "regular"
+                        if run.prepared.instrument.scoped_us_calendar
+                        else None,
+                    ),
                     settings,
                 )
                 completed_at = datetime.now(UTC)
@@ -214,19 +252,40 @@ def resolve_index_context(
             data = path.read_bytes()
             dataset_hash = sha256(data).hexdigest()
             parsed = IndexContextDataset.model_validate_json(data)
-            if parsed.symbol == brief.symbol:
+            if context_dataset_matches(parsed, run.prepared):
                 atomic_write(store.root / "index-context" / f"{dataset_hash}.json", data)
                 dataset = parsed
                 dataset_status = "AVAILABLE"
             else:
-                dataset_status = "WRONG_INDEX"
+                dataset_status = (
+                    "WRONG_INDEX" if parsed.symbol != brief.symbol else "DATASET_SCOPE_MISMATCH"
+                )
         except (OSError, ValueError):
             dataset_status = "INPUT_UNAVAILABLE"
     parent, origins = (None, ())
     hourly = None
+    prior_lifecycles = []
     if brief.timeframe == "15m" and (policy.event_context or policy.intraday_tracking):
         parent, origins = _parents(brief, history, store)
     if brief.timeframe == "15m" and policy.intraday_tracking:
+        if (
+            (brief.us_equity_calendar or brief.us_native_index_calendar)
+            and parent
+            and parent.index_guidance
+        ):
+            for track in parent.index_guidance.tracks:
+                if (
+                    track.plan
+                    and (
+                        witness := history.latest_equity_lifecycle(
+                            track.plan,
+                            retrospective=brief.retrospective,
+                            visible_by=brief.evidence_as_of or brief.as_of,
+                        )
+                    )
+                    is not None
+                ):
+                    prior_lifecycles.append((digest(track.plan), witness))
         try:
             hourly = background_bundle(run.prepared, "60m", as_of=brief.as_of)
             store.save(hourly)
@@ -244,6 +303,7 @@ def resolve_index_context(
         dataset_status=dataset_status,
         parent=parent,
         origins=origins,
+        prior_lifecycles=tuple(prior_lifecycles),
     )
 
 
@@ -279,6 +339,7 @@ def attach_index_context(
         dataset=resolved.dataset,
         dataset_sha256=resolved.dataset_sha256,
         dataset_status=resolved.dataset_status,
+        buffer_minutes=settings.data.delayed_access_buffer_minutes,
     )
     if policy.market_context and resolved.dataset is not None:
         wave_constituents = describe_wave_constituents(
@@ -298,6 +359,7 @@ def attach_index_context(
             dict(resolved.origins),
             policy,
             hourly=resolved.hourly,
+            prior_lifecycles=dict(resolved.prior_lifecycles),
         )
         context = context.model_copy(update={"intraday": intraday})
     brief = brief.model_copy(update={"schema_version": "1.4", "index_context": context})

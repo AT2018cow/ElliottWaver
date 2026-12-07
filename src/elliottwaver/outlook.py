@@ -46,7 +46,12 @@ def _intraday_periods(
         auction_sparse = uses_sparse_sina_auction(
             prepared.instrument, timeframe, prepared.provenance.feed
         )
+        next_unknown = min(
+            (d for d in calendar.unverified_sessions if d >= market_asof), default=date.max
+        )
         for session in calendar.sessions:
+            if session.date >= next_unknown:
+                break
             for opened, closed in intraday_windows(
                 session, duration, auction_sparse=auction_sparse
             ):
@@ -92,8 +97,15 @@ def _schedule(
         except Exception as exc:  # calendar coverage can end before the requested window
             last_error = exc
             continue
+        next_unknown = min(
+            (d for d in calendar.unverified_sessions if d > market_asof), default=date.max
+        )
         if timeframe == "1d":
-            future = (session for session in calendar.sessions if session.date > market_asof)
+            future = (
+                session
+                for session in calendar.sessions
+                if market_asof < session.date < next_unknown
+            )
             selected = [
                 (slot, session)
                 for slot, session in enumerate(future, 1)
@@ -114,6 +126,10 @@ def _schedule(
             for session in calendar.sessions:
                 if session.date <= market_asof:
                     continue
+                if week_key(session.date, prepared.instrument.week_start) >= week_key(
+                    next_unknown, prepared.instrument.week_start
+                ):
+                    break
                 week = week_key(session.date, prepared.instrument.week_start)
                 if week == current_week:
                     continue

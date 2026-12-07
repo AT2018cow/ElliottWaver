@@ -4,12 +4,14 @@ import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from elliottwaver.data.us_index_calendar import VIX_PUBLICATION_PROFILE
+from elliottwaver.data.us_index_series import US_INDEX_SERIES
 from elliottwaver.errors import InputError
-from elliottwaver.schemas.market import Instrument, asset_type_for
+from elliottwaver.schemas.market import Instrument, USSessionMode, asset_type_for
 from elliottwaver.util import digest
 
 if TYPE_CHECKING:
-    from elliottwaver.config import ContinuousInstrumentConfig
+    from elliottwaver.config import ContinuousInstrumentConfig, DataConfig
 
 
 def configured_instrument(
@@ -48,6 +50,44 @@ def configured_instrument(
 
 def continuous_feed(adapter: str, instrument: Instrument) -> str:
     return f"{adapter}-{instrument.instrument_id.split(':', 1)[1]}"
+
+
+def with_us_session(
+    instrument: Instrument,
+    settings: "DataConfig",
+    mode: USSessionMode | None = None,
+    feed: str | None = None,
+) -> Instrument:
+    """Resolve a requested source policy without inferring entitlement from the clock."""
+    effective = mode or settings.us_session
+    if effective == "native" and instrument.market == "US" and instrument.canonical_symbol == "VIX":
+        if settings.us_index_feed != "yahoo-index" or feed is not None:
+            raise InputError("NATIVE_INDEX_FEED_UNAVAILABLE: VIX 原生扩展时段需要 yahoo-index")
+        return instrument.model_copy(update={"us_native_index_calendar": VIX_PUBLICATION_PROFILE})
+    if mode == "native":
+        raise InputError("NATIVE_INDEX_UNSUPPORTED: 当前仅 VIX 有独立原生发布时段")
+    if instrument.market != "US" or instrument.asset_type != "EQUITY":
+        if mode == "exchange-23h":
+            raise InputError("US_23H_UNSUPPORTED: 仅股票及 ETF 可使用此交易所行情口径")
+        return instrument
+    if effective != "exchange-23h":
+        return instrument
+    if settings.us_equity_feed != "alpaca" or (feed or settings.us_feed) != "sip":
+        raise InputError("US_23H_FEED_UNAVAILABLE: 全时段美股取数需要 Alpaca SIP")
+    return instrument.model_copy(update={"us_equity_calendar": "nyse-arca-23h-v1"})
+
+
+def validate_snapshot_session(instrument: Instrument, mode: USSessionMode | None) -> None:
+    if mode is None or mode == "auto":
+        return
+    if mode != instrument_us_session(instrument):
+        raise InputError("SNAPSHOT_SESSION_MISMATCH: 显式时段口径与冻结快照不一致")
+
+
+def instrument_us_session(instrument: Instrument) -> USSessionMode:
+    if instrument.us_native_index_calendar:
+        return "native"
+    return "exchange-23h" if instrument.us_equity_calendar else "regular"
 
 
 def route_symbol(symbol: str) -> Instrument:
@@ -94,18 +134,12 @@ def route_symbol(symbol: str) -> Instrument:
     aliases = {"BRK-B": "BRK.B", "BRK-A": "BRK.A", "BF-B": "BF.B", "BF-A": "BF.A"}
     canonical = aliases.get(text, text)
     asset_type = asset_type_for("US", canonical)
-    yahoo_index = {
-        "SPX": "^GSPC",
-        "NDX": "^NDX",
-        "DJI": "^DJI",
-        "RUT": "^RUT",
-        "VIX": "^VIX",
-    }
+    series = US_INDEX_SERIES.get(canonical)
     return Instrument(
         instrument_id=f"US_INDEX:{canonical}" if asset_type == "INDEX" else f"US:{canonical}",
         input_symbol=symbol,
         canonical_symbol=canonical,
-        provider_symbol=yahoo_index.get(canonical, canonical),
+        provider_symbol=series.yahoo_ticker if series else canonical,
         market="US",
         exchange="US_INDEX" if asset_type == "INDEX" else "UNKNOWN",
         currency="USD",

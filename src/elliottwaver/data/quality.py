@@ -2,10 +2,16 @@ from collections.abc import Sequence
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
-from elliottwaver.data.calendar import continuous_session_open, session_date_at, week_key
-from elliottwaver.data.periods import sina_auction_empty, uses_sparse_sina_auction
+from elliottwaver.data.calendar import (
+    continuous_session_open,
+    load_calendar,
+    session_date_at,
+    week_key,
+)
+from elliottwaver.data.periods import intraday_windows, sina_auction_empty, uses_sparse_sina_auction
 from elliottwaver.errors import DataError
 from elliottwaver.schemas.market import Bar, Instrument, MarketDataBundle
+from elliottwaver.timeframes import minutes
 
 
 def stale_intraday_error(instrument: Instrument, last: Bar | None) -> DataError:
@@ -27,10 +33,40 @@ def normalize_bars(bars: Sequence[Bar]) -> tuple[Bar, ...]:
     return tuple(by_time[key] for key in sorted(by_time))
 
 
+def _matching_empty_intervals(bundle: MarketDataBundle) -> set[tuple[datetime, datetime]]:
+    if not bundle.no_trade_intervals:
+        return set()
+    days = {row.session_date for row in bundle.no_trade_intervals}
+    try:
+        calendar = load_calendar(bundle.instrument, min(days), max(days))
+    except DataError:
+        return set()
+    duration = minutes(bundle.timeframe)
+    allowed = {
+        (session.date, start, end)
+        for session in calendar.sessions
+        if session.date in days
+        for start, end in (
+            intraday_windows(session, duration)
+            if duration is not None
+            else ((session.open_at, session.close_at),)
+        )
+    }
+    return {
+        (row.start_at, row.end_at)
+        for row in bundle.no_trade_intervals
+        if (row.session_date, row.start_at, row.end_at) in allowed
+    }
+
+
 def missing_sessions(bundle: MarketDataBundle, start=None) -> tuple:
     first = start or bundle.bars[0].session_date
     last = bundle.bars[-1].session_date
     observed = {b.session_date for b in bundle.bars}
+    empty = _matching_empty_intervals(bundle)
+    observed.update(
+        row.session_date for row in bundle.no_trade_intervals if (row.start_at, row.end_at) in empty
+    )
     suspensions = set(bundle.provenance.known_suspensions)
     return tuple(
         day
@@ -65,11 +101,15 @@ def missing_intervals(bundle: MarketDataBundle, start=None) -> tuple:
             if week in active_weeks and (start is None or start <= day)
         )
     present = {b.start_at for b in bundle.bars}
+    present.update(start_at for start_at, _ in _matching_empty_intervals(bundle))
     suspended = set(bundle.provenance.known_suspensions)
     auction_sparse = uses_sparse_sina_auction(
         bundle.instrument, bundle.timeframe, bundle.provenance.feed
     )
-    first, last = bundle.bars[0].start_at, bundle.bars[-1].start_at
+    first, last = (
+        bundle.bars[0].start_at,
+        (bundle.expected_bar_starts[-1] if bundle.no_trade_intervals else bundle.bars[-1].start_at),
+    )
     return tuple(
         stamp
         for stamp in bundle.expected_bar_starts

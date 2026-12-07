@@ -183,6 +183,18 @@ def run_search_cell(task: dict) -> dict:
     )
     if actual != item_identity(sample):
         raise ValueError("snapshot identity differs from the registered source")
+    scoped = sample.get("session_scope")
+    if bool(scoped) != bool(source.instrument.scoped_us_calendar):
+        raise ValueError("snapshot and registration differ on whether the market is scoped")
+    if scoped:
+        from elliottwaver.evaluation.theory_grid import TheorySessionScope
+
+        binding = TheorySessionScope.model_validate(scoped)
+        if (
+            not binding.matches(source)
+            or binding.calendar_version != source.provenance.calendar_version
+        ):
+            raise ValueError("snapshot identity differs from the registered session scope")
     request = AnalysisRequest.model_validate(task["request"])
     if request.symbol != source.instrument.canonical_symbol or request.mode not in {
         "FROZEN_DATA_REPLAY",
@@ -243,6 +255,19 @@ def run_search_cell(task: dict) -> dict:
         start := task.get("prepared_start")
     ) is not None and last.start_at != datetime.fromisoformat(start):
         raise ValueError("result did not use the registered prepared interval start")
+    if scoped:
+        from elliottwaver.data.scoped_forecast_calendar import forecast_signal_phase
+
+        phase = forecast_signal_phase(
+            sample["symbol"],
+            binding.profile,
+            request.timeframe,
+            last.session_date,
+            last.start_at,
+            last.end_at,
+        )
+        if phase is None or phase != task.get("signal_phase"):
+            raise ValueError("result did not use the registered exchange phase")
 
     periods = {}
     if run is not None:
@@ -284,7 +309,10 @@ def run_search_cell(task: dict) -> dict:
         },
         "request": request.model_dump(mode="json"),
         "evidence_mode": "LIVE_CLOCK_SIMULATION" if request.mode == "LIVE" else request.mode,
-        "prepared": _prefix(prepared),
+        "prepared": {
+            **_prefix(prepared),
+            **({"signal_phase": phase, "session_scope": scoped} if scoped else {}),
+        },
         "engine_version": engine_rules_version(config),
         "computation_hash": config.computation_hash,
         "non_search_config_digest": digest(config.model_dump(mode="json", exclude={"search"})),

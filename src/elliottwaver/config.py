@@ -11,10 +11,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from elliottwaver.data.router import route_symbol
+from elliottwaver.data.us_index_series import validate_reference_tools
 from elliottwaver.errors import InputError
 from elliottwaver.schemas.classical_guidance import GuidelineId
 from elliottwaver.schemas.index_plan import IndexSizingInput
-from elliottwaver.schemas.market import ContinuousCalendar
+from elliottwaver.schemas.market import ContinuousCalendar, USSessionMode
 from elliottwaver.timeframes import Timeframe, normalize_timeframe
 from elliottwaver.util import canonical_json, digest
 
@@ -131,7 +132,9 @@ DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES = 20
 class DataConfig(Section):
     us_feed: Literal["sip", "iex"] = "sip"
     us_equity_feed: Literal["alpaca", "yahoo"] = "alpaca"
+    us_session: USSessionMode = Field("auto", exclude_if=lambda value: value == "auto")
     us_index_feed: Literal["", "massive-index", "yahoo-index"] = ""
+    us_index_night_tools: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     cn_equity_intraday_feed: Literal[
         "sina", "tushare-cn-equity", "tencent-cn-equity", "baostock"
     ] = "sina"
@@ -144,6 +147,11 @@ class DataConfig(Section):
     delayed_access_buffer_minutes: int = Field(DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES, ge=15, le=120)
     cache_ttl_seconds: int = Field(21600, ge=0)
     tencent_max_pages: int = Field(20, ge=1, le=200)
+
+    @field_validator("us_index_night_tools")
+    @classmethod
+    def valid_native_index_tools(cls, value: dict[str, str]) -> dict[str, str]:
+        return validate_reference_tools(value)
 
 
 class IndexGuidanceConfig(Section):
@@ -255,6 +263,17 @@ class Settings(BaseSettings):
                     f"continuous instrument code {code!r} conflicts with {existing.instrument_id}"
                 )
         return value
+
+    @model_validator(mode="after")
+    def separate_night_tools(self):
+        conflicts = (
+            set(self.data.us_index_night_tools.values()) & self.continuous_instruments.keys()
+        )
+        if conflicts:
+            raise ValueError(
+                f"US reference ETFs shadowed by continuous instruments: {sorted(conflicts)}"
+            )
+        return self
 
     @property
     def index_guidance_policy_hash(self) -> str:

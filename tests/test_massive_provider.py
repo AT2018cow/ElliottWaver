@@ -24,6 +24,7 @@ class FakeMassive(MassiveIndexProvider):
         if "/day/" in path or path.endswith("/day/2024-05-31/2024-06-03"):
             return {
                 "status": "OK",
+                "ticker": "I:SPX",
                 "results": [
                     {"t": _ms(date(2024, 5, 31), 0), "o": 5200, "h": 5250, "l": 5180, "c": 5230},
                     {"t": _ms(date(2024, 6, 3), 0), "o": 5230, "h": 5280, "l": 5210, "c": 5260},
@@ -31,6 +32,7 @@ class FakeMassive(MassiveIndexProvider):
             }
         return {
             "status": "OK",
+            "ticker": "I:SPX",
             "results": [
                 {"t": _ms(date(2024, 6, 3), 9, 30), "o": 5230, "h": 5235, "l": 5228, "c": 5232},
                 {"t": _ms(date(2024, 6, 3), 9, 35), "o": 5232, "h": 5238, "l": 5230, "c": 5236},
@@ -84,6 +86,19 @@ def test_massive_index_5m_keeps_native_identity_and_no_volume():
     assert bundle.daily_context
     assert bundle.expected_bar_starts[-1] == bundle.bars[-1].start_at
     assert "MASSIVE_INDEX_NO_VOLUME" in bundle.provenance.warnings[0]
+
+
+@pytest.mark.parametrize("reported", (None, "I:NDX", "SPY"))
+def test_massive_rejects_rows_with_wrong_or_missing_native_series(monkeypatch, reported):
+    def response(_self, path, _params):
+        assert "/ticker/I:SPX/" in path
+        return {"ticker": reported, "results": [{"o": 5210}]}
+
+    monkeypatch.setattr(MassiveIndexProvider, "_request", response)
+    with pytest.raises(SourceError, match="ASSET_IDENTITY_MISMATCH"):
+        MassiveIndexProvider(DataConfig()).fetch(
+            route_symbol("SPX"), date(2024, 5, 31), date(2024, 6, 3), AS_OF, timeframe="5m"
+        )
 
 
 def test_workflow_routes_us_index_to_massive_when_configured(tmp_path):

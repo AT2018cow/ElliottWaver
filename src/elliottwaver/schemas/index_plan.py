@@ -6,9 +6,10 @@ from typing import Literal
 
 from pydantic import AwareDatetime, Field, model_validator
 
-from elliottwaver.schemas.market import Contract
+from elliottwaver.schemas.market import Contract, USEquityCalendar, USNativeIndexCalendar
 from elliottwaver.schemas.outlook import OutlookPeriod
 from elliottwaver.schemas.wave import LevelCondition, PriceZone
+from elliottwaver.util import digest
 
 PLAN_BINDING_ID = "exact-index-plan-binding-v1"
 
@@ -111,6 +112,31 @@ class IntradayPlanPolicy(Contract):
     background_max_age_minutes: int = Field(ge=60)
 
 
+class EquityPlanBinding(Contract):
+    """The market series and close rule frozen for a single-stock or ETF plan."""
+
+    asset_id: str = Field(pattern=r"^alpaca:.+$")
+    session_profile: USEquityCalendar
+    price_generation: str = Field(pattern=r"^[0-9a-f]{64}$")
+    signal_analysis_bar_id: str = Field(pattern=r"^[0-9a-f]{24}$")
+    close_rule: Literal["FULL_SESSION_CLOSE"] = "FULL_SESSION_CLOSE"
+    intraday_start_at: AwareDatetime
+    opening_partial_session: OutlookPeriod | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+
+
+class NativeIndexPlanBinding(Contract):
+    asset_id: Literal["US_INDEX:VIX"]
+    session_profile: USNativeIndexCalendar
+    signal_analysis_bar_id: str = Field(pattern=r"^[0-9a-f]{24}$")
+    close_rule: Literal["LAST_COMPLETE_IN_WINDOW_MINUTE"] = "LAST_COMPLETE_IN_WINDOW_MINUTE"
+    intraday_start_at: AwareDatetime
+    opening_partial_session: OutlookPeriod | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+
+
 class IndexPlan(Contract):
     plan_id: str
     revision: int = Field(ge=1)
@@ -155,6 +181,13 @@ class IndexPlan(Contract):
     max_entry_index_price: float = Field(gt=0)
     confirmation: ConfirmationEvidence
     intraday_policy: IntradayPlanPolicy | None = Field(None, exclude_if=lambda value: value is None)
+    equity: EquityPlanBinding | None = Field(None, exclude_if=lambda value: value is None)
+    native_index_calendar: USNativeIndexCalendar | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    native_index_binding: NativeIndexPlanBinding | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def verify_policy(self):
@@ -165,6 +198,41 @@ class IndexPlan(Contract):
             raise ValueError(
                 "daily close receipt deadline must follow its frozen nominal availability"
             )
+        if self.equity and (
+            self.feed != "sip"
+            or self.adjustment != "provider_all"
+            or not self.calendar_version.startswith(f"{self.equity.session_profile}/")
+            or not self.issued_at <= self.equity.intraday_start_at <= self.periods[0].start_at
+            or nominal is None
+        ):
+            raise ValueError("the equity plan is not bound to its full-session market and clocks")
+        if self.native_index_calendar and (
+            self.equity is not None
+            or self.symbol != "VIX"
+            or self.feed != "yahoo-index"
+            or self.adjustment != "none"
+            or nominal is None
+            or not self.calendar_version.startswith(f"{self.native_index_calendar}/")
+        ):
+            raise ValueError(
+                "the native VIX plan is not bound to its publication market and clocks"
+            )
+        if (
+            self.native_index_binding
+            and self.native_index_binding.session_profile != self.native_index_calendar
+        ):
+            raise ValueError("the native-index intraday terms do not match the daily series")
+        terms = self.intraday_binding
+        if terms and not self.issued_at <= terms.intraday_start_at <= self.periods[0].start_at:
+            raise ValueError("the first intraday slot must follow issuance")
+        if terms and (first := terms.opening_partial_session):
+            if (
+                first.sessions != (first.end_session,)
+                or not self.decision_session < first.end_session < self.periods[0].end_session
+                or not first.start_at <= terms.intraday_start_at < first.end_at
+                or first.end_at >= self.periods[0].start_at
+            ):
+                raise ValueError("invalid opening session for the frozen intraday plan")
         if (
             len(self.periods) < self.activation_sessions + self.holding_sessions - 1
             or self.activation_deadline != self.periods[self.activation_sessions - 1].end_at
@@ -194,6 +262,20 @@ class IndexPlan(Contract):
     @property
     def daily_activation_cutoff(self) -> datetime:
         return self.activation_receipt_deadline or self.activation_deadline
+
+    @property
+    def intraday_binding(self) -> EquityPlanBinding | NativeIndexPlanBinding | None:
+        return self.equity or self.native_index_binding
+
+    @property
+    def scoped_session_profile(self) -> USEquityCalendar | USNativeIndexCalendar | None:
+        return self.equity.session_profile if self.equity else self.native_index_calendar
+
+    @property
+    def intraday_periods(self) -> tuple[OutlookPeriod, ...]:
+        terms = self.intraday_binding
+        first = terms.opening_partial_session if terms else None
+        return (first, *self.periods) if first else self.periods
 
 
 class PlanObservation(Contract):
@@ -233,6 +315,50 @@ class PlanTransition(Contract):
     )
 
 
+class EquityIntradayLifecycle(Contract):
+    """One causal replay of the frozen plan, with its priced and empty prefix bound."""
+
+    snapshot_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    observation: PlanObservation
+    through_bar_end_at: AwareDatetime | None = None
+    transitions: tuple[PlanTransition, ...] = ()
+
+    @model_validator(mode="after")
+    def valid_replay(self):
+        cursor = self.observation
+        if (
+            (self.through_bar_end_at is None) != (cursor.through_evidence is None)
+            or (self.through_bar_end_at is None) != (cursor.through_observed_at is None)
+            or (
+                self.through_bar_end_at is not None
+                and self.through_bar_end_at > cursor.through_observed_at
+            )
+        ):
+            raise ValueError("intraday observation must preserve its consumed source prefix")
+        if any(
+            a.observable_at > b.observable_at
+            for a, b in zip(self.transitions, self.transitions[1:], strict=False)
+        ):
+            raise ValueError("intraday lifecycle events must be observable in sequence")
+        return self
+
+
+class PublishedEquityLifecycle(Contract):
+    report_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    readable_at: AwareDatetime
+    lifecycle: EquityIntradayLifecycle
+
+    @model_validator(mode="after")
+    def was_observable(self):
+        if (
+            not self.lifecycle.transitions
+            or self.lifecycle.observation.state in {"WAITING", "NEAR"}
+            or any(event.observable_at > self.readable_at for event in self.lifecycle.transitions)
+        ):
+            raise ValueError("published intraday lifecycle is not yet decisive and observable")
+        return self
+
+
 class PlanSubdivisionFact(Contract):
     leg_path: tuple[str, ...]
     partition_id: str | None  # The outer count has a separate identity.
@@ -263,6 +389,23 @@ class IndexTrack(Contract):
         None, exclude_if=lambda value: value is None
     )
     transitions: tuple[PlanTransition, ...] = ()
+    intraday_witness: PublishedEquityLifecycle | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def validate_carried_witness(self):
+        if self.intraday_witness is not None and (
+            self.plan is None
+            or self.plan.intraday_binding is None
+            or any(
+                (row.plan_id, row.revision, row.plan_digest)
+                != (self.plan.plan_id, self.plan.revision, digest(self.plan))
+                for row in self.intraday_witness.lifecycle.transitions
+            )
+        ):
+            raise ValueError("carried intraday witness belongs to another plan")
+        return self
 
 
 class RankedCountWitness(Contract):

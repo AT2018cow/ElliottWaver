@@ -4,13 +4,38 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from importlib.metadata import version
+from typing import Literal
 from zoneinfo import ZoneInfo
 
+from elliottwaver.data.us_equity_calendar import (
+    ARCA_23H_EARLY_CLOSES,
+    ARCA_23H_FIRST_SESSION,
+    ARCA_23H_VERIFIED_THROUGH,
+    arca_23h_is_session,
+)
+from elliottwaver.data.us_index_calendar import (
+    VIX_CLOSED,
+    VIX_FIRST_VERIFIED,
+    VIX_GTH,
+    VIX_PUBLICATION_PROFILE,
+    VIX_RTH,
+    VIX_UNVERIFIED,
+    VIX_VERIFIED_THROUGH,
+)
 from elliottwaver.errors import DataError, InputError
 from elliottwaver.schemas.market import AnalysisRequest, ContinuousCalendar, Instrument
 from elliottwaver.util import digest
 
 XSHG_MIN_DATE = date(1991, 1, 2)
+NEW_YORK = ZoneInfo("America/New_York")
+SessionPhase = Literal["OVERNIGHT", "PRE_MARKET", "REGULAR", "POST_MARKET"]
+
+
+@dataclass(frozen=True)
+class PhaseWindow:
+    phase: SessionPhase
+    open_at: datetime
+    close_at: datetime
 
 
 @dataclass(frozen=True)
@@ -21,11 +46,14 @@ class Session:
     break_start: datetime | None = None
     break_end: datetime | None = None
     active_segments: tuple[tuple[datetime, datetime], ...] | None = None
+    phases: tuple[PhaseWindow, ...] = ()
 
     @property
     def trading_segments(self) -> tuple[tuple[datetime, datetime], ...]:
         if self.active_segments is not None:
             return self.active_segments
+        if self.phases:
+            return tuple((phase.open_at, phase.close_at) for phase in self.phases)
         if self.break_start is not None and self.break_end is not None:
             return ((self.open_at, self.break_start), (self.break_end, self.close_at))
         return ((self.open_at, self.close_at),)
@@ -41,21 +69,42 @@ class TradingCalendar:
     sessions: tuple[Session, ...]
     version: str
     verified_through: date = date.max
+    unverified_sessions: tuple[date, ...] = ()
 
     @property
     def dates(self) -> tuple[date, ...]:
-        return tuple(s.date for s in self.sessions)
+        days = tuple(s.date for s in self.sessions)
+        return (
+            tuple(sorted((*days, *self.unverified_sessions))) if self.unverified_sessions else days
+        )
 
     def session(self, day: date) -> Session:
+        if day in self.unverified_sessions:
+            raise DataError(f"NATIVE_INDEX_WINDOW_UNVERIFIED: {day} has no verified spot schedule")
         result = next((s for s in self.sessions if s.date == day), None)
         if result is None:
             raise DataError(f"Date {day} is not in the verified exchange calendar")
         return result
 
+    def session_at(self, stamp: datetime) -> Session | None:
+        return next(
+            (
+                session
+                for session in self.sessions
+                if session.open_at <= stamp < session.close_at
+                and any(a <= stamp < b for a, b in session.trading_segments)
+            ),
+            None,
+        )
+
 
 def load_calendar(
     instrument: Instrument, start: date, end: date, *, clip_to_coverage: bool = False
 ) -> TradingCalendar:
+    if instrument.us_equity_calendar is not None:
+        return _arca_23h_calendar(start, end, clip_to_coverage=clip_to_coverage)
+    if instrument.us_native_index_calendar:
+        return _vix_spot_calendar(start, end, clip_to_coverage=clip_to_coverage)
     if policy := instrument.continuous_calendar:
         first, last = start - timedelta(days=40), end + timedelta(days=14)
         closed = set(policy.closed_dates)
@@ -136,6 +185,72 @@ def _dates(first: date, last: date):
     return (first + timedelta(days=i) for i in range((last - first).days + 1))
 
 
+def _arca_23h_calendar(start: date, end: date, *, clip_to_coverage: bool) -> TradingCalendar:
+    if (
+        start > end
+        or end < ARCA_23H_FIRST_SESSION
+        or start > ARCA_23H_VERIFIED_THROUGH
+        or (end > ARCA_23H_VERIFIED_THROUGH and not clip_to_coverage)
+    ):
+        raise DataError("CALENDAR_UNAVAILABLE: outside the published NYSE Arca 23-hour schedule")
+    first = max(ARCA_23H_FIRST_SESSION, max(start, ARCA_23H_FIRST_SESSION) - timedelta(days=40))
+    last = min(ARCA_23H_VERIFIED_THROUGH, min(end, ARCA_23H_VERIFIED_THROUGH) + timedelta(days=14))
+    sessions = tuple(
+        _arca_23h_session(day) for day in _dates(first, last) if arca_23h_is_session(day)
+    )
+    identity = digest(
+        [(s.date, [(p.phase, p.open_at, p.close_at) for p in s.phases]) for s in sessions]
+    )
+    return TradingCalendar(sessions, f"nyse-arca-23h-v1/{identity[:16]}", last)
+
+
+def _arca_23h_session(day: date) -> Session:
+    early = day in ARCA_23H_EARLY_CLOSES
+    opened = datetime.combine(day - timedelta(days=1), time(21), NEW_YORK).astimezone(UTC)
+    edges = (time(4), time(9, 30), time(13 if early else 16), time(17 if early else 20))
+    overnight_end, core_open, core_close, closed = (
+        datetime.combine(day, edge, NEW_YORK).astimezone(UTC) for edge in edges
+    )
+    return Session(
+        day,
+        opened,
+        closed,
+        phases=(
+            PhaseWindow("OVERNIGHT", opened, overnight_end),
+            PhaseWindow("PRE_MARKET", overnight_end, core_open),
+            PhaseWindow("REGULAR", core_open, core_close),
+            PhaseWindow("POST_MARKET", core_close, closed),
+        ),
+    )
+
+
+def _vix_spot_calendar(start: date, end: date, *, clip_to_coverage: bool) -> TradingCalendar:
+    if (
+        start > end
+        or end < VIX_FIRST_VERIFIED
+        or start > VIX_VERIFIED_THROUGH
+        or (end > VIX_VERIFIED_THROUGH and not clip_to_coverage)
+    ):
+        raise DataError("CALENDAR_UNAVAILABLE: outside the published VIX spot schedule")
+    first = max(VIX_FIRST_VERIFIED, start - timedelta(days=40))
+    last = min(VIX_VERIFIED_THROUGH, end + timedelta(days=14))
+    sessions, unknown = [], []
+    for day in _dates(first, last):
+        if day in VIX_CLOSED or day.weekday() >= 5:
+            continue
+        if day in VIX_UNVERIFIED:
+            unknown.append(day)
+            continue
+        begin, gate, reopen, closed = (
+            datetime.combine(day, edge, NEW_YORK).astimezone(UTC) for edge in (*VIX_GTH, *VIX_RTH)
+        )
+        sessions.append(Session(day, begin, closed, gate, reopen))
+    token = digest([sessions_payload(sessions), unknown])[:16]
+    return TradingCalendar(
+        tuple(sessions), f"{VIX_PUBLICATION_PROFILE}/{token}", last, tuple(unknown)
+    )
+
+
 def _planned_windows(policy: ContinuousCalendar, first: date, last: date):
     windows = [(rule.start_at, rule.end_at) for rule in policy.planned_halts]
     for rule in policy.recurring_halts:
@@ -192,7 +307,13 @@ def continuous_session_open(instrument: Instrument, day: date) -> datetime:
 def session_date_at(instrument: Instrument, at: datetime) -> date:
     if policy := instrument.continuous_calendar:
         return (at.astimezone(UTC) - timedelta(hours=policy.day_start_utc_hour)).date()
-    return at.astimezone(ZoneInfo(instrument.timezone)).date()
+    local = at.astimezone(ZoneInfo(instrument.timezone))
+    day = local.date()
+    if instrument.us_equity_calendar is not None and local.hour >= 21:
+        tomorrow = day + timedelta(days=1)
+        if arca_23h_is_session(tomorrow):
+            return tomorrow
+    return day
 
 
 def anchor_session_date(request: AnalysisRequest, instrument: Instrument) -> date | None:
@@ -222,16 +343,20 @@ def intraday_delay(instrument: Instrument, buffer_minutes: int) -> timedelta:
 def instrument_bar_window(
     session: Session, instrument: Instrument, buffer_minutes: int
 ) -> tuple[datetime, datetime, datetime]:
-    if instrument.continuous_calendar is not None:
-        return session.open_at, session.close_at, session.close_at + intraday_delay(instrument, 0)
+    if instrument.continuous_calendar is not None or instrument.scoped_us_calendar is not None:
+        delay = intraday_delay(instrument, buffer_minutes)
+        return session.open_at, session.close_at, session.close_at + delay
     return bar_window(session, instrument.market, buffer_minutes)
 
 
-def session_label_cutoff(instrument: Instrument, day: date) -> datetime:
+def session_label_cutoff(instrument: Instrument, day: date, buffer_minutes: int = 20) -> datetime:
     if instrument.continuous_calendar is not None:
         return continuous_session_open(instrument, day + timedelta(days=1)) + intraday_delay(
             instrument, 0
         )
+    if instrument.scoped_us_calendar is not None:
+        session = load_calendar(instrument, day, day).session(day)
+        return instrument_bar_window(session, instrument, buffer_minutes)[2]
     return datetime.combine(day, time.max, ZoneInfo(instrument.timezone))
 
 
@@ -239,9 +364,8 @@ def bar_window(
     session: Session, market: str, buffer_minutes: int = 20
 ) -> tuple[datetime, datetime, datetime]:
     if market == "US":
-        zone = ZoneInfo("America/New_York")
-        start = datetime.combine(session.date, time.min, zone)
-        end = datetime.combine(session.date + timedelta(days=1), time.min, zone)
+        start = datetime.combine(session.date, time.min, NEW_YORK)
+        end = datetime.combine(session.date + timedelta(days=1), time.min, NEW_YORK)
     else:
         start, end = session.open_at, session.close_at
     return (
@@ -287,6 +411,8 @@ def parse_as_of(
                 ):
                     raise ValueError("the continuous session is declared closed")
                 result = session_label_cutoff(instrument, day)
+            elif instrument.scoped_us_calendar is not None:
+                result = session_label_cutoff(instrument, day, buffer_minutes)
             elif instrument.market == "US":
                 result = datetime.combine(
                     day + timedelta(days=1), time.min, ZoneInfo(instrument.timezone)
@@ -302,5 +428,5 @@ def parse_as_of(
         if result > now:
             raise ValueError("requested session is not complete yet")
         return result.astimezone(UTC)
-    except ValueError as exc:
+    except (DataError, ValueError) as exc:
         raise InputError(f"Invalid --as-of: {exc}") from exc

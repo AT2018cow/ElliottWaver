@@ -16,6 +16,7 @@ from elliottwaver.data.periods import (
 from elliottwaver.data.resample import weekly_bars
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import EventSpec, condition_hit
+from elliottwaver.evaluation.session_grid import calendar_slots
 from elliottwaver.schemas.market import Bar, FactorPoint, MarketDataBundle
 from elliottwaver.schemas.outlook import (
     OutlookCase,
@@ -56,6 +57,9 @@ class OutcomeWindow:
     incomplete_indices: frozenset[int] = frozenset()
     source_bar_ids: tuple[str | None, ...] = ()
     unverified_range_indices: frozenset[int] = frozenset()
+    no_trade_receipts: tuple[str | None, ...] = ()
+    no_trade_visible_at: tuple[datetime | None, ...] = ()
+    halt_receipts: tuple[str | None, ...] = ()
 
     def close_bar(self, horizon: int) -> Bar | None:
         if 0 < horizon <= len(self.dates):
@@ -75,6 +79,16 @@ class OutcomeWindow:
             return Outcome("PRICE_BASIS_UNVERIFIED", day)
         if index in self.mismatch_indices:
             return Outcome("SETTLEMENT_CALENDAR_MISMATCH", day)
+        if (
+            0 <= index < len(self.no_trade_receipts)
+            and (receipt := self.no_trade_receipts[index]) is not None
+        ):
+            code = (
+                "MARKET_HALT_CLOSE_UNAVAILABLE"
+                if self.halt_receipts and self.halt_receipts[index] is not None
+                else "NO_TRADE_CLOSE_UNAVAILABLE"
+            )
+            return Outcome("INCOMPLETE_DATA", day, evidence=(code, receipt))
         if index in self.incomplete_indices:
             return Outcome("INCOMPLETE_DATA", day)
         if self.period_starts:
@@ -132,6 +146,47 @@ def scheduled_dates(bundle: MarketDataBundle, decision: date, horizon: int) -> t
         except DataError:
             pass
     return dates[:horizon]
+
+
+def scoped_following_periods(
+    bundle: MarketDataBundle, decision: date, horizon: int, eligible_from: datetime
+) -> tuple[OutlookPeriod, ...]:
+    """Do not start a daily or weekly study inside a running or unknown period."""
+    step = 10 if bundle.timeframe == "1w" else 3
+    end = decision + timedelta(days=horizon * step)
+    try:
+        calendar = load_calendar(bundle.instrument, decision, end, clip_to_coverage=True)
+    except DataError:
+        return ()
+    result = []
+    for slot in calendar_slots(
+        calendar,
+        decision + timedelta(days=1),
+        end,
+        bundle.timeframe,
+        None,
+        week_start=bundle.instrument.week_start,
+    ):
+        if not slot.verified:
+            break
+        assert slot.start is not None and slot.end is not None
+        if bundle.timeframe == "1w":
+            week_end = slot.day + timedelta(days=4 - slot.day.weekday())
+            if week_end > calendar.verified_through:
+                break
+        if slot.start < eligible_from:
+            continue
+        result.append(
+            OutlookPeriod(
+                start_at=slot.start,
+                end_at=slot.end,
+                end_session=slot.day,
+                sessions=slot.sessions,
+            )
+        )
+        if len(result) == horizon:
+            break
+    return tuple(result)
 
 
 def outcome_window(
@@ -477,11 +532,35 @@ def live_legacy_window(
     outcome_as_of: date | datetime | None = None,
     issuance_factors: tuple[FactorPoint, ...] | None = None,
     price_scale: float = 1.0,
+    require_actual_receipt: bool = True,
 ) -> OutcomeWindow:
     """Keep the issued event schedule, but require LIVE evidence for its full sessions."""
     dates = issuance_dates[:horizon]
     if bundle.timeframe not in {"1d", "1w"} or readable_at is None:
         return OutcomeWindow(dates, (None,) * len(dates), decision)
+    if bundle.instrument.scoped_us_calendar:
+        if not dates:
+            return OutcomeWindow((), (), decision)
+        periods = scoped_following_periods(bundle, decision, horizon, readable_at)
+        expected = tuple(row.end_session for row in periods)
+        if expected[: len(dates)] != dates:
+            return OutcomeWindow(
+                dates,
+                (None,) * len(dates),
+                decision,
+                calendar_mismatches=frozenset(dates),
+            )
+        return outlook_window(
+            bundle,
+            decision,
+            periods,
+            horizon,
+            issuance_factors=issuance_factors,
+            outcome_as_of=outcome_as_of,
+            require_actual_receipt=require_actual_receipt,
+            audit_conditions=True,
+            price_scale=price_scale,
+        )
     weekly = bundle.timeframe == "1w"
     try:
         calendar = load_calendar(
@@ -590,7 +669,19 @@ def intraday_outlook_window(
     starts = tuple(period.start_at for period in selected)
     ends = tuple(period.end_at for period in selected)
     qfq = bundle.provenance.adjustment == "basis_date_qfq"
-    wanted = {(period.start_at, period.end_at) for period in selected}
+    wanted = {(period.start_at, period.end_at, period.end_session) for period in selected}
+    empty = {
+        (row.start_at, row.end_at, row.session_date): (
+            row.receipt_sha256,
+            row.usable_at if require_actual_receipt or row.halt_evidence_ids else row.available_at,
+        )
+        for row in bundle.no_trade_intervals
+        if row.available_at <= bar_cutoff
+        and (
+            not (require_actual_receipt or row.halt_evidence_ids) or row.usable_at <= receipt_cutoff
+        )
+        and (row.start_at, row.end_at, row.session_date) in wanted
+    }
     observed = []
     eligible = []
     source_ids = {}
@@ -605,8 +696,9 @@ def intraday_outlook_window(
                 continue
         observed.append((bar, available))
         if (
-            (bar.start_at, bar.end_at) in wanted
-            and (bar.start_at, bar.end_at) == (raw.start_at, raw.end_at)
+            (bar.start_at, bar.end_at, bar.session_date) in wanted
+            and (bar.start_at, bar.end_at, bar.session_date)
+            == (raw.start_at, raw.end_at, raw.session_date)
             and coherent_bar_prices(bar, raw, bundle.provenance.adjustment, allow_close_only=True)
         ):
             selected_bar = raw if qfq else bar
@@ -649,7 +741,36 @@ def intraday_outlook_window(
             for bar in eligible
         )
     by_start = {bar.start_at: bar for bar in eligible}
-    expected: set[tuple[datetime, datetime]] = set()
+    halted_slots = {}
+    conflicting_slots = set()
+    if bundle.us_halts:
+        for period in selected:
+            slot = (period.start_at, period.end_at, period.end_session)
+            proofs = [
+                row
+                for row in bundle.us_halts
+                if row.halt.sip_wide_stop
+                and row.halt.effective_at
+                <= period.start_at
+                < period.end_at
+                <= row.resume.effective_at
+                and row.resume.effective_at <= bar_cutoff
+                and row.known_at <= receipt_cutoff
+            ]
+            if not proofs:
+                continue
+            if any(
+                bar.start_at < period.end_at and period.start_at < bar.end_at for bar, _ in observed
+            ):
+                # Two sources disagree about a tradable interval. Neither can
+                # silently turn this slot into a hit or a verified empty slot.
+                conflicting_slots.add(slot)
+                empty.pop(slot, None)
+                continue
+            proof = min(proofs, key=lambda row: (row.known_at, row.evidence_id))
+            empty[slot] = (proof.evidence_id, proof.known_at)
+            halted_slots[slot] = proof.evidence_id
+    expected: set[tuple[datetime, datetime, date]] = set()
     calendar_ok = True
     if selected:
         try:
@@ -658,22 +779,57 @@ def intraday_outlook_window(
             if duration is None:
                 raise DataError("intraday timeframe required")
             for session in calendar.sessions:
-                expected.update(intraday_windows(session, duration))
+                if session.date in dates:
+                    expected.update(
+                        (opened, closed, session.date)
+                        for opened, closed in intraday_windows(session, duration)
+                    )
         except DataError:
             calendar_ok = False
     bars: list[Bar | None] = []
     closing: list[Bar | None] = []
     mismatch_indices: set[int] = set()
     incomplete_indices: set[int] = set()
+    empty_receipts: list[str | None] = [None] * len(selected)
+    empty_visible: list[datetime | None] = [None] * len(selected)
+    halt_receipts: list[str | None] = [None] * len(selected)
+    evidence_ends = [
+        period.end_at
+        for period in selected
+        if (period.start_at, period.end_at, period.end_session) in expected
+        and (period.start_at, period.end_at, period.end_session) in empty
+    ]
+    if observed_end is not None:
+        evidence_ends.append(observed_end)
+    observed_end = max(evidence_ends, default=None)
+    delay = (
+        bundle.provenance.nominal_session_delay_minutes
+        if bundle.instrument.scoped_us_calendar
+        else None
+    )
     for index, period in enumerate(selected):
-        if not calendar_ok or (period.start_at, period.end_at) not in expected:
+        slot = (period.start_at, period.end_at, period.end_session)
+        if not calendar_ok or slot not in expected:
             mismatch_indices.add(index)
+            bars.append(None)
+            closing.append(None)
+            continue
+        if slot in conflicting_slots:
+            incomplete_indices.add(index)
+            source_ids.pop(period.start_at, None)
             bars.append(None)
             closing.append(None)
             continue
         bar = by_start.get(period.start_at)
         if bar is None or bar.end_at != period.end_at:
-            if observed_end is not None and period.end_at <= observed_end:
+            if proof := empty.get(slot):
+                empty_receipts[index], empty_visible[index] = proof
+                halt_receipts[index] = halted_slots.get(slot)
+                observed_through = max(observed_through, period.end_session)
+                observed_at = max(observed_at or proof[1], proof[1])
+            elif (observed_end is not None and period.end_at <= observed_end) or (
+                delay is not None and period.end_at + timedelta(minutes=delay) <= bar_cutoff
+            ):
                 incomplete_indices.add(index)
             bars.append(None)
             closing.append(None)
@@ -696,6 +852,9 @@ def intraday_outlook_window(
         unverified_range_indices=frozenset(
             i for i, start in enumerate(starts) if start in unverified_starts
         ),
+        no_trade_receipts=tuple(empty_receipts) if any(empty_receipts) else (),
+        no_trade_visible_at=tuple(empty_visible) if any(empty_visible) else (),
+        halt_receipts=tuple(halt_receipts) if any(halt_receipts) else (),
     )
 
 
@@ -706,6 +865,8 @@ def close_band(window: OutcomeWindow, decision_close: float, atr: float, horizon
         return Outcome("RIGHT_CENSORED")
     bar = window.close_bar(horizon)
     if bar is None:
+        if window.no_trade_receipts and window.no_trade_receipts[horizon - 1]:
+            return window.missing_index(horizon - 1)
         return window.missing(window.dates[horizon - 1])
     upper = decision_close + atr
     lower = decision_close - atr
@@ -818,6 +979,14 @@ def _condition_observation(
             continue
         day = window.dates[index]
         if bar is None:
+            if (
+                window.no_trade_visible_at
+                and (known := window.no_trade_visible_at[index]) is not None
+                and item.condition.side != "CLOSE"
+            ):
+                eligible = True
+                observable = max(observable, known)
+                continue
             return OutlookConditionObservation(
                 frozen=item, status=window.missing_index(index).status, session=day
             )
@@ -890,6 +1059,8 @@ def evaluate_outlook_event(
                 _source_bar_id(window, index, bar) if bar is not None else None
                 for index, bar in enumerate(window.bars[: spec.horizon])
             ),
+            no_trade_receipts=window.no_trade_receipts[: spec.horizon],
+            halt_receipts=window.halt_receipts[: spec.horizon],
             first_touches=tuple(
                 _condition_observation(item, window, spec.horizon) for item in case.conditions
             ),
@@ -916,6 +1087,8 @@ def _evaluate_outlook_event(
             return Outcome("UNDEFINED_EVENT")
         for index, bar in enumerate(window.bars[: spec.horizon]):
             if bar is None:
+                if _can_skip_empty_slot(case, window, index, check_advance=True):
+                    continue
                 return window.missing_index(index)
             if typed and _source_bar_id(window, index, bar) is None:
                 return Outcome("INCOMPLETE_DATA", window.dates[index])
@@ -943,6 +1116,8 @@ def _evaluate_outlook_event(
         target_evidence = (case.target.label,)
         for index, bar in enumerate(window.bars[: spec.horizon]):
             if bar is None:
+                if _can_skip_empty_slot(case, window, index, check_advance=waiting):
+                    continue
                 return window.missing_index(index)
             if typed and _source_bar_id(window, index, bar) is None:
                 return Outcome("INCOMPLETE_DATA", window.dates[index])
@@ -1005,6 +1180,19 @@ def _outlook_expiry(window: OutcomeWindow, spec: EventSpec) -> Outcome:
     if len(window.dates) < spec.horizon or not window.dates:
         return Outcome("RIGHT_CENSORED")
     for index, bar in enumerate(window.bars[: spec.horizon]):
-        if bar is None:
+        if bar is None and not (window.no_trade_receipts and window.no_trade_receipts[index]):
             return window.missing_index(index)
     return Outcome("EXPIRED", window.dates[spec.horizon - 1])
+
+
+def _can_skip_empty_slot(
+    case: OutlookCase, window: OutcomeWindow, index: int, *, check_advance: bool
+) -> bool:
+    if not window.no_trade_receipts or window.no_trade_receipts[index] is None:
+        return False
+    return not any(
+        item.condition.side == "CLOSE"
+        and (item.role in _STOPS or (check_advance and item.role == "ADVANCE"))
+        and item.condition.active_from < window.period_ends[index]
+        for item in case.conditions
+    )

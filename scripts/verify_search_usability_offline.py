@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import json
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import mkdtemp
 
@@ -158,7 +159,13 @@ def main() -> int:
             pytest.ExitCode.OK,
             pytest.ExitCode.NO_TESTS_COLLECTED,
         }
-        summary = {**identity, "total": total, "passed": passed, "complete": complete}
+        summary = {
+            **identity,
+            "total": total,
+            "passed": passed,
+            "complete": complete,
+            "updated_at": datetime.now(UTC),
+        }
         atomic_write(output / "summary.json", canonical_json(summary))
         print(f"OFFLINE {passed}/{total} · {'COMPLETE' if complete else 'IN_PROGRESS'}")
         return 0 if complete else int(code)

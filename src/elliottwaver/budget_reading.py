@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import AwareDatetime, Field
 
 from elliottwaver.schemas.brief import Brief
-from elliottwaver.schemas.market import Contract
+from elliottwaver.schemas.market import Contract, USEquityCalendar, USNativeIndexCalendar
 from elliottwaver.util import digest, package_source_digest
 
 
@@ -17,6 +17,12 @@ class BudgetRank(Contract):
     before: Literal["UP", "DOWN", "UNKNOWN"] | None
     after: Literal["UP", "DOWN", "UNKNOWN"] | None
     changed: bool
+
+
+class BudgetSessionScope(Contract):
+    profile: USEquityCalendar | USNativeIndexCalendar
+    instrument_id: str = Field(min_length=1)
+    nominal_delay_minutes: int = Field(ge=0, le=120)
 
 
 class BudgetReference(Contract):
@@ -44,6 +50,19 @@ class BudgetReference(Contract):
     finding: Literal[
         "CHANGED", "UNCHANGED_IN_PAIR", "PARTIAL_RANK_COVERAGE", "NO_RANKED_CANDIDATES"
     ]
+    session_scope: BudgetSessionScope | None = Field(None, exclude_if=lambda value: value is None)
+
+
+def _brief_session_scope(brief: Brief) -> BudgetSessionScope | None:
+    profile = brief.us_equity_calendar or brief.us_native_index_calendar
+    evidence = brief.forecast_market
+    if profile is None or evidence is None:
+        return None
+    return BudgetSessionScope(
+        profile=profile,
+        instrument_id=evidence.instrument_id,
+        nominal_delay_minutes=evidence.nominal_delay_minutes,
+    )
 
 
 def budget_baseline_identity(brief: Brief) -> str:
@@ -76,9 +95,18 @@ def budget_baseline_identity(brief: Brief) -> str:
 
 
 def budget_cache_path(
-    root: Path, symbol: str, feed: str, adjustment: str, *, baseline_identity: str | None = None
+    root: Path,
+    symbol: str,
+    feed: str,
+    adjustment: str,
+    *,
+    baseline_identity: str | None = None,
+    session_scope: BudgetSessionScope | None = None,
 ) -> Path:
-    series = root / "search-budget" / digest((symbol, "1d", feed, adjustment))
+    identity = (symbol, "1d", feed, adjustment)
+    if session_scope is not None:
+        identity += (session_scope,)
+    series = root / "search-budget" / digest(identity)
     if baseline_identity is not None:
         return series / (digest(baseline_identity) + ".json")
     return series.with_suffix(".json")
@@ -105,6 +133,7 @@ def _in_scope(row: BudgetReference, brief: Brief) -> bool:
     return (
         (row.symbol, row.feed, row.adjustment, row.timeframe)
         == (brief.symbol, brief.feed, brief.adjustment, brief.timeframe)
+        and row.session_scope == _brief_session_scope(brief)
         and brief.last_bar_end_at is not None
         and row.last_end_at <= row.market_cutoff <= row.evidence_cutoff
         and row.last_end_at <= brief.last_bar_end_at
@@ -128,7 +157,10 @@ def _exact_clock(row: BudgetReference, brief: Brief) -> bool:
 
 def _select_reference(brief: Brief, cache_root: Path) -> tuple[BudgetReference, str] | None:
     series = (brief.symbol, brief.feed, brief.adjustment)
-    fallback_path = budget_cache_path(cache_root, *series)
+    scope_binding = _brief_session_scope(brief)
+    if scope_binding is None and (brief.us_equity_calendar or brief.us_native_index_calendar):
+        return None
+    fallback_path = budget_cache_path(cache_root, *series, session_scope=scope_binding)
     frozen = read_budget_reference(fallback_path)
     if frozen is not None and (frozen.mode != "FROZEN_DATA_REPLAY" or not _in_scope(frozen, brief)):
         frozen = None
@@ -138,7 +170,9 @@ def _select_reference(brief: Brief, cache_root: Path) -> tuple[BudgetReference, 
         if fallback_path.with_suffix("").is_dir() or (frozen and _exact_clock(frozen, brief)):
             identity = budget_baseline_identity(brief)
             exact = read_budget_reference(
-                budget_cache_path(cache_root, *series, baseline_identity=identity)
+                budget_cache_path(
+                    cache_root, *series, baseline_identity=identity, session_scope=scope_binding
+                )
             )
             for row in (exact, frozen):
                 if (

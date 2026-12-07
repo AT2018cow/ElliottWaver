@@ -117,46 +117,49 @@ def test_stage_exit_is_strict_at_the_boundary():
     assert outcome(149.99).status == "STAGE_EXIT_FIRST"
 
 
-def test_weekly_outlook_skips_the_current_week(monkeypatch):
-    from datetime import UTC, date, datetime, time
-    from types import SimpleNamespace
+def _outlook_test_calendar(days):
+    from datetime import UTC, datetime, time
 
-    from elliottwaver.data.calendar import Session
+    from elliottwaver.data.calendar import Session, TradingCalendar
+
+    return TradingCalendar(
+        sessions=tuple(
+            Session(
+                date=day,
+                open_at=datetime.combine(day, time(14, 30), tzinfo=UTC),
+                close_at=datetime.combine(day, time(21), tzinfo=UTC),
+            )
+            for day in days
+        ),
+        version="test-outlook-calendar",
+        verified_through=days[-1],
+    )
+
+
+def test_weekly_outlook_skips_the_current_week(monkeypatch):
+    from datetime import date, timedelta
+
     from elliottwaver.outlook import _periods
 
-    def session(day):
-        return Session(
-            date=day,
-            open_at=datetime.combine(day, time(14, 30), tzinfo=UTC),
-            close_at=datetime.combine(day, time(21), tzinfo=UTC),
-        )
-
     days = [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)]
+    next_monday = date(2026, 11, 23)
     days += [
-        date(2026, 11, 23) + __import__("datetime").timedelta(days=index) for index in range(10)
+        next_monday + timedelta(days=7 * week + weekday)
+        for week in range(2)
+        for weekday in range(5)
     ]
-    fake = SimpleNamespace(sessions=tuple(session(day) for day in days))
-    monkeypatch.setattr("elliottwaver.outlook.load_calendar", lambda *args, **kwargs: fake)
+    calendar = _outlook_test_calendar(days)
+    monkeypatch.setattr("elliottwaver.outlook.load_calendar", lambda *args, **kwargs: calendar)
     bundle = demo_bundle("AAPL")
-    periods, horizon, unit = _periods(bundle, date(2026, 11, 18), "1w")
+    periods, horizon, unit = _periods(bundle, days[0], "1w", calendar.sessions[0].close_at)
     assert horizon == 2 and unit == "WEEKS"
-    assert len(periods) == 2
-    assert periods[0].sessions[0] == date(2026, 11, 23)
+    assert [period.sessions for period in periods] == [tuple(days[3:8]), tuple(days[8:])]
 
 
 def test_daily_outlook_skips_holiday_sessions(monkeypatch):
-    from datetime import UTC, date, datetime, time
-    from types import SimpleNamespace
+    from datetime import date
 
-    from elliottwaver.data.calendar import Session
     from elliottwaver.outlook import _periods
-
-    def session(day):
-        return Session(
-            date=day,
-            open_at=datetime.combine(day, time(14, 30), tzinfo=UTC),
-            close_at=datetime.combine(day, time(21), tzinfo=UTC),
-        )
 
     days = [
         date(2026, 11, 16),
@@ -166,13 +169,12 @@ def test_daily_outlook_skips_holiday_sessions(monkeypatch):
         date(2026, 11, 23),
         date(2026, 11, 24),
     ]
-    fake = SimpleNamespace(sessions=tuple(session(day) for day in days))
-    monkeypatch.setattr("elliottwaver.outlook.load_calendar", lambda *args, **kwargs: fake)
+    calendar = _outlook_test_calendar(days)
+    monkeypatch.setattr("elliottwaver.outlook.load_calendar", lambda *args, **kwargs: calendar)
     bundle = demo_bundle("AAPL")
-    periods, horizon, unit = _periods(bundle, date(2026, 11, 16), "1d")
+    periods, horizon, unit = _periods(bundle, days[0], "1d", calendar.sessions[0].close_at)
     assert horizon == 5 and unit == "SESSIONS"
-    assert len(periods) == 5
-    assert date(2026, 11, 18) not in [period.sessions[0] for period in periods]
+    assert [period.sessions for period in periods] == [(day,) for day in days[1:]]
 
 
 def test_cn_split_settlement_matches_unsplit(tmp_path):

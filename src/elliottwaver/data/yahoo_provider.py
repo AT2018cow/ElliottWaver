@@ -75,6 +75,17 @@ class YahooIndexProvider:
             raise SourceError("ASSET_IDENTITY_MISMATCH: Yahoo chart lacks the requested symbol")
         return result
 
+    def native_vix_chart(self, instrument: Instrument) -> dict:
+        if not instrument.us_native_index_calendar or self.feed != "yahoo-index":
+            raise DataError("NATIVE_INDEX_SOURCE_MISMATCH")
+        result = self._instrument_chart(instrument, "1m")
+        meta = result["meta"]
+        if (meta.get("instrumentType"), meta.get("dataGranularity")) != ("INDEX", "1m"):
+            raise SourceError(
+                "NATIVE_INDEX_SOURCE_MISMATCH: Yahoo returned a different resolution or role"
+            )
+        return result
+
     def _daily(
         self,
         instrument: Instrument,

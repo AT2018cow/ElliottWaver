@@ -20,6 +20,7 @@ from elliottwaver.data.periods import (
 )
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
+from elliottwaver.data.us_book_receipts import SIPBookReceiptStore
 from elliottwaver.errors import DataError, InputError
 from elliottwaver.evaluation.forward import live_reports
 from elliottwaver.evaluation.index_execution import (
@@ -28,6 +29,8 @@ from elliottwaver.evaluation.index_execution import (
     replay_execution,
 )
 from elliottwaver.evaluation.index_plans import published_plan_transitions, settle_index_track
+from elliottwaver.evaluation.us_shadow import prepare_shadow_tape, quote_bin_coverage
+from elliottwaver.evaluation.us_shadow_prices import read_shadow_prices
 from elliottwaver.index_guidance import transition_plan_digest
 from elliottwaver.index_intraday import (
     ParentIssuance,
@@ -40,6 +43,8 @@ from elliottwaver.schemas.index_execution import (
     Split,
     ToolArchive,
     TradingProtocol,
+    USShadowArchive,
+    USShadowProtocol,
 )
 from elliottwaver.schemas.index_plan import PlanObservation
 from elliottwaver.util import atomic_write, canonical_json, digest, package_source_digest
@@ -56,8 +61,63 @@ def _fingerprint() -> dict:
     }
 
 
+def _signal_symbol(protocol: TradingProtocol) -> str:
+    mapping = protocol.mapping
+    return mapping.signal_symbol if isinstance(protocol, USShadowProtocol) else mapping.index_symbol
+
+
+def _signal_instrument(protocol: TradingProtocol):
+    instrument = route_symbol(_signal_symbol(protocol))
+    if isinstance(protocol, USShadowProtocol):
+        profile = protocol.mapping.signal_profile
+        return instrument.model_copy(
+            update={
+                "instrument_id": protocol.mapping.signal_instrument_id,
+                "us_equity_calendar": profile if profile == "nyse-arca-23h-v1" else None,
+                "us_native_index_calendar": profile if profile == "cboe-vix-spot-v6" else None,
+            }
+        )
+    return instrument
+
+
+def _signal_scope_matches(protocol, instrument):
+    if instrument.canonical_symbol != _signal_symbol(protocol):
+        return False
+    if isinstance(protocol, USShadowProtocol):
+        return (
+            instrument.instrument_id == protocol.mapping.signal_instrument_id
+            and (instrument.scoped_us_calendar or "regular") == protocol.mapping.signal_profile
+            and instrument.identity_verified
+        )
+    return instrument.scoped_us_calendar is None
+
+
+def _report_source_matches(protocol, brief, instrument):
+    return (
+        instrument.canonical_symbol == brief.symbol
+        and instrument.scoped_us_calendar
+        == (brief.us_equity_calendar or brief.us_native_index_calendar)
+        and (
+            not isinstance(protocol, USShadowProtocol)
+            or _signal_scope_matches(protocol, instrument)
+        )
+    )
+
+
 def _protocol(path: Path) -> TradingProtocol:
-    protocol = TradingProtocol.model_validate_json(path.read_bytes())
+    from json import loads
+
+    raw = path.read_bytes()
+    if loads(raw).get("kind") == "US_23H_SHADOW_EXECUTION":
+        protocol = USShadowProtocol.model_validate_json(raw)
+        instrument = _signal_instrument(protocol)
+        if (
+            instrument.canonical_symbol != protocol.mapping.signal_symbol
+            or instrument.market != "US"
+        ):
+            raise InputError("US shadow research requires one canonical US signal series")
+        return protocol
+    protocol = TradingProtocol.model_validate_json(raw)
     instrument = route_symbol(protocol.mapping.index_symbol)
     if (
         instrument.asset_type != "INDEX"
@@ -102,7 +162,7 @@ def _validate_seal(protocol, path, now):
     issued = datetime.fromisoformat(receipt["sealed_at"])
     if issued > now or issued >= protocol.grid[0].cutoff:
         raise InputError("Forward execution seal postdates its decision grid")
-    return identity
+    return identity, issued
 
 
 def _archives(directory: Path, protocol: TradingProtocol, *, forward: bool):
@@ -113,15 +173,15 @@ def _archives(directory: Path, protocol: TradingProtocol, *, forward: bool):
                 report.readable_at,
             )
             for report in live_reports(directory, allow_empty=True).values()
-            if report.brief.symbol == protocol.mapping.index_symbol
+            if _signal_scope_matches(protocol, report.analysis.instrument)
         }
     archives = {}
     for body in sorted(directory.rglob("brief.json")):
         if any(p.startswith(".") for p in body.relative_to(directory).parts[:-1]):
             continue
-        brief, _ = read_brief_report(body.parent)
+        brief, result = read_brief_report(body.parent)
         if (
-            brief.symbol != protocol.mapping.index_symbol
+            not _signal_scope_matches(protocol, result.instrument)
             or brief.mode != "FROZEN_DATA_REPLAY"
             or brief.retrospective
         ):
@@ -188,7 +248,13 @@ def _check_intraday_witness(plan, parent, issued, scan, received, track, store, 
         raise InputError("Intraday receipt does not match its preserved 15m evidence")
     daily = store.load(plan.input_snapshot_id)
     origin = ParentIssuance(parent.brief_digest, issued, daily, identity)
-    ready = max(scan.as_of, scan.generated_at) if scan.mode == "LIVE" else scan.as_of
+    ready = (
+        (scan.evidence_as_of or scan.as_of)
+        if scan.mode == "LIVE" and child.instrument.scoped_us_calendar
+        else max(scan.as_of, scan.generated_at)
+        if scan.mode == "LIVE"
+        else scan.as_of
+    )
     if ready > received:
         raise InputError("Intraday scan was not visible by its receipt cutoff")
     price_basis = verify_price_basis(
@@ -210,7 +276,9 @@ def _check_intraday_witness(plan, parent, issued, scan, received, track, store, 
                 raise InputError("Intraday receipt has no preserved 60m background") from exc
         if hourly.timeframe != "60m" or hourly.snapshot_id != hour.snapshot_id:
             raise InputError("Intraday receipt has a different 60m background")
-    derived = _check_track(plan, origin, child, hourly, ready)
+    derived = _check_track(plan, origin, child, hourly, ready, prior=track.prior_lifecycle)
+    if plan.intraday_binding is not None and track.lifecycle != derived.lifecycle:
+        raise InputError("Scoped intraday lifecycle differs from its preserved observations")
     pairs = {raw.bar_id: (bar, raw) for bar, raw in zip(child.bars, child.raw_bars, strict=True)}
     for item in track.variants:
         if item.status != "TRIGGERED":
@@ -231,7 +299,7 @@ def _check_intraday_witness(plan, parent, issued, scan, received, track, store, 
             raise InputError(
                 "Intraday trigger disagrees with its frozen method and preserved prices"
             )
-    return True
+    return child
 
 
 def _signal(
@@ -312,7 +380,7 @@ def _register_plans(
                 prepared = snapshot_store.load(brief.input_snapshot_id)
                 if (
                     prepared.timeframe != "1d"
-                    or prepared.instrument.canonical_symbol != brief.symbol
+                    or not _report_source_matches(protocol, brief, prepared.instrument)
                     or prepared.provenance.feed != brief.feed
                     or prepared.provenance.adjustment != brief.adjustment
                 ):
@@ -413,7 +481,7 @@ def _register_plans(
                 )
             baseline_source = snapshot_store.load(brief.input_snapshot_id)
             if (
-                baseline_source.instrument.canonical_symbol != brief.symbol
+                not _report_source_matches(protocol, brief, baseline_source.instrument)
                 or baseline_source.provenance.feed != brief.feed
                 or baseline_source.timeframe != "1d"
                 or baseline_source.provenance.adjustment != brief.adjustment
@@ -615,6 +683,22 @@ def _register_plans(
                     break
 
             candidates = intraday[(brief.brief_digest, plan.plan_id, plan.revision)]
+            if isinstance(protocol, USShadowProtocol):
+                _apply_scoped_intraday(
+                    candidates,
+                    plan,
+                    plan_row,
+                    brief,
+                    issued,
+                    cancelled,
+                    slot,
+                    by_split[slot.split],
+                    snapshot_store,
+                    live=source is None,
+                    verified_scans=verified_scans,
+                    data_cutoff=data_cutoff,
+                )
+                cancel_at = plan_row.get("execution_cancel_at", cancel_at)
             for method in ("TOUCH", "CLOSE", "RETEST"):
                 choices = [
                     (received, item, scan, t)
@@ -688,9 +772,128 @@ def _register_plans(
     return outcomes, plan_rows, by_split
 
 
+def _apply_scoped_intraday(
+    candidates,
+    plan,
+    row,
+    parent,
+    issued,
+    cancellations,
+    slot,
+    arms,
+    store,
+    *,
+    live,
+    verified_scans,
+    data_cutoff,
+):
+    if plan.intraday_binding is None:
+        return
+    identity = digest(plan)
+    admitted = []
+    prices = {}
+    for scan, received, track in sorted(candidates, key=lambda item: item[1]):
+        life = track.lifecycle
+        if life is None or not issued <= received <= min(slot.label_by, data_cutoff):
+            continue
+        active = life.observation.activation_at
+        exits = tuple(
+            step
+            for step in life.transitions
+            if step.to_state
+            in {"CANCELLED", "INVALIDATED", "STAGE_EXIT", "TARGET_REACHED", "AMBIGUOUS"}
+        )
+        if active is None and not exits:
+            continue
+        child = _check_intraday_witness(
+            plan, parent, issued, scan, received, track, store, live=live
+        )
+        verified_scans.add((identity, scan.brief_digest))
+        cancellations.extend(max(received, step.observable_at) for step in exits)
+        if active is not None and life.observation.quality in {"OK", "DATA_PENDING"}:
+            activation = next((t for t in life.transitions if t.to_state == "TRIGGERED"), None)
+            if activation is None or active != activation.observable_at:
+                raise InputError("Intraday activation lacks its preserved state transition")
+            ready = max(active, received)
+            if ready <= plan.activation_deadline and life.observation.due_at is not None:
+                admitted.append((ready, life.observation, scan.brief_digest))
+            for bar, raw in available_pairs(
+                child.bars,
+                child.raw_bars,
+                child.as_of,
+                observed_by=received if live else None,
+            ):
+                if bar.start_at >= active and coherent_bar_prices(bar, raw, plan.adjustment):
+                    prices.setdefault(
+                        bar.start_at, (bar, raw, max(received, bar_available(bar, raw, live)))
+                    )
+    cancel_at = min(cancellations, default=None)
+    if cancel_at is not None:
+        row["execution_cancel_at"] = cancel_at
+    prior = next((signal for signal in arms["FULL"] if signal.key == identity), None)
+    eligible = [item for item in admitted if cancel_at is None or item[0] < cancel_at]
+    selected = min(eligible, default=None, key=lambda item: item[0])
+    if selected is not None and (prior is None or selected[0] < prior.available_at):
+        ready, observation, receipt = selected
+        replacement = ExecutionSignal(
+            key=identity,
+            origin_digest=parent.brief_digest,
+            evidence_id=observation.activation_bar_id,
+            horizon=plan.horizon,
+            available_at=ready,
+            due_at=observation.due_at,
+            cancel_at=cancel_at,
+            holding_sessions=plan.holding_sessions,
+            label_by=slot.label_by,
+        )
+        row.update(
+            status="ACTIVATED_FOLLOW_UP_PENDING"
+            if observation.quality == "DATA_PENDING"
+            else "ACTIVATED",
+            observation=observation,
+            intraday_activation_report=receipt,
+            signal_excursion={
+                "unit": "USD_PRICE" if plan.equity else "INDEX_POINTS",
+                "value": _index_excursion(
+                    plan,
+                    observation.activation_price,
+                    observation.activation_at,
+                    min(observation.due_at, cancel_at or observation.due_at),
+                    prices,
+                    min(slot.label_by, data_cutoff),
+                    None,
+                ),
+            },
+        )
+    elif prior is not None and (cancel_at is None or prior.available_at < cancel_at):
+        replacement = prior.model_copy(update={"cancel_at": cancel_at})
+    else:
+        replacement = None
+    arms["FULL"] = [signal for signal in arms["FULL"] if signal.key != identity]
+    arms["FULL_TREND_FILTER"] = [
+        signal for signal in arms["FULL_TREND_FILTER"] if signal.key != identity
+    ]
+    if replacement is not None:
+        arms["FULL"].append(replacement)
+        trend = parent.index_context.trend if parent.index_context else None
+        row["trend_filter"] = (
+            "UNAVAILABLE"
+            if trend is None or trend.return_pct is None
+            else "PASS"
+            if trend.return_pct >= 0
+            else "FILTERED"
+        )
+        if row["trend_filter"] == "PASS":
+            arms["FULL_TREND_FILTER"].append(replacement)
+
+
 def _block_interval(book, comparison, sessions, protocol):
     def returns(ledger):
         marks = {point["session"]: point["net_value"] for point in ledger["nav"]}
+        if isinstance(protocol, USShadowProtocol) and any(
+            marks.get(day) is None for day in sessions
+        ):
+            return None
         result, previous = [], protocol.settings.capital
         for day in sessions:
             current = marks.get(day, previous)
@@ -698,7 +901,10 @@ def _block_interval(book, comparison, sessions, protocol):
             previous = current
         return result
 
-    paired = [a - b for a, b in zip(returns(book), returns(comparison), strict=True)]
+    first, second = returns(book), returns(comparison)
+    if first is None or second is None:
+        return None
+    paired = [a - b for a, b in zip(first, second, strict=True)]
     width = protocol.block_sessions
     if len(paired) < 2 * width:
         return None
@@ -721,7 +927,10 @@ def _book_summary(book, capital):
     peak = capital
     drawdown = Decimal(0)
     funds = [row["net_value"] for row in book["nav"]] + [book["final"]["net_value"]]
+    missing_marks = funds.count(None)
     for current in funds:
+        if current is None:
+            continue
         peak = max(peak, current)
         drawdown = max(drawdown, 1 - current / peak)
     rows = book["trade_paths"]
@@ -730,8 +939,9 @@ def _book_summary(book, capital):
         "positions": len(rows),
         "completed": len(pnl),
         "unclosed": len(rows) - len(pnl),
-        "net_return": book["final"]["net_value"] / capital - 1,
-        "max_drawdown": drawdown,
+        "net_return": funds[-1] / capital - 1 if funds[-1] is not None else None,
+        "max_drawdown": drawdown if not missing_marks else None,
+        **({"missing_valuation_count": missing_marks} if "book_admission" in book else {}),
         "worst_closed_pnl": pnl[0] if pnl else None,
         "turnover": sum((row["turnover"] for row in rows), Decimal(0)),
         "same_bar_conflicts": len(book["same_bar_conflicts"]),
@@ -782,31 +992,39 @@ def evaluate_index_trading(
     report_directory: Path,
     snapshot_directory: Path | None = None,
     tool_archive_path: Path | None = None,
+    quote_receipt_path: Path | None = None,
     seal_path: Path | None = None,
     only_split: Split | None = None,
     now: datetime | None = None,
 ) -> dict:
     protocol = _protocol(protocol_path)
+    shadow = isinstance(protocol, USShadowProtocol)
     now = now or datetime.now(UTC)
     forward = protocol.mode == "FORWARD"
-    seal_id = _validate_seal(protocol, seal_path, now) if forward else None
+    seal_id, sealed_at = _validate_seal(protocol, seal_path, now) if forward else (None, None)
+    if quote_receipt_path is not None and not (shadow and forward and tool_archive_path):
+        raise InputError("Raw quote receipts require a sealed US shadow study and tool archive")
     grid = tuple(slot for slot in protocol.grid if not only_split or slot.split == only_split)
     if not grid:
         raise InputError("The selected execution split has no registered issuance slots")
     boundary = next((slot.cutoff for slot in protocol.grid if slot.cutoff > grid[-1].cutoff), None)
-    index = route_symbol(protocol.mapping.index_symbol)
+    index = _signal_instrument(protocol)
     if not report_directory.is_dir():
         raise InputError("A directory of issued index reports is required")
     received = _archives(report_directory, protocol, forward=forward)
     store = SnapshotStore(snapshot_directory) if snapshot_directory else None
     archive = source = None
     tool_hash = None
+    book_evidence = price_evidence = None
+    claimed_book = 0
+    claimed_prices = 0
+    unsupported_actions = False
     if not forward:
         if store is None:
             raise InputError("Historical execution research requires the frozen snapshot store")
         source = store.load(protocol.index_snapshot_id)
         if (
-            source.instrument.canonical_symbol != index.canonical_symbol
+            not _signal_scope_matches(protocol, source.instrument)
             or source.timeframe != "1d"
             or source.provenance.feed != protocol.index_feed
             or source.provenance.adjustment != protocol.index_adjustment
@@ -815,13 +1033,55 @@ def evaluate_index_trading(
     if tool_archive_path:
         content = tool_archive_path.read_bytes()
         tool_hash = sha256(content).hexdigest()
-        archive = ToolArchive.model_validate_json(content)
+        archive = (USShadowArchive if shadow else ToolArchive).model_validate_json(content)
         if archive.mapping != protocol.mapping:
             raise InputError("ETF archive does not match the frozen mapping")
+        if shadow and archive.calendar_version != protocol.tool_calendar_version:
+            raise InputError("Shadow archive calendar does not match the sealed tool calendar")
         if forward and (archive.evidence != "RECEIVED" or archive.cutoff > now):
             raise InputError("Forward execution requires contemporaneously received ETF evidence")
         if not forward and tool_hash != protocol.tool_archive_sha256:
             raise InputError("Historical ETF archive is missing its matching frozen digest")
+        if shadow and forward:
+            if store is None or sealed_at is None:
+                raise InputError("Received shadow study requires its preserved snapshots and seal")
+            claimed_book, claimed_prices = len(archive.book_observations), len(archive.price_bars)
+            unsupported_actions = bool(archive.actions)
+            verified_book = ()
+            if quote_receipt_path is not None:
+                book_evidence = SIPBookReceiptStore(quote_receipt_path).read(
+                    archive.mapping,
+                    archive.capture_started_at,
+                    archive.cutoff,
+                    sealed_at=sealed_at,
+                )
+                verified_book = book_evidence.points
+                if claimed_book and archive.book_observations != verified_book:
+                    raise InputError(
+                        "Declared order book differs from the sealed raw receipt universe"
+                    )
+            verified_prices, verified_halts = (), ()
+            if archive.price_snapshot_ids:
+                price_evidence = read_shadow_prices(
+                    archive,
+                    store,
+                    archive.capture_started_at,
+                    archive.cutoff,
+                    sealed_at=sealed_at,
+                )
+                verified_prices, verified_halts = price_evidence.bars, price_evidence.halted
+                if claimed_prices and archive.price_bars != verified_prices:
+                    raise InputError("Declared raw OHLC differs from the preserved tool snapshots")
+                if archive.halts and set(archive.halts) != set(verified_halts):
+                    raise InputError("Declared tool halts differ from the preserved halt receipts")
+            archive = archive.model_copy(
+                update={
+                    "book_observations": verified_book,
+                    "price_bars": verified_prices,
+                    "halts": verified_halts,
+                    "actions": (),
+                }
+            )
 
     if not tool_archive_path and protocol.tool_archive_sha256:
         raise InputError("Frozen protocol requires the declared ETF archive")
@@ -833,7 +1093,7 @@ def evaluate_index_trading(
         received = {key: item for key, item in received.items() if item[1] <= data_cutoff}
     lower = grid[0].session
     upper = max(slot.label_by for slot in grid).astimezone(ZoneInfo(index.timezone)).date()
-    calendar = load_calendar(index, lower, upper)
+    calendar = load_calendar(index, lower, upper, clip_to_coverage=shadow)
     sessions = {s.date: s for s in calendar.sessions}
     if any(
         row.session not in sessions or row.cutoff < sessions[row.session].close_at for row in grid
@@ -860,13 +1120,62 @@ def evaluate_index_trading(
         "index": index.canonical_symbol,
         "tool": protocol.mapping.tool_symbol if archive else None,
         "tool_evidence": archive.evidence if archive else "UNAVAILABLE",
+        **(
+            {
+                "execution_version": "2.0",
+                "signal_profile": protocol.mapping.signal_profile,
+                "tool_profile": protocol.mapping.tool_profile,
+                "relationship": protocol.mapping.relationship,
+            }
+            if shadow
+            else {}
+        ),
         "status": "INDEX_ONLY" if archive is None else "INSUFFICIENT_EVIDENCE",
         "splits": {},
     }
+    if shadow and forward and archive is not None:
+        summary["tool_evidence"] = (
+            "DECLARED_UNVERIFIED"
+            if book_evidence is None
+            else "VERIFIED_RAW_BOOK"
+            if archive.book_observations
+            else "NO_ELIGIBLE_RAW_QUOTE"
+        )
+        summary["tool_receipt_audit"] = {
+            "book_status": "PACKETS_RECONCILED"
+            if book_evidence is not None
+            else "RAW_RECEIPTS_MISSING",
+            "book_packets": len(book_evidence.receipt_ids) if book_evidence is not None else 0,
+            "book_dispositions": book_evidence.dispositions if book_evidence is not None else {},
+            "declared_book_points": claimed_book,
+            "verified_book_points": len(archive.book_observations),
+            "price_status": "SNAPSHOTS_RECONCILED"
+            if price_evidence is not None
+            else "PRICE_RECEIPTS_MISSING",
+            "declared_price_bars": claimed_prices,
+            "verified_price_bars": len(archive.price_bars),
+            "price_revisions": price_evidence.revisions if price_evidence is not None else 0,
+            "verified_halts": len(archive.halts),
+            "declared_unverified_actions": unsupported_actions,
+        }
     if archive:
-        tool_sessions = load_calendar(index, archive.quotes[0].session, archive.quotes[-1].session)
+        if shadow:
+            tool = route_symbol(archive.mapping.tool_symbol).model_copy(
+                update={
+                    "us_equity_calendar": archive.mapping.tool_profile,
+                }
+            )
+            tool_sessions = load_calendar(
+                tool, protocol.tool_first_session, protocol.tool_last_session
+            )
+            if tool_sessions.version != protocol.tool_calendar_version:
+                raise InputError("Registered shadow calendar no longer matches the tool schedule")
+        else:
+            tool_sessions = load_calendar(
+                index, archive.quotes[0].session, archive.quotes[-1].session
+            )
         tool_calendar = {row.date: row for row in tool_sessions.sessions}
-        if any(
+        if not shadow and any(
             quote.session not in tool_calendar
             or (quote.start_at, quote.end_at)
             != (
@@ -876,7 +1185,7 @@ def evaluate_index_trading(
             for quote in archive.quotes
         ):
             raise InputError("ETF bars must match their exchange's full-session endpoints")
-        if any(
+        if not shadow and any(
             any(quote.start_at < action.effective_at < quote.end_at for quote in archive.quotes)
             for action in archive.actions
         ):
@@ -895,26 +1204,70 @@ def evaluate_index_trading(
             )
             if split_cutoffs[split] is not None:
                 end = min(end, split_cutoffs[split] - timedelta(microseconds=1))
-            quotes = tuple(
-                q for q in archive.quotes if start <= q.start_at and q.observed_at <= end
-            )
-            active = [
-                row.date
-                for row in calendar.sessions
-                if start <= row.open_at and row.close_at <= end
-            ]
-            missing = sorted(set(active) - {q.session for q in quotes})
-            if not quotes:
+            quote_source = archive.price_bars if shadow else archive.quotes
+            quotes = tuple(q for q in quote_source if start <= q.start_at and q.observed_at <= end)
+            if shadow:
+                points = tuple(
+                    q
+                    for q in archive.book_observations
+                    if start <= q.source_at <= q.observed_at <= end
+                )
+                marks = {
+                    day: p.close_at
+                    for day, row in tool_calendar.items()
+                    if protocol.tool_first_session <= day <= protocol.tool_last_session
+                    for p in row.phases
+                    if p.phase == protocol.clock.nav_mark and start <= p.close_at <= end
+                }
+                active = sorted(marks)
+                covered = {
+                    q.session for q in quotes if q.tradable and q.end_at == marks.get(q.session)
+                }
+                missing = sorted(set(active) - covered)
+            else:
+                active = [
+                    row.date
+                    for row in calendar.sessions
+                    if start <= row.open_at and row.close_at <= end
+                ]
+                missing = sorted(set(active) - {q.session for q in quotes})
+            if not shadow and not quotes or shadow and end < max(start, archive.capture_started_at):
                 summary["splits"][split] = {"status": "NO_TOOL_WINDOW", "missing_sessions": missing}
                 continue
-            window = archive.model_copy(update={"quotes": quotes, "cutoff": end})
+            if shadow:
+                window = archive.model_copy(
+                    update={
+                        "price_bars": quotes,
+                        "book_observations": points,
+                        "capture_started_at": max(start, archive.capture_started_at),
+                        "cutoff": end,
+                        "actions": tuple(a for a in archive.actions if a.known_at <= end),
+                        "halts": tuple(h for h in archive.halts if h.halt.observed_at <= end),
+                    }
+                )
+                tape = prepare_shadow_tape(
+                    window, protocol.clock, protocol.tool_first_session, protocol.tool_last_session
+                )
+            else:
+                window = archive.model_copy(update={"quotes": quotes, "cutoff": end})
+                tape = None
             arms = candidates[split]
             run_options = {"enforce_receipts": forward, "session_opens": opening_grid}
 
-            def run(arm, window=window, arms=arms, run_options=run_options, **options):
+            def run(arm, window=window, arms=arms, run_options=run_options, tape=tape, **options):
                 settings = protocol.settings
                 if arm == "BUY_HOLD":
                     settings = settings.model_copy(update={"risk_budget": settings.capital})
+                if shadow:
+                    return replay_execution(
+                        window,
+                        protocol.rules,
+                        settings,
+                        arms[arm],
+                        shadow_tape=tape,
+                        shadow_proxy=protocol.frozen_ohlc_proxy,
+                        **options,
+                    )
                 return replay_execution(
                     window, protocol.rules, settings, arms[arm], **run_options, **options
                 )
@@ -939,9 +1292,10 @@ def evaluate_index_trading(
             entries = matched_entries(base)
             books["FULL_DUAL_COST"] = run("FULL", cost_multiplier=2)
             books["FULL_DELAYED"] = run("FULL", execution_delay=1)
-            books["FULL_OPEN_PROXY"] = run("FULL", optimistic=True)
             books["FULL_TARGET_FIRST"] = run("FULL", target_first=True)
-            books["BUY_HOLD_OPEN_PROXY"] = run("BUY_HOLD", optimistic=True, hold_only=True)
+            if not shadow:
+                books["FULL_OPEN_PROXY"] = run("FULL", optimistic=True)
+                books["BUY_HOLD_OPEN_PROXY"] = run("BUY_HOLD", optimistic=True, hold_only=True)
             for alternative in EXIT_POLICIES[1:]:
                 books[f"EXIT_{alternative}"] = run(
                     "FULL", alternative=alternative, fixed_entries=entries
@@ -962,22 +1316,37 @@ def evaluate_index_trading(
             relevant = [row for row in outcomes if row["split"] == split and not row["purged"]]
             holdout_counts = Counter(row["status"] for row in relevant)
             time_coverage = holdout_counts["AVAILABLE"] / len(relevant) if relevant else 0
+            phase_coverage = (
+                quote_bin_coverage(tape, start, end, protocol.quote_bin_seconds) if shadow else None
+            )
+            enough_book = bool(phase_coverage) and all(
+                row["both"] / row["expected"] >= protocol.min_quote_bin_fraction
+                for row in phase_coverage.values()
+            )
             coverage = not missing and (
-                not forward
-                or all(
-                    not q.tradable
-                    or (
-                        q.opening_observed_at == q.start_at
-                        and q.bid
-                        and q.opening_volume is not None
+                enough_book
+                if shadow and forward
+                else shadow
+                or (
+                    not forward
+                    or all(
+                        not q.tradable
+                        or (
+                            q.opening_observed_at == q.start_at
+                            and q.bid
+                            and q.opening_volume is not None
+                        )
+                        for q in quotes
                     )
-                    for q in quotes
                 )
             )
             relevant_plan_sessions = {p["session"] for p in plan_rows if p["split"] == split}
             label_lengths = [
                 sum(
-                    slot.session < day and sessions[day].close_at <= slot.label_by for day in active
+                    slot.session < day and mark_by <= slot.label_by
+                    for day, mark_by in (
+                        marks.items() if shadow else ((d, sessions[d].close_at) for d in active)
+                    )
                 )
                 for slot in slots
                 if slot.session in relevant_plan_sessions
@@ -993,6 +1362,17 @@ def evaluate_index_trading(
                 reasons.append("DEVELOPMENT_OR_CALIBRATION")
             if archive.evidence == "SYNTHETIC":
                 reasons.append("SYNTHETIC_EVIDENCE")
+            if shadow and forward:
+                if book_evidence is None:
+                    reasons.append("BOOK_SOURCE_ATTESTATION_PENDING")
+                if price_evidence is None:
+                    reasons.append("PRICE_SOURCE_ATTESTATION_PENDING")
+                elif price_evidence.revisions:
+                    reasons.append("REVISED_TOOL_PRICE_EVIDENCE")
+                if unsupported_actions:
+                    reasons.append("CORPORATE_ACTION_ATTESTATION_PENDING")
+            if shadow and protocol.frozen_ohlc_proxy:
+                reasons.append("PRICE_PROXY_NOT_BOOK_EVIDENCE")
             if (
                 len({r["session"] for r in relevant if r["mature"]}) < protocol.min_holdout_sessions
                 or metrics["FULL"]["completed"] < protocol.min_holdout_trades
@@ -1024,9 +1404,11 @@ def evaluate_index_trading(
             ):
                 reasons.append("PAIRED_INCREMENT_NOT_ESTABLISHED")
             if (
-                metrics["FULL"]["max_drawdown"] > protocol.max_drawdown
+                metrics["FULL"]["max_drawdown"] is None
+                or metrics["FULL"]["max_drawdown"] > protocol.max_drawdown
                 or any(
-                    metrics[name]["net_return"] <= 0 for name in ("FULL_DUAL_COST", "FULL_DELAYED")
+                    metrics[name]["net_return"] is None or metrics[name]["net_return"] <= 0
+                    for name in ("FULL_DUAL_COST", "FULL_DELAYED")
                 )
                 or metrics["FULL"]["unclosed"]
             ):
@@ -1047,6 +1429,7 @@ def evaluate_index_trading(
                 "metrics": metrics,
                 "paired_exits": pairs,
                 "paired_daily_return_ci95": comparisons,
+                **({"quote_phase_coverage": phase_coverage} if shadow else {}),
             }
     summary["issuance_counts"] = dict(Counter(row["status"] for row in outcomes))
     summary["purged_issuances"] = sum(row["purged"] for row in outcomes)
@@ -1063,6 +1446,17 @@ def evaluate_index_trading(
             (brief.brief_digest, available) for brief, available in received.values()
         ),
         "calendar": calendar.version,
+        **(
+            {
+                "tool_book_receipts_sha256": digest(book_evidence.receipt_ids)
+                if book_evidence is not None
+                else None,
+                "tool_capture_started_at": archive.capture_started_at if archive else None,
+                "tool_price_snapshots": archive.price_snapshot_ids if archive is not None else (),
+            }
+            if shadow and forward
+            else {}
+        ),
     }
     summary["experiment_id"] = digest(identity)
     artifacts = {

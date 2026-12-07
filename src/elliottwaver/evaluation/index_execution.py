@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from typing import TYPE_CHECKING
 
 from elliottwaver.errors import InputError
 from elliottwaver.schemas.index_execution import (
@@ -15,8 +16,13 @@ from elliottwaver.schemas.index_execution import (
     FeeSchedule,
     ToolArchive,
     ToolQuote,
+    USShadowArchive,
+    USShadowObservation,
 )
 from elliottwaver.util import digest
+
+if TYPE_CHECKING:
+    from elliottwaver.evaluation.us_shadow import ShadowTape
 
 ZERO = Decimal(0)
 BPS = Decimal(10000)
@@ -44,9 +50,16 @@ def _fees(value: Decimal, rule: FeeSchedule, buy: bool, multiplier: int) -> dict
 
 
 def _price(
-    quote: ToolQuote, rule: FeeSchedule, policy: ExecutionPolicy, buy: bool, multiplier: int
+    quote: ToolQuote | USShadowObservation,
+    rule: FeeSchedule,
+    policy: ExecutionPolicy,
+    buy: bool,
+    multiplier: int,
 ) -> Decimal:
-    reference = (quote.ask if buy else quote.bid) or quote.open
+    reference = quote.ask if buy else quote.bid
+    if reference is None:
+        assert isinstance(quote, ToolQuote)
+        reference = quote.open
     direction = 1 if buy else -1
     adjusted = reference * (1 + direction * policy.slippage_bps * multiplier / BPS)
     return _round(adjusted, rule.tick, ROUND_CEILING if buy else ROUND_FLOOR)
@@ -76,6 +89,8 @@ class Position:
     last_exit: datetime | None = None
     exit_reason: str | None = None
     pending: tuple[str, int] | None = None
+    pending_at: datetime | None = None
+    complete_sessions: set[date] = field(default_factory=set)
     adjustments: list[tuple[datetime, Decimal, Decimal]] = field(default_factory=list)
     ranges: list[tuple[datetime, datetime, Decimal, Decimal]] = field(default_factory=list)
     matched_sales: list[dict] = field(default_factory=list)
@@ -159,6 +174,8 @@ def _close_instruction(
     alternative: ExitPolicy,
     optimistic: bool,
     lot: int,
+    *,
+    count_stagnation: bool = True,
 ) -> tuple[tuple[str, int] | None, bool]:
     stop = position.entry_price * (1 - policy.stop_pct)
     if alternative == "TRAILING":
@@ -176,10 +193,12 @@ def _close_instruction(
     low = quote.low * position.factor + position.dividends_per_original_share
     hit_stop, hit_target = low <= stop, high >= target
     ambiguous = hit_stop and hit_target
-    position.prior_highs.append((quote.end_at, quote.observed_at, high))
-    advanced = high >= position.high_water * (1 + policy.progress_pct)
-    position.stagnant = 0 if advanced else position.stagnant + 1
-    position.high_water = max(position.high_water, high)
+    if alternative == "TRAILING":
+        position.prior_highs.append((quote.end_at, quote.observed_at, high))
+    if count_stagnation:
+        advanced = high >= position.high_water * (1 + policy.progress_pct)
+        position.stagnant = 0 if advanced else position.stagnant + 1
+        position.high_water = max(position.high_water, high)
     if hit_stop and (not ambiguous or not optimistic or position.partial_done):
         return ("AMBIGUOUS_STOP_FIRST" if ambiguous else "STOP", position.quantity), ambiguous
     if hit_target and alternative in ("FIXED", "PARTIAL") and not position.partial_done:
@@ -189,13 +208,17 @@ def _close_instruction(
         return ("AMBIGUOUS_TARGET_FIRST" if ambiguous else "TARGET", position.quantity), ambiguous
     if hit_stop:
         return ("AMBIGUOUS_STOP_FIRST" if ambiguous else "STOP", position.quantity), ambiguous
-    if alternative == "STAGNATION" and position.stagnant >= policy.stagnant_sessions:
+    if (
+        count_stagnation
+        and alternative == "STAGNATION"
+        and position.stagnant >= policy.stagnant_sessions
+    ):
         return ("STAGNATION", position.quantity), ambiguous
     return None, ambiguous
 
 
 def replay_execution(
-    archive: ToolArchive,
+    archive: ToolArchive | USShadowArchive,
     rules: Sequence[FeeSchedule],
     policy: ExecutionPolicy,
     signals: Sequence[ExecutionSignal],
@@ -209,6 +232,8 @@ def replay_execution(
     hold_only: bool = False,
     fixed_entries: dict[str, tuple[str, int]] | None = None,
     session_opens: Sequence[tuple[date, datetime]] | None = None,
+    shadow_tape: "ShadowTape | None" = None,
+    shadow_proxy: bool = False,
 ) -> dict:
     """Process fills at witnessed openings and exit instructions on completed observations."""
     unique: dict[str, ExecutionSignal] = {}
@@ -222,51 +247,131 @@ def replay_execution(
     receivables = ZERO
     positions: dict[str, Position] = {}
     orders, ledger, nav, ambiguities = [], [], [], []
+    intraday_marks = []
     states = {}
+    shadow = isinstance(archive, USShadowArchive)
+    if shadow != (shadow_tape is not None) or shadow_proxy and not shadow:
+        raise InputError("A shadow archive requires its validated tape")
+    quotes = archive.price_bars if shadow else archive.quotes
+    if shadow_proxy and (archive.evidence == "RECEIVED" or archive.book_observations):
+        raise InputError("OHLC proxies require a separate non-received, book-free archive")
     # Snapshot account quantities at the valuation close, separately from price receipt.
     events = []
     valuation_accounts = {}
-    for quote in archive.quotes:
+    nav_schedule = dict(shadow_tape.nav_slots) if shadow_tape is not None else {}
+    allowed = defaultdict(list)
+    if shadow_proxy:
+        for day, start, end, _ in shadow_tape.execution_windows:
+            allowed[day].append((start, end))
+    observed_nav = set()
+    for quote in quotes:
         events.extend(
             [
-                (quote.start_at, 2, quote.quote_id, quote),
-                (quote.end_at, 3, quote.quote_id, quote),
+                (quote.end_at, -1 if shadow else 3, quote.quote_id, quote),
                 (quote.observed_at, 4, quote.quote_id, quote),
             ]
+        )
+        if shadow and quote.tradable and quote.end_at == nav_schedule.get(quote.session):
+            observed_nav.add(quote.session)
+        if (
+            not shadow
+            or shadow_proxy
+            and any(start <= quote.start_at < end for start, end in allowed[quote.session])
+        ):
+            events.append((quote.start_at, 5 if shadow else 2, quote.quote_id, quote))
+    if shadow_tape is not None:
+        for day, close in shadow_tape.nav_slots:
+            if day not in observed_nav and archive.capture_started_at <= close <= archive.cutoff:
+                events.append((close, -1, f"no-mark:{day}", day))
+        events.extend(
+            (p.observation.observed_at, 5, p.observation.observation_id, p.observation)
+            for p in shadow_tape.points
+            if p.status == "OBSERVABLE_BOOK"
         )
     for action in archive.actions:
         if action.effective_at <= archive.cutoff:
             events.append((action.effective_at, 0, action.action_id, action))
         if action.pay_at and action.pay_at <= archive.cutoff:
             events.append((action.pay_at, 1, action.action_id, action))
-    schedule = session_opens or [(q.session, q.start_at) for q in archive.quotes]
+    schedule = (
+        shadow_tape.session_opens
+        if shadow_tape is not None
+        else (session_opens or [(q.session, q.start_at) for q in quotes])
+    )
     index_by_session = {day: i for i, (day, _) in enumerate(schedule)}
     opening_times = [opened for _, opened in schedule]
     first_slot = {s.key: bisect_right(opening_times, s.available_at) for s in signals}
+    if shadow_tape is not None:
+        window_ends = [end for _, _, end, _ in shadow_tape.execution_windows]
+        for signal in signals:
+            index = bisect_right(window_ends, signal.available_at)
+            first_slot[signal.key] = (
+                index_by_session[shadow_tape.execution_windows[index][0]]
+                if index < len(window_ends)
+                else len(schedule)
+            )
     active_rules = {}
-    for quote in archive.quotes:
-        valid = [rule for rule in rules if rule.effective_from <= quote.session]
+    used_sessions = {quote.session for quote in quotes}
+    if shadow_tape is not None:
+        used_sessions.update(
+            p.observation.session for p in shadow_tape.points if p.status == "OBSERVABLE_BOOK"
+        )
+    for day in used_sessions:
+        valid = [rule for rule in rules if rule.effective_from <= day]
         if not valid:
-            raise InputError(f"No execution rule effective for {quote.session}")
-        active_rules[quote.quote_id] = max(valid, key=lambda rule: rule.effective_from)
+            raise InputError(f"No execution rule effective for {day}")
+        active_rules[day] = max(valid, key=lambda rule: rule.effective_from)
     if 2 * policy.slippage_bps >= BPS:
         raise InputError("doubled slippage must keep modeled bid prices positive")
     last_price, last_mark = None, None
     unpaid = defaultdict(lambda: ZERO)
     owned = set()
+    latest_fill = None
+    ready = []
+    signal_cursor = 0
+    ranges_by_session = defaultdict(dict)
 
-    def transact(now, quote, rule, signal, side, quantity, price, reason):
-        nonlocal cash
+    def nav_row(day, at, stamp, balances, price, *, quote_id=None):
+        marked_cash, marked_receivables, marked_quantity = balances
+        value = (
+            marked_quantity * price if price is not None else ZERO if not marked_quantity else None
+        )
+        return {
+            "session": day,
+            "at": at,
+            "mark_at": stamp,
+            "cash": marked_cash,
+            "market_value": value,
+            "receivables": marked_receivables,
+            "net_value": marked_cash + value + marked_receivables if value is not None else None,
+            "quantity": marked_quantity,
+            **(
+                {
+                    "status": "OBSERVED_MARK"
+                    if price is not None
+                    else "CASH_ONLY"
+                    if not marked_quantity
+                    else "PRICE_UNAVAILABLE",
+                    "quote_id": quote_id,
+                }
+                if shadow
+                else {}
+            ),
+        }
+
+    def transact(now, quote, quote_id, rule, signal, side, quantity, price, reason):
+        nonlocal cash, latest_fill
         fees = _fees(quantity * price, rule, side == "BUY", cost_multiplier)
         change = quantity * price
         cash_delta = (change if side == "SELL" else -change) - sum(fees.values())
         cash += cash_delta
+        latest_fill = now
         ledger.append(
             {
-                "fill_id": digest([signal.key, quote.quote_id, side]),
+                "fill_id": digest([signal.key, quote_id, side]),
                 "at": now,
                 "session": quote.session,
-                "quote_id": quote.quote_id,
+                "quote_id": quote_id,
                 "rule": rule.version,
                 "tool": archive.mapping.tool_symbol,
                 "signal_key": signal.key,
@@ -277,12 +382,39 @@ def replay_execution(
                 "cash_delta": cash_delta,
                 "cash": cash,
                 "reason": reason,
-                "price_evidence": "OPENING_BID_ASK" if quote.bid else "OPEN_PROXY",
+                "price_evidence": "OBSERVED_BOOK"
+                if isinstance(quote, USShadowObservation)
+                else (
+                    "SHADOW_OHLC_PROXY"
+                    if shadow
+                    else "OPENING_BID_ASK"
+                    if quote.bid
+                    else "OPEN_PROXY"
+                ),
+                **(
+                    {
+                        "quote_source_at": quote.source_at,
+                        "phase": quote.phase,
+                        "quote_receipt_sha256": quote.response_sha256,
+                        "venue": quote.ask_venue if side == "BUY" else quote.bid_venue,
+                    }
+                    if isinstance(quote, USShadowObservation)
+                    else {}
+                ),
             }
         )
         return cash_delta
 
     for now, event, identity, record in sorted(events, key=lambda item: item[:3]):
+        if event in {-1, 3}:
+            balances = (cash, receivables, sum(positions[key].quantity for key in owned))
+            if isinstance(record, date):
+                nav.append(
+                    nav_row(record, archive.cutoff if balances[2] else now, now, balances, None)
+                )
+            else:
+                valuation_accounts[identity] = balances
+            continue
         if event == 0:
             for key in sorted(owned):
                 position = positions[key]
@@ -348,16 +480,11 @@ def replay_execution(
             )
             continue
         quote = record
-        rule = active_rules[identity]
+        rule = active_rules[quote.session]
         session_index = index_by_session[quote.session]
-        if event == 3:
-            valuation_accounts[identity] = (
-                cash,
-                receivables,
-                sum(positions[key].quantity for key in owned),
-            )
-            continue
         if event == 4:
+            if shadow and alternative == "STAGNATION" and quote.tradable:
+                ranges_by_session[quote.session][(quote.start_at, quote.end_at)] = quote.high
             for key, position in positions.items():
                 if (
                     not quote.tradable
@@ -385,8 +512,48 @@ def replay_execution(
                     quote.end_at, position.latest_exit_bar or quote.end_at
                 )
                 instruction, ambiguous = _close_instruction(
-                    position, quote, policy, alternative, target_first, rule.lot
+                    position,
+                    quote,
+                    policy,
+                    alternative,
+                    target_first,
+                    rule.lot,
+                    count_stagnation=not shadow,
                 )
+                if shadow and alternative == "STAGNATION" and not instruction:
+                    observed = ranges_by_session[quote.session]
+                    needed = [
+                        slot
+                        for slot in shadow_tape.price_intervals[quote.session]
+                        if slot[0] >= position.acquired_at
+                    ]
+                    if (
+                        needed
+                        and quote.session not in position.complete_sessions
+                        and all(slot in observed for slot in needed)
+                    ):
+                        most_recent = max(position.complete_sessions, default=date.min)
+                        position.complete_sessions.add(quote.session)
+                        if quote.session > most_recent:
+                            high = max(
+                                observed[slot] * factor + dividend
+                                for slot in needed
+                                for factor, dividend in [
+                                    next(
+                                        (
+                                            (f, d)
+                                            for at, f, d in reversed(position.adjustments)
+                                            if at <= slot[0]
+                                        ),
+                                        (Decimal(1), ZERO),
+                                    )
+                                ]
+                            )
+                            progressed = high >= position.high_water * (1 + policy.progress_pct)
+                            position.stagnant = 0 if progressed else position.stagnant + 1
+                            position.high_water = max(position.high_water, high)
+                            if position.stagnant >= policy.stagnant_sessions:
+                                instruction = ("STAGNATION", position.quantity)
                 if ambiguous:
                     ambiguities.append(
                         {"signal_key": key, "quote_id": identity, "observed_at": now}
@@ -399,37 +566,52 @@ def replay_execution(
                     )
                 ):
                     position.pending = instruction
-            if last_mark is None or quote.end_at > last_mark:
+                    position.pending_at = now
+            if (not shadow or quote.tradable) and (last_mark is None or quote.end_at > last_mark):
                 last_price, last_mark = quote.close, quote.end_at
                 for action in sorted(archive.actions, key=lambda row: row.effective_at):
-                    if quote.end_at < action.effective_at <= now:
+                    if (
+                        quote.end_at < action.effective_at
+                        or shadow
+                        and quote.end_at == action.effective_at
+                    ) and action.effective_at <= now:
                         if action.kind == "SPLIT":
                             last_price /= action.amount
                         else:
                             last_price = max(ZERO, last_price - action.amount)
-            marked_cash, marked_receivables, marked_quantity = valuation_accounts.pop(identity)
-            market_value = marked_quantity * quote.close
-            nav.append(
-                {
-                    "session": quote.session,
-                    "at": now,
-                    "mark_at": quote.end_at,
-                    "cash": marked_cash,
-                    "market_value": market_value,
-                    "receivables": marked_receivables,
-                    "net_value": marked_cash + market_value + marked_receivables,
-                    "quantity": marked_quantity,
-                }
-            )
+            balances = valuation_accounts.pop(identity)
+            if not shadow or quote.tradable:
+                row = nav_row(
+                    quote.session, now, quote.end_at, balances, quote.close, quote_id=identity
+                )
+                if not shadow or quote.end_at == nav_schedule.get(quote.session):
+                    nav.append(row)
+                else:
+                    intraday_marks.append(row)
             continue
 
-        receipt_ok = quote.opening_observed_at == now or (
-            quote.opening_observed_at is None and not enforce_receipts
-        )
-        executable = quote.tradable and receipt_ok and (quote.bid is not None or optimistic)
-        capacity = _lots((quote.opening_volume or 0) * policy.max_open_participation, rule.lot)
-        if quote.opening_volume is None and optimistic and not enforce_receipts:
-            capacity = policy.quantity
+        book_point = isinstance(quote, USShadowObservation)
+        source_at = quote.source_at if book_point else quote.start_at
+        lower, upper = (None, None) if book_point else (quote.lower_limit, quote.upper_limit)
+        if book_point:
+            receipt_ok = executable = True
+            buy_capacity = _lots(quote.ask_size * policy.max_open_participation, rule.lot)
+            sell_capacity = _lots(quote.bid_size * policy.max_open_participation, rule.lot)
+        elif shadow_proxy:
+            receipt_ok = True
+            executable = quote.tradable
+            buy_capacity = sell_capacity = _lots(policy.quantity, rule.lot)
+        else:
+            receipt_ok = quote.opening_observed_at == now or (
+                quote.opening_observed_at is None and not enforce_receipts
+            )
+            executable = quote.tradable and receipt_ok and (quote.bid is not None or optimistic)
+            buy_capacity = sell_capacity = _lots(
+                (quote.opening_volume or 0) * policy.max_open_participation,
+                rule.lot,
+            )
+            if quote.opening_volume is None and optimistic and not enforce_receipts:
+                buy_capacity = sell_capacity = policy.quantity
         for key in sorted(owned):
             position = positions[key]
             signal = position.signal
@@ -449,19 +631,36 @@ def replay_execution(
             instruction = (forced, position.quantity) if forced else position.pending
             if not instruction:
                 continue
+            if shadow:
+                # A delayed book event does not attest liquidity after the instruction.
+                known = (
+                    signal.cancel_at
+                    if forced == "INDEX_EXIT"
+                    else signal.due_at
+                    if forced and position.last_holding_session is None
+                    else position.pending_at
+                    if not forced
+                    else None
+                )
+                if source_at <= position.acquired_at or known is not None and source_at <= known:
+                    continue
             reason, requested = instruction
-            price = _price(quote, rule, policy, False, cost_multiplier)
+            price = (
+                ZERO
+                if book_point and quote.bid is None
+                else _price(quote, rule, policy, False, cost_multiplier)
+            )
             # A complete liquidation can sell the odd lot created by a split.
             quantity = (
                 position.quantity
-                if requested >= position.quantity and capacity >= position.quantity
-                else _lots(min(requested, position.quantity, capacity), rule.lot)
+                if requested >= position.quantity and sell_capacity >= position.quantity
+                else _lots(min(requested, position.quantity, sell_capacity), rule.lot)
             )
             if (
                 not executable
                 or price <= 0
-                or (quote.lower_limit and price < quote.lower_limit)
-                or (quote.upper_limit and price > quote.upper_limit)
+                or (lower and price < lower)
+                or (upper and price > upper)
                 or session_index < position.sellable_session
                 or not quantity
                 or quantity * price
@@ -493,7 +692,7 @@ def replay_execution(
                 )
                 continue
             position.observe_range(price, price, now, anchor=now, through=now)
-            net_sale = transact(now, quote, rule, signal, "SELL", quantity, price, reason)
+            net_sale = transact(now, quote, identity, rule, signal, "SELL", quantity, price, reason)
             equivalent = quantity / position.factor
             original_value = equivalent * position.entry_price
             allocated_cost = position.entry_cost * equivalent / position.initial_quantity
@@ -517,16 +716,28 @@ def replay_execution(
             available_risk = position.risk * position.quantity / (position.quantity + quantity)
             position.risk = available_risk
             position.last_exit, position.exit_reason = now, reason
-            capacity -= quantity
+            sell_capacity -= quantity
+            if not shadow:
+                buy_capacity = sell_capacity
             if reason == "PARTIAL_TARGET" and quantity == requested:
                 position.partial_done, position.pending = True, None
             else:
                 position.pending = (reason, min(position.quantity, requested - quantity))
+                position.pending_at = now
             if not position.quantity:
                 owned.remove(key)
 
+        if shadow:
+            while signal_cursor < len(signals) and signals[signal_cursor].available_at < now:
+                ready.append(signals[signal_cursor])
+                signal_cursor += 1
+            ready = [s for s in ready if s.key not in states]
         eligible = sorted(
-            (s for s in signals if s.key not in states and s.available_at < now),
+            (
+                s
+                for s in (ready if shadow else signals)
+                if s.key not in states and s.available_at < now
+            ),
             key=lambda s: (priority[s.horizon], s.available_at, s.key),
         )
         for signal in eligible:
@@ -543,8 +754,12 @@ def replay_execution(
                     else "NO_ENTRY_BEFORE_DEADLINE"
                 )
                 continue
-            if session_index - first_slot[key] >= policy.entry_sessions + execution_delay:
+            if session_index - first_slot[key] >= policy.entry_sessions + (
+                0 if shadow else execution_delay
+            ):
                 states[key] = "ENTRY_WINDOW_EXPIRED"
+                continue
+            if shadow and (source_at <= signal.available_at or session_index < first_slot[key]):
                 continue
             if fixed_entries is not None and (
                 key not in fixed_entries or identity != fixed_entries[key][0]
@@ -566,15 +781,27 @@ def replay_execution(
                     }
                 )
                 continue
+            if shadow and not buy_capacity:
+                orders.append(
+                    {
+                        "signal_key": key,
+                        "at": now,
+                        "quote_id": identity,
+                        "side": "BUY",
+                        "status": "NO_VOLUME",
+                    }
+                )
+                continue
             price = _price(quote, rule, policy, True, cost_multiplier)
             exceeds_chase = price > policy.max_entry_price
+            chase_reason = "TOOL_CHASE_LIMIT" if shadow else "ETF_CHASE_LIMIT"
             if exceeds_chase:
-                states[key] = "ETF_CHASE_LIMIT"
+                states[key] = chase_reason
             if (
                 exceeds_chase
                 or price <= 0
-                or (quote.lower_limit and price < quote.lower_limit)
-                or (quote.upper_limit and price > quote.upper_limit)
+                or (lower and price < lower)
+                or (upper and price > upper)
             ):
                 orders.append(
                     {
@@ -582,13 +809,13 @@ def replay_execution(
                         "at": now,
                         "quote_id": identity,
                         "side": "BUY",
-                        "status": "ETF_CHASE_LIMIT" if exceeds_chase else "PRICE_LIMIT",
+                        "status": chase_reason if exceeds_chase else "PRICE_LIMIT",
                     }
                 )
                 continue
             requested = fixed_entries[key][1] if fixed_entries is not None else policy.quantity
             remaining_risk = policy.risk_budget - sum(positions[k].risk for k in owned)
-            high, low = _lots(min(requested, capacity), rule.lot) // rule.lot, 0
+            high, low = _lots(min(requested, buy_capacity), rule.lot) // rule.lot, 0
             risk_per_share = price * policy.stop_pct
             exit_price = max(rule.tick, price * (1 - policy.stop_pct))
             while low < high:
@@ -615,7 +842,7 @@ def replay_execution(
                         "at": now,
                         "quote_id": identity,
                         "side": "BUY",
-                        "status": "NO_VOLUME" if not capacity else "CASH_OR_RISK_LIMIT",
+                        "status": "NO_VOLUME" if not buy_capacity else "CASH_OR_RISK_LIMIT",
                     }
                 )
                 continue
@@ -631,7 +858,17 @@ def replay_execution(
                     }
                 )
                 continue
-            cost = -transact(now, quote, rule, signal, "BUY", quantity, price, "INDEX_ACTIVATION")
+            cost = -transact(
+                now,
+                quote,
+                identity,
+                rule,
+                signal,
+                "BUY",
+                quantity,
+                price,
+                "SIGNAL_ACTIVATION" if shadow else "INDEX_ACTIVATION",
+            )
             risk = (
                 quantity * risk_per_share
                 + cost
@@ -656,12 +893,27 @@ def replay_execution(
             )
             owned.add(key)
             states[key] = "FILLED" if requested == quantity else "PARTIALLY_FILLED"
-            capacity -= quantity
+            buy_capacity -= quantity
     # Apply already received payments after the final mark without relabeling their receipt date.
-    market_value = sum((positions[key].quantity * last_price for key in owned), ZERO)
+    quantity = sum(positions[key].quantity for key in owned)
+    market_value = (
+        None
+        if shadow and quantity and (last_mark is None or latest_fill > last_mark)
+        else quantity * last_price
+        if quantity
+        else ZERO
+    )
     return {
         "policy": alternative,
-        "opening_model": "OPEN_PROXY_WHEN_MISSING" if optimistic else "BID_ASK_ONLY",
+        "opening_model": (
+            "SHADOW_OHLC_PROXY"
+            if shadow_proxy
+            else "OBSERVED_BOOK"
+            if shadow
+            else "OPEN_PROXY_WHEN_MISSING"
+            if optimistic
+            else "BID_ASK_ONLY"
+        ),
         "same_bar_model": "TARGET_FIRST" if target_first else "STOP_FIRST",
         "orders": orders,
         "fills_and_actions": ledger,
@@ -683,12 +935,21 @@ def replay_execution(
         ],
         "same_bar_conflicts": ambiguities,
         "nav": sorted(nav, key=lambda row: row["session"]),
+        **(
+            {
+                "intraday_marks": sorted(intraday_marks, key=lambda row: row["mark_at"]),
+                "book_admission": dict(Counter(point.status for point in shadow_tape.points)),
+            }
+            if shadow
+            else {}
+        ),
         "final": {
             "cash": cash,
             "market_value": market_value,
             "receivables": receivables,
-            "net_value": cash + market_value + receivables,
-            "quantity": sum(positions[key].quantity for key in owned),
+            "net_value": cash + market_value + receivables if market_value is not None else None,
+            "quantity": quantity,
+            **({"mark_at": last_mark if market_value is not None else None} if shadow else {}),
         },
     }
 

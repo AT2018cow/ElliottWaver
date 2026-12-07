@@ -268,6 +268,18 @@ ETF 输入是 1.0 版 `ToolArchive` JSON。顶层包含 `mapping`、`cutoff`、`
 
 输出 `issuance_grid.json` 记录按时、窗口外、漏发、待到期及跨段剔除。`plans.json` 可回溯预案与指数点位，`books.json` 逐笔记录各组订单、成交、费用、权益、持仓及净值，`summary.json` 给出比较、压力和配对退出结果。`manifest.json` 记录输入、源码、依赖及产物摘要。按摘要复验账本并记录证据来源。封存文件由本地系统生成，正式留存时应一并保存预先写入的时间证据。
 
+### 美股 23 小时影子执行
+
+同一研究命令可读取 `kind: US_23H_SHADOW_EXECUTION`、`version: "2.0"`。`mapping.relationship` 选择 `SELF` 或 `INDEX_TO_ETF`，信号主体和执行工具各有独立的标的 ID、时段和 feed。冻结登记还包含 `tool_first_session`、`tool_last_session`、`tool_calendar_version`，以及 `clock.allowed_phases`、`clock.nav_mark`、`clock.max_quote_age_seconds`。`index_feed` 和 `index_adjustment` 在这版仍是研究协议中信号 feed 和复权的字段名，并与 `mapping` 逐项核对。常规日开盘研究仍用原 1.0 协议。
+
+工具档案 2.0 的 `price_bars` 只装原始周期 OHLC，`book_observations` 单独保留源戳、实收、回应摘要、两侧价和各自的可见股数。买入走卖盘，卖出走买盘，两侧容量不得共用。迟到的旧报价不能给后来才可读的信号或退出指令成交。模拟延迟跳过真正有机会成交的盘口，不把无量、陈旧或停牌算作一次机会。资金、股数和权益在约定的收盘时刻冻结，迟收的原始收盘价仅给该账户截面估值。`nav` 每会话一行，`intraday_marks` 单列临时估值，缺价保留并停止该对照的统计推断。标记 `frozen_ohlc_proxy: true` 只能跑独立、无盘口的冻结价情景，不能作为前向成交证据。
+
+2.0 用于本地影子回放，不提交订单。先封存执行协议，在采集窗口内运行 `elliottwaver data capture-us-book SPY` 并保留其 SQLite 原件。前向评分向原研究命令另传 `--quote-receipts <缓存目录>/us-sip-book.sqlite3`。工具描述档必须固定标的映射、时段、档案截止和原始价栏周期，`price_snapshot_ids` 登记 `--snapshot-store` 内原始价格快照。`book_observations` 和 `price_bars` 可留空让评估独立还原。若提供这两组值，必须与还原的全部证据一致。仅自报 `RECEIVED` 不能证明盘口可用。未提交原件时保留研究分母，但不使用档案自报的报价或收盘进入模拟。已申报但未经复核的公司行动不算已核实的账户权益。
+
+逐次检查真正在封存后请求及发生的行情、报文摘要、时段及实际可读时钟。重复报价保留最早实收时刻。价格修订不倒改原轨迹，另列为未通过的证据。以 `quote_bin_seconds` 和 `min_quote_bin_fraction` 登记每个开放阶段的报价覆盖。完整时槽无人报价也计入分母。买卖两侧均可见的时槽才计入对应阶段的覆盖门槛。覆盖率衡量本机采样，不能证明两次采样之间没有其他可成交机会。
+
+Alpaca 的 CTA／UTP 源自 2025 年 11 月 3 日改以股为单位，流式字段表仍有旧表述，不能据此把当前 SIP 股数乘为整手。免费夜盘的指示价和单独的 BOATS 源也不能冒充交易所 SIP。 [Alpaca 股数变更](https://docs.alpaca.markets/us/v1.1/changelog/marketdata-bid-and-ask-size-display-change) · [实时流字段](https://docs.alpaca.markets/us/docs/real-time-stock-pricing-data) · [夜盘接口及来源](https://docs.alpaca.markets/us/docs/245-trading-for-trading-api)
+
 ## 单指数盘中概率研究
 
 [盘中 v5 前向协议模板](single-index-intraday-holdout-v5-template.json) 以一个指数为例展示字段。`feature_version: "5"` 启用有符号门槛距离、条件是否存在、比较符、价格口径、背景周期及方向、冲突和数据年龄。价格基线保留相同的价格几何和缺失标记。`samples[].source_timeframe` 与事件的分钟周期相同，五种周期各有推进先达、目标先达两项 5 根 K 线事件。沿用 V1 定义，同根歧义计为未确认成功，未知缺口及未到期结果保持待核。正式评分只采用已经收到完整 5 根输入的标签。
@@ -298,3 +310,35 @@ ETF 输入是 1.0 版 `ToolArchive` JSON。顶层包含 `mapping`、`cutoff`、`
 单指数样本用于历史诊断和策略研究。分钟模型的操作性门槛要求至少 50 个测试样本、10 个交易日及 5 个标的，并通过校准和三种基线比较。指数模型还逐个检查目标指数的留出表现，并保留该指数自己的校准分箱。简报显示的概率同时通过合并样本和该指数分箱。注册表在决策时查验标的、周期、feed、复权、卡片、批准和到期时间。模型注册和简报显示继续使用现有入口。
 
 合成回归和冻结行情验证可在本地运行。前向质量要用真实留出期间逐次采集的资料，采集环境可以是本地主机或服务器。若专门验收 Modal 部署，另核对实际自然调度与业务发行回执。
+
+### 美股全时段与原生指数评估网格
+
+安装包和目标账户的前向签收使用独立的交易周协议。它不等同于事件概率留出、盘口执行研究或冻结回放。 [美股全时段前向验收登记](us23h-forward.md)
+
+全时段股票、ETF 及有独立扩展发布时段的原生指数，样本另填 `session_scope`。登记 `profile`、`instrument_id`、`feed`、`adjustment`、`nominal_delay_minutes`，并将同标的 `load_calendar(instrument, grid.start, grid.end).version` 写入 `calendar_version`。历史数据源和每份发行的原始快照均须与登记的口径一致。同一标的的常规、全时段以及不同来源回执不互用。盘中用 `EVERY_BAR`，日线用 `EVERY_SESSION`，周线用 `LAST_SESSION_OF_WEEK`。分钟步长从应有槽计算，不从有价记录计算。夜间起点按纽约交易日归属。发布边界未核的一天单列，不为它补造时槽，也不把包含该日的一周当作完整周。
+
+全时段前向协议另外固定 `grid.receipt_grace_minutes` 和带时区的 `grid.outcome_as_of`。宽限自应有栏的名义可用时刻起算，而非自数据响应起算。迟到发行保留摘要和可读时间，未到宽限和已过宽限未发分开记录。空发行目录仍产出完整应发网格，匹配数为零不能用于前向评分。结果中的 `scoped_grid` 单列行情和发行两个分母。行情或无成交证据迟收到不能倒填。经验证确无成交的槽在可用后可覆盖仅触价标签，不能替代需要实际收盘价的槽。标签仍等满原五槽，最后证据迟到只影响标签可用时刻，不移动观察窗或到期栏。
+
+新全时段日／周简报的长周期标签也从首次可读后尚未开场的完整周期开始。用实际可读时刻复核冻结日期时，不替一个已经开场的发行窗换期。结果快照缺少可比复权见证时，保留已验证的原发行，价格结果单列待核。
+
+训练和评分把常规、全时段股票／ETF 以及原生扩展指数分别建组。全时段候选另绑定每个代码的独立资产身份及名义延迟，不能借用常规模型。分割边界和前向封存按首个尚未开场的交易会话检查，例如周一交易日的样本从周日夜盘归入周一。标签成熟跨到下一分割的夜盘开场时不得计入前一段。新口径在完成各阶段独立留出及分箱验收前不发布概率。
+
+同一个开发研究包含多口径时，`train_forecasts.py freeze` 可加 `--session-profile nyse-arca-23h-v1 --nominal-delay-minutes 20` 选择准确队列。常规队列用 `--session-profile regular`，原生 VIX 队列用 `--session-profile cboe-vix-spot-v6`。开发集上的校准结果是研究证据，不是可注册批准。
+
+评分从信号栏的实际起止区间归属阶段，不用简报可读时间所在的阶段。股票盘中分夜盘、盘前、常规和盘后，原生 VIX 分全球与常规发布时段，日和周按各自完整周期。`phase_holdout` 按标的和阶段保留分母、校准、基线改善区间、支持档和不足原因。零样本阶段也保留。VIX 原生发布口径是单指数研究，不用其他指数或 ETF 凑标的数，仍须通过时间留出、分箱和基线改进门槛。留出封存核对真实开场时刻，登记时间必须晚于精确的 `holdout_cutoff_at`，不允许用审批日覆盖前一晚的夜盘。服务时同时核对总体与该标的、该阶段的分箱；相邻阶段、别的标的和常规模型不能补证。此处的工程及合成验收不代表已取得真实模型批准。
+
+### 美股全时段理论回放与匿名盲标
+
+新理论网格使用 `protocol_version: "2"`。保留 v1 协议的基线、切分和性能登记，并为每个样本增加 `asset_type`。全时段样本另加 `session_scope.profile`、`instrument_id`、`nominal_delay_minutes` 和 `calendar_version`。最后一项取 `load_calendar(instrument, development[0], holdout[1]).version`，这是**已登记研究区间**的日历摘要，不一定等于原快照较长区间的摘要。常规样本不填 `session_scope`，不会借用全时段日历。原有 v1 固定网格、摘要与档案仍可读。
+
+`freeze_wave_theory_grid.py` 对盘中每个阶段登记第二栏和倒数第二栏，若两者重合只登记一次。统一用纽约交易日，周日夜盘可属于周一。日栏和完整周各自登记。缺栏、未到可用时刻、已核无成交和日历未核分别留证。合订周核对原始日栏及最后一条日线见证。回放按冻结栏的原始 ID 和截止裁剪，`phase_coverage` 保留各阶段的网格分母。旧基线 wheel 无法解析新口径时标为不可配对；可以同一候选版本在相同市场时钟下分别分析常规与全时段，不能把不同价格坐标或不可用样本强行当成配对。
+
+```bash
+.venv/bin/python scripts/freeze_wave_theory_grid.py --protocol "$PROTOCOL" --output "$GRID"
+.venv/bin/python scripts/verify_wave_theory_prefix.py --protocol "$PROTOCOL" --grid "$GRID" \
+  --scoped-slot "$DEVELOPMENT_SLOT" --output reports/scoped-prefix
+```
+
+用 `compare_search_usability.py` 比较搜索预算时，注册的 `source.session_scope.calendar_version` 绑定**源快照**的日历摘要，并明确 `signal_phase`、`signal_bar_id`、`prepared_start`、`request.bar_end_at`。全时段日线的缓存旁注按标的、来源、资产 ID、时段版本及延迟分开，不影响预案或概率。
+
+盲标 JSON 模板不包含真实日期时间、标的、输入哈希、未来价格或引擎候选。价格表保留相对会话、阶段、栏时长和空档。对外只提供 `review/`，其同级私有回执留在研究者手中。正式留出仍须先使用 `wave_theory_blind.py seal`。对同一个价格区间重新导出的匿名编号可以不同，导入仍识别原案例并在原切分去重。重复标注冲突和跨切分复用会拒绝。训练及一致性报告按标的、口径、周期、阶段和来源分组。识别认可和价格事件概率分开登记，合成夹具不会授予任何真实批准。

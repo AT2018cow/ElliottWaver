@@ -1,14 +1,25 @@
 from collections.abc import Sequence
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from elliottwaver.timeframes import Timeframe, normalize_timeframe
+from elliottwaver.data.us_index_calendar import VIX_GTH, VIX_RTH
+from elliottwaver.timeframes import Timeframe, minutes, normalize_timeframe
 from elliottwaver.util import digest
 
 Market = Literal["CN", "US", "CONTINUOUS"]
 AssetType = Literal["EQUITY", "INDEX", "CONTINUOUS"]
+USEquityCalendar = Literal["nyse-arca-23h-v1"]
+USNativeIndexCalendar = Literal["cboe-vix-spot-v6"]
+USSessionMode = Literal["regular", "exchange-23h", "native", "auto"]
+USStatusFeed = Literal["sip", "delayed_sip"]
+US_SIP_STATUS_ACTIONS = {
+    "A": {"2": "HALT", "3": "RESUME"},
+    "B": {"2": "HALT", "3": "RESUME"},
+    "C": {"H": "HALT", "P": "HALT", "Q": "QUOTE_ONLY", "T": "RESUME"},
+}
 PriceRangeSource = Literal["OHLC", "CLOSE_ONLY", "COMPONENT_EXTREMA", "AGGREGATED_UNVERIFIED"]
 WICK_UNVERIFIED = "UNVERIFIED_OHLC_RANGE"
 
@@ -122,6 +133,12 @@ class Instrument(Contract):
     continuous_calendar: ContinuousCalendar | None = Field(
         None, exclude_if=lambda value: value is None
     )
+    us_equity_calendar: USEquityCalendar | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    us_native_index_calendar: USNativeIndexCalendar | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def calendar_scope(self):
@@ -129,7 +146,24 @@ class Instrument(Contract):
             raise ValueError("continuous instruments must declare their calendar")
         if self.market == "CONTINUOUS" and self.timezone != "UTC":
             raise ValueError("continuous instruments use UTC timestamps")
+        if self.us_equity_calendar is not None and (
+            self.market != "US"
+            or self.asset_type != "EQUITY"
+            or self.timezone != "America/New_York"
+        ):
+            raise ValueError("a US equity calendar requires a New York equity or ETF")
+        if self.us_native_index_calendar and (
+            self.market != "US"
+            or self.canonical_symbol != "VIX"
+            or self.provider_symbol != "^VIX"
+            or self.timezone != "America/New_York"
+        ):
+            raise ValueError("the VIX spot calendar requires the native New York series")
         return self
+
+    @property
+    def scoped_us_calendar(self) -> USEquityCalendar | USNativeIndexCalendar | None:
+        return self.us_equity_calendar or self.us_native_index_calendar
 
     @property
     def asset_type(self) -> AssetType:
@@ -274,15 +308,275 @@ class Provenance(Contract):
     warnings: tuple[str, ...] = ()
     daily_fallback: DailyFallbackAudit | None = Field(None, exclude_if=lambda value: value is None)
     frozen_source: bool = Field(False, exclude_if=lambda value: not value)
+    provider_adjustment_generation: str | None = Field(
+        None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
+    nominal_session_delay_minutes: int | None = Field(
+        None, ge=0, le=120, exclude_if=lambda value: value is None
+    )
+    alpaca_account_binding: str | None = Field(
+        None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def fallback_source(self):
+        if self.alpaca_account_binding and (
+            self.provider != "alpaca"
+            or self.feed != "sip"
+            or self.session_profile != "nyse-arca-23h-v1"
+        ):
+            raise ValueError("account-qualified provenance requires the Alpaca SIP 23-hour source")
         if self.daily_fallback and (
             self.provider != self.daily_fallback.selected_feed
             or self.feed != self.daily_fallback.selected_feed
             or self.fetched_at != self.daily_fallback.candidate_received_at
         ):
             raise ValueError("fallback audit does not match the actual source and receipt")
+        return self
+
+
+class NoTradeInterval(Contract):
+    """A completed interval with no prints eligible for the source price bar."""
+
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+    session_date: date
+    available_at: AwareDatetime
+    observed_at: AwareDatetime
+    receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    excluded_prints: int = Field(0, ge=0, exclude_if=lambda value: not value)
+    halt_evidence_ids: tuple[str, ...] = Field((), exclude_if=lambda value: not value)
+
+    @field_validator("start_at", "end_at", "available_at", "observed_at")
+    @classmethod
+    def utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if not self.start_at < self.end_at <= self.available_at or (
+            self.observed_at < (self.end_at if self.halt_evidence_ids else self.available_at)
+        ):
+            raise ValueError("invalid no-trade interval or receipt time")
+        if self.halt_evidence_ids != tuple(sorted(set(self.halt_evidence_ids))):
+            raise ValueError("halt evidence identifiers must be distinct and ordered")
+        return self
+
+    @property
+    def usable_at(self) -> datetime:
+        return max(self.available_at, self.observed_at)
+
+
+class USOfficialClose(Contract):
+    """A raw listing-market close print, separate from all OHLC closes."""
+
+    symbol: str
+    asset_id: str = Field(min_length=1)
+    session_date: date
+    core_close_at: AwareDatetime
+    source_at: AwareDatetime
+    observed_at: AwareDatetime
+    listing_exchange: str = Field(min_length=1)
+    venue: str = Field(min_length=1, max_length=1)
+    tape: Literal["A", "B", "C"]
+    condition: Literal["M", "9"]
+    trade_id: int = Field(ge=0, strict=True)
+    price: float = Field(gt=0)
+    receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("core_close_at", "source_at", "observed_at")
+    @classmethod
+    def utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def validate_identity_and_clocks(self):
+        if not self.core_close_at <= self.source_at <= self.observed_at:
+            raise ValueError("invalid official close source or receipt clock")
+        return self
+
+    @property
+    def evidence_id(self) -> str:
+        return digest(self.model_dump(exclude={"observed_at", "receipt_sha256"}))
+
+
+class USHaltUpdate(Contract):
+    """One listing-tape status message captured on a continuous SIP connection."""
+
+    symbol: str
+    asset_id: str
+    capture_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    feed: USStatusFeed = "sip"
+    tape: Literal["A", "B", "C"]
+    action: Literal["HALT", "QUOTE_ONLY", "RESUME"]
+    status_code: str = Field(min_length=1, max_length=1)
+    reason_code: str
+    announced_at: AwareDatetime
+    effective_at: AwareDatetime
+    observed_at: AwareDatetime
+    receipt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("announced_at", "effective_at", "observed_at")
+    @classmethod
+    def utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def valid_update(self):
+        if (
+            not self.asset_id.startswith("alpaca:")
+            or US_SIP_STATUS_ACTIONS[self.tape].get(self.status_code) != self.action
+            or self.announced_at != self.effective_at
+            or self.observed_at < self.announced_at
+        ):
+            raise ValueError("invalid SIP halt identity or announcement/receipt clock")
+        return self
+
+    @property
+    def evidence_id(self) -> str:
+        return digest([self.asset_id, self.feed, self.capture_id, self.receipt_sha256])
+
+    @property
+    def sip_wide_stop(self) -> bool:
+        if self.action != "HALT":
+            return False
+        if self.tape in {"A", "B"}:
+            return self.reason_code in {"M", "1", "2", "3"}
+        return self.reason_code in {"T5", "LUDP", "LUDS", "MWC1", "MWC2", "MWC3"}
+
+
+class USHaltInterval(Contract):
+    halt: USHaltUpdate
+    resume: USHaltUpdate
+
+    @model_validator(mode="after")
+    def valid_interval(self):
+        if (
+            (
+                self.halt.asset_id,
+                self.halt.symbol,
+                self.halt.feed,
+                self.halt.capture_id,
+                self.halt.tape,
+            )
+            != (
+                self.resume.asset_id,
+                self.resume.symbol,
+                self.resume.feed,
+                self.resume.capture_id,
+                self.resume.tape,
+            )
+            or self.halt.action != "HALT"
+            or self.resume.action != "RESUME"
+            or self.halt.effective_at >= self.resume.effective_at
+        ):
+            raise ValueError("halt and trading resumption are not a verified interval")
+        return self
+
+    @property
+    def known_at(self) -> datetime:
+        return max(self.halt.observed_at, self.resume.observed_at)
+
+    @property
+    def evidence_id(self) -> str:
+        return digest([self.halt.evidence_id, self.resume.evidence_id])
+
+
+def _validate_halt_coverage(
+    receipts: tuple[NoTradeInterval, ...],
+    halts: tuple[USHaltInterval, ...],
+    *,
+    native_minutes: bool,
+) -> None:
+    if not any(row.halt_evidence_ids for row in receipts):
+        return
+    by_id = {halt.evidence_id: halt for halt in halts if halt.halt.sip_wide_stop}
+    for row in receipts:
+        if not row.halt_evidence_ids:
+            continue
+        links = [by_id.get(key) for key in row.halt_evidence_ids]
+        if any(
+            halt is None
+            or halt.known_at > row.observed_at
+            or not (halt.halt.effective_at < row.end_at and row.start_at < halt.resume.effective_at)
+            or (
+                native_minutes
+                and not halt.halt.effective_at
+                <= row.start_at
+                < row.end_at
+                <= halt.resume.effective_at
+            )
+            for halt in links
+        ):
+            raise ValueError("no-trade receipt lacks its matching regulatory halt proof")
+
+
+class USMinuteCoverage(Contract):
+    """Source-cache evidence only. It cannot be issued as an analysis snapshot."""
+
+    instrument: Instrument
+    timeframe: Literal["1m"] = "1m"
+    as_of: AwareDatetime
+    provenance: Provenance
+    sessions: tuple[date, ...]
+    expected_bar_starts: tuple[AwareDatetime, ...]
+    no_trade_intervals: tuple[NoTradeInterval, ...] = Field(min_length=1)
+    us_halts: tuple[USHaltInterval, ...] = Field((), exclude_if=lambda value: not value)
+
+    @model_validator(mode="after")
+    def valid_coverage(self):
+        policy = self.instrument.us_equity_calendar
+        starts = tuple(row.start_at for row in self.no_trade_intervals)
+        sessions = set(self.sessions)
+        if (
+            not policy
+            or self.provenance.session_profile != policy
+            or not self.provenance.calendar_version.startswith(f"{policy}/")
+            or self.provenance.source_timeframe != self.timeframe
+            or not self.expected_bar_starts
+            or self.expected_bar_starts != tuple(sorted(set(self.expected_bar_starts)))
+            or self.sessions != tuple(sorted(sessions))
+            or starts != tuple(sorted(set(starts)))
+            or not set(starts) <= set(self.expected_bar_starts)
+            or any(
+                row.session_date not in sessions
+                or row.end_at - row.start_at != timedelta(minutes=1)
+                or row.available_at > self.as_of
+                or row.observed_at > self.provenance.fetched_at
+                for row in self.no_trade_intervals
+            )
+            or any(
+                halt.halt.symbol != self.instrument.canonical_symbol
+                or halt.halt.asset_id != self.instrument.instrument_id
+                or halt.resume.effective_at > self.as_of
+                for halt in self.us_halts
+            )
+        ):
+            raise ValueError("invalid exchange-hours minute coverage without prices")
+        _validate_halt_coverage(self.no_trade_intervals, self.us_halts, native_minutes=True)
+        return self
+
+
+class NativeIndexBoundaryPoint(Contract):
+    """A vendor price at a publication boundary, not OHLC for the next interval."""
+
+    source_at: AwareDatetime
+    session_date: date
+    nominal_at: AwareDatetime
+    observed_at: AwareDatetime
+    price: float = Field(gt=0)
+    row_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def causal_point(self):
+        local = self.source_at.astimezone(ZoneInfo("America/New_York"))
+        if (
+            self.nominal_at < self.source_at
+            or self.observed_at < self.source_at
+            or local.date() != self.session_date
+            or local.time() not in (VIX_GTH[1], VIX_RTH[1])
+        ):
+            raise ValueError("native index point has inconsistent clocks")
         return self
 
 
@@ -300,6 +594,12 @@ class MarketDataBundle(Contract):
     daily_context: tuple[Bar, ...] = ()
     raw_daily_context: tuple[Bar, ...] = ()
     expected_bar_starts: tuple[AwareDatetime, ...] = ()
+    no_trade_intervals: tuple[NoTradeInterval, ...] = Field((), exclude_if=lambda value: not value)
+    us_official_closes: tuple[USOfficialClose, ...] = Field((), exclude_if=lambda value: not value)
+    us_halts: tuple[USHaltInterval, ...] = Field((), exclude_if=lambda value: not value)
+    native_index_boundary_points: tuple[NativeIndexBoundaryPoint, ...] = Field(
+        (), exclude_if=lambda value: not value
+    )
 
     @field_validator("as_of")
     @classmethod
@@ -315,6 +615,61 @@ class MarketDataBundle(Contract):
     def valid_bundle(self):
         if not self.bars or len(self.bars) != len(self.raw_bars):
             raise ValueError("nonempty raw and analysis bars must have equal length")
+        if policy := self.instrument.scoped_us_calendar:
+            if (
+                self.provenance.session_profile != policy
+                or not self.provenance.calendar_version.startswith(f"{policy}/")
+            ):
+                raise ValueError("US calendar is inconsistent with snapshot provenance")
+            if any(
+                bar.session_date != raw.session_date
+                for bar, raw in zip(self.bars, self.raw_bars, strict=True)
+            ):
+                raise ValueError("raw and analysis bars disagree on US trading session dates")
+        if self.instrument.us_native_index_calendar and (
+            not self.instrument.identity_verified
+            or self.provenance.feed != "yahoo-index"
+            or self.provenance.adjustment != "none"
+            or self.provenance.volume_comparable
+        ):
+            raise ValueError("native VIX requires the verified unadjusted price-only source")
+        if self.instrument.us_native_index_calendar:
+            zone = ZoneInfo("America/New_York")
+            duration = minutes(self.timeframe)
+            for bar, raw in zip(self.bars, self.raw_bars, strict=True):
+                day = bar.session_date
+                if duration:
+                    step = timedelta(minutes=duration)
+                    valid = any(
+                        op <= bar.start_at < cl
+                        and (bar.start_at - op) % step == timedelta()
+                        and bar.end_at == min(bar.start_at + step, cl)
+                        for op, cl in (
+                            (datetime.combine(day, first, zone), datetime.combine(day, last, zone))
+                            for first, last in (VIX_GTH, VIX_RTH)
+                        )
+                    )
+                else:
+                    valid = (
+                        bar.start_at.astimezone(zone).time() == VIX_GTH[0]
+                        and bar.end_at == datetime.combine(day, VIX_RTH[1], zone)
+                        and (self.timeframe == "1w" or bar.start_at.astimezone(zone).date() == day)
+                    )
+                if not valid or bar.volume is not None or raw.volume is not None:
+                    raise ValueError("native VIX bar does not match its publication window")
+        if self.native_index_boundary_points:
+            stamps = tuple(row.source_at for row in self.native_index_boundary_points)
+            if (
+                not self.instrument.us_native_index_calendar
+                or stamps != tuple(sorted(set(stamps)))
+                or any(
+                    row.nominal_at > self.as_of
+                    or row.observed_at > self.provenance.fetched_at
+                    or row.session_date not in self.sessions
+                    for row in self.native_index_boundary_points
+                )
+            ):
+                raise ValueError("native index boundary points conflict with identity or cutoff")
         for series in (
             self.bars,
             self.raw_bars,
@@ -350,8 +705,63 @@ class MarketDataBundle(Contract):
             raise ValueError("expected bar starts must be ordered and unique")
         if self.timeframe.endswith("m") and not self.expected_bar_starts:
             raise ValueError("intraday data requires explicit expected bar intervals")
-        if self.expected_bar_starts and self.expected_bar_starts[-1] != self.bars[-1].start_at:
-            raise ValueError("expected final bar is absent")
+        empty_starts = {row.start_at for row in self.no_trade_intervals}
+        if self.no_trade_intervals:
+            if self.instrument.us_equity_calendar is None:
+                raise ValueError("no-trade interval receipts require an exchange-hours US series")
+            expected = set(self.expected_bar_starts)
+            occupied = {bar.start_at for bar in self.bars}
+            if (
+                tuple(row.start_at for row in self.no_trade_intervals)
+                != tuple(sorted(empty_starts))
+                or empty_starts & occupied
+                or (expected and not empty_starts <= expected)
+                or any(
+                    row.available_at > self.as_of or row.session_date not in self.sessions
+                    for row in self.no_trade_intervals
+                )
+            ):
+                raise ValueError("no-trade receipts conflict with the snapshot grid or cutoff")
+        if self.us_official_closes:
+            if not self.instrument.us_equity_calendar or not self.instrument.identity_verified:
+                raise ValueError(
+                    "official closes require a verified US equity session and identity"
+                )
+            keys = [
+                (row.session_date, row.source_at, row.evidence_id)
+                for row in self.us_official_closes
+            ]
+            if keys != sorted(set(keys)) or any(
+                row.symbol != self.instrument.canonical_symbol
+                or row.asset_id != self.instrument.instrument_id
+                or row.listing_exchange != self.instrument.exchange
+                or row.session_date not in self.sessions
+                or row.source_at > self.as_of
+                for row in self.us_official_closes
+            ):
+                raise ValueError("official closes conflict with the snapshot instrument or cutoff")
+        if self.us_halts:
+            keys = [(row.halt.effective_at, row.evidence_id) for row in self.us_halts]
+            if (
+                not self.instrument.us_equity_calendar
+                or not self.instrument.identity_verified
+                or keys != sorted(set(keys))
+                or any(
+                    row.halt.symbol != self.instrument.canonical_symbol
+                    or row.halt.asset_id != self.instrument.instrument_id
+                    or row.resume.effective_at > self.as_of
+                    for row in self.us_halts
+                )
+            ):
+                raise ValueError("SIP halts conflict with the snapshot instrument or cutoff")
+        _validate_halt_coverage(
+            self.no_trade_intervals, self.us_halts, native_minutes=self.timeframe == "1m"
+        )
+        if self.expected_bar_starts:
+            last = self.bars[-1].start_at
+            tail = self.expected_bar_starts[-1]
+            if last not in self.expected_bar_starts or (tail != last and tail not in empty_starts):
+                raise ValueError("expected final bar is absent without no-trade evidence")
         return self
 
     @property
@@ -386,6 +796,7 @@ class AnalysisRequest(Contract):
     anchor: date | None = None
     anchor_at: AwareDatetime | None = None
     feed: Literal["sip", "iex"] | None = None
+    session: USSessionMode | None = Field(None, exclude_if=lambda value: value is None)
     top_k: int | None = Field(None, ge=1, le=20)
     allow_stale: bool = False
     allow_gaps: bool = False

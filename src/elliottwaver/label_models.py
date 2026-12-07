@@ -12,7 +12,10 @@ from pathlib import Path
 
 import numpy as np
 
+from elliottwaver.data.scoped_forecast_calendar import forecast_phases
 from elliottwaver.evaluation.calibration import standardize
+from elliottwaver.evaluation.theory_grid import TheorySessionScope
+from elliottwaver.timeframes import TIMEFRAMES as MARKET_TIMEFRAMES
 from elliottwaver.util import atomic_write, canonical_json, digest
 
 TEMPLATES = ["IMPULSE", "ZIGZAG_ABC", "TRIANGLE", "FLAT", "DIAGONAL", "WXY", "OTHER"]
@@ -32,6 +35,8 @@ FEATURE_ORDER = (
     + ["endpoint_count", "bars_available"]
 )
 DEGREE_FEATURES = len(DEGREES)
+SCOPED_PRICE_FEATURES = ("return", "range", "path_efficiency")
+SCOPED_FEATURE_ORDER = [*FEATURE_ORDER, *(f"blind_price_{name}" for name in SCOPED_PRICE_FEATURES)]
 DEFAULT_RELEASE = {
     "min_label_double_cases": 50,
     "min_label_positive": 10,
@@ -54,12 +59,12 @@ def _one_hot(value, choices):
     return [1.0 if value == choice else 0.0 for choice in choices]
 
 
-def case_features(case: dict) -> list[float]:
+def case_features(case: dict, *, scoped: bool = False) -> list[float]:
     degree = case.get("degree") if case.get("degree") in DEGREES else "UNKNOWN"
     direction = case.get("direction") if case.get("direction") in DIRECTIONS else "UNKNOWN"
     ambiguity = case.get("ambiguity") if case.get("ambiguity") in AMBIGUITIES else "UNKNOWN"
     asset_type = case.get("asset_type") if case.get("asset_type") in ASSET_TYPES else "EQUITY"
-    timeframe = case.get("timeframe") if case.get("timeframe") in TIMEFRAMES else "1d"
+    timeframe = case.get("timeframe") if scoped or case.get("timeframe") in TIMEFRAMES else "1d"
     case_type = case.get("case_type") if case.get("case_type") in CASE_TYPES else "CANDIDATE"
     values = (
         _one_hot(degree, DEGREES)
@@ -73,7 +78,32 @@ def case_features(case: dict) -> list[float]:
             1.0 if case.get("bars_available") else 0.0,
         ]
     )
+    if scoped:
+        shape = case.get("blind_price_features") or {}
+        if set(shape) != set(SCOPED_PRICE_FEATURES) or not all(
+            type(value) in (int, float) and math.isfinite(value) for value in shape.values()
+        ):
+            raise ValueError("scoped recognition requires complete finite blind price features")
+        values.extend(shape[name] for name in SCOPED_PRICE_FEATURES)
     return values
+
+
+def recognition_scope(case: dict) -> dict | None:
+    if case.get("session_scope") is None:
+        return None
+    binding = TheorySessionScope.model_validate(case["session_scope"])
+    keys = ("symbol", "asset_type", "timeframe", "feed", "adjustment", "signal_phase")
+    if any(not isinstance(case.get(key), str) or not case[key] for key in keys) or (
+        case["timeframe"] not in MARKET_TIMEFRAMES
+        or case["signal_phase"] not in forecast_phases(binding.profile, case["timeframe"])
+        or (case["asset_type"] != ("EQUITY" if binding.profile == "nyse-arca-23h-v1" else "INDEX"))
+        or (binding.profile == "cboe-vix-spot-v6" and case["symbol"] != "VIX")
+    ):
+        raise ValueError("recognition case does not belong to a registered market phase")
+    return {
+        **{key: case[key] for key in keys},
+        **binding.model_dump(mode="json", exclude={"calendar_version"}),
+    }
 
 
 def _sigmoid(values: np.ndarray) -> np.ndarray:
@@ -347,7 +377,10 @@ def _load_cases(path: Path) -> dict[str, dict]:
     cases = payload.get("cases", payload) if isinstance(payload, dict) else payload
     if not isinstance(cases, list):
         raise ValueError("cases must be a JSON list")
-    return {case["case_id"]: case for case in cases}
+    by_id = {case["case_id"]: case for case in cases}
+    if len(by_id) != len(cases):
+        raise ValueError("duplicate case IDs in recognition inputs")
+    return by_id
 
 
 def validate_label_identities(rows: list[dict]) -> None:
@@ -453,7 +486,70 @@ def train_label_models(
         if len(splits) > 1:
             raise ValueError(f"case {case_id} spans multiple splits: {sorted(splits)}")
         cases[case_id]["labels"] = rows
-        cases[case_id]["split"] = next(iter(splits))
+        split = next(iter(splits))
+        if cases[case_id].get("session_scope") is not None and cases[case_id].get("split") != split:
+            raise ValueError(f"scoped case {case_id} label split differs from its frozen case")
+        cases[case_id]["split"] = split
+    scopes = {case_id: recognition_scope(case) for case_id, case in cases.items()}
+    if not any(scopes.values()):
+        return _train_label_cohort(cases, output_dir, thresholds)
+    if not all(scopes.values()):
+        raise ValueError("do not mix legacy recognition cases with verified scoped packets")
+    if labels_path.parent.resolve() != cases_path.parent.resolve():
+        raise ValueError("scoped recognition needs cases and labels from the same private dataset")
+    manifest = json.loads((cases_path.parent / "manifest.json").read_text())
+    recorded = manifest.pop("dataset_digest", None)
+    if (
+        manifest.get("schema_version") != "scoped-recognition-v1"
+        or recorded != digest(manifest)
+        or not manifest.get("receipts")
+        or manifest.get("case_count") != len(cases)
+        or manifest.get("rating_count") != len(labels)
+        or manifest.get("files")
+        != {
+            path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (cases_path, labels_path)
+        }
+    ):
+        raise ValueError("scoped recognition dataset identity is invalid")
+    groups = defaultdict(dict)
+    scope_by_id = {}
+    partitions = {}
+    for case_id, case in cases.items():
+        scope = scopes[case_id]
+        split = case.get("split")
+        partition = case.get("partition_key")
+        if (
+            not partition
+            or split not in {"train", "calibration", "test"}
+            or partitions.setdefault(partition, split) != split
+        ):
+            raise ValueError(
+                "scoped recognition partition crosses a split or has no frozen identity"
+            )
+        key = digest(scope)[:24]
+        scope_by_id[key] = scope
+        groups[key][case_id] = case
+    thresholds["min_test_symbols"] = (release or {}).get("min_test_symbols", 1)
+    summaries = {
+        key: _train_label_cohort(
+            group, output_dir / key, thresholds, scope=scope_by_id[key], dataset_digest=recorded
+        )
+        for key, group in sorted(groups.items())
+    }
+    result = {
+        "schema_version": "1.1",
+        "label_kind": "INDEPENDENT_RECOGNITION",
+        "dataset_digest": recorded,
+        "cohorts": summaries,
+    }
+    atomic_write(output_dir / "summary.json", canonical_json(result) + "\n")
+    return result
+
+
+def _train_label_cohort(cases, output_dir, thresholds, *, scope=None, dataset_digest=None):
+    scoped = scope is not None
+    feature_order = SCOPED_FEATURE_ORDER if scoped else FEATURE_ORDER
     output_dir.mkdir(parents=True, exist_ok=True)
     models = {}
     for template in TEMPLATES:
@@ -498,9 +594,15 @@ def train_label_models(
         y_train = np.asarray([case_target(case, template) for case in train_cases], dtype=float)
         y_cal = np.asarray([case_target(case, template) for case in calibration_cases], dtype=float)
         y_test = np.asarray([case_target(case, template) for case in test_cases], dtype=float)
-        x_train = np.asarray([case_features(case) for case in train_cases], dtype=float)
-        x_cal = np.asarray([case_features(case) for case in calibration_cases], dtype=float)
-        x_test = np.asarray([case_features(case) for case in test_cases], dtype=float)
+        x_train = np.asarray(
+            [case_features(case, scoped=scoped) for case in train_cases], dtype=float
+        )
+        x_cal = np.asarray(
+            [case_features(case, scoped=scoped) for case in calibration_cases], dtype=float
+        )
+        x_test = np.asarray(
+            [case_features(case, scoped=scoped) for case in test_cases], dtype=float
+        )
         test_prob, parameters = _fit_model(x_train, y_train, x_cal, y_cal, x_test)
         frequency = float(y_train.mean())
         frequency_prob = np.full(len(y_test), frequency)
@@ -629,7 +731,7 @@ def train_label_models(
             "template": template,
             "label": "INDEPENDENT_RECOGNITION",
             "reasons": reasons,
-            "feature_order": FEATURE_ORDER,
+            "feature_order": feature_order,
             "sample_counts": counts,
             "label_gate": label_gate,
             "metrics": metrics,
@@ -656,9 +758,10 @@ def train_label_models(
         "schema_version": "1.0",
         "label_protocol_version": "1.0",
         "label_kind": "INDEPENDENT_RECOGNITION",
-        "feature_order": FEATURE_ORDER,
+        "feature_order": feature_order,
         "release": thresholds,
         "models": models,
+        **({"scope": scope, "dataset_digest": dataset_digest} if scoped else {}),
     }
     model["model_id"] = digest(model)
     atomic_write(output_dir / "label-model.json", canonical_json(model) + "\n")
@@ -686,6 +789,7 @@ def train_label_models(
             }
             for template, value in models.items()
         },
+        **({"scope": scope, "model_path": str(output_dir / "label-model.json")} if scoped else {}),
     }
     atomic_write(output_dir / "summary.json", canonical_json(summary) + "\n")
     files = ["label-model.json", "summary.json"]
@@ -693,7 +797,7 @@ def train_label_models(
         "schema_version": "1.0",
         "model_id": model["model_id"],
         "label_protocol_version": model["label_protocol_version"],
-        "feature_order": FEATURE_ORDER,
+        "feature_order": feature_order,
         "files": {
             name: hashlib.sha256((output_dir / name).read_bytes()).hexdigest() for name in files
         },
@@ -713,8 +817,12 @@ def load_label_model(path: Path) -> dict:
 def predict_label_probabilities(cases: list[dict], model: dict) -> list[dict]:
     predictions = []
     for case in cases:
-        values = case_features(case)
         row = {"case_id": case.get("case_id"), "probabilities": {}}
+        scope = recognition_scope(case)
+        if scope != model.get("scope"):
+            predictions.append(row)
+            continue
+        values = case_features(case, scoped=scope is not None)
         for template, entry in model.get("models", {}).items():
             if entry.get("status") != "APPROVED":
                 continue

@@ -4,6 +4,8 @@
 
 针对连续跟踪一个指数的用户，TD-01 至 TD-15 的下一阶段工作、实施依赖和逐项验收见[单指数中短线交易指导实施与验收方案](SINGLE_INDEX_TRADING_IMPLEMENTATION_PLAN.md)。
 
+美股 23 小时扩展以 v1.0.1 为设计基线，1.1.0 发布离线验收覆盖的分析和研究入口。实际账户的完整周期和模型审批不在此次发布结论内。方案仍记录各自的证据要求和验收标准。[美股 23 小时交易全功能实施与验收方案](US_EQUITY_23H_IMPLEMENTATION_PLAN.md)
+
 自 0.9.0 起，单指数日用入口默认使用经典规则。0.9.1 补充升级和读报告的说明，不改变分析引擎。旧版速度倍率、固定研究样本和前向结果不作日用门槛。 [升级速览](USER_GUIDE.md#upgrade-from-08) · [实施方案](ELLIOTT_WAVE_THEORY_COMPLETION_PLAN.md) · [日用验收 v2](protocols/elliott-wave-release-acceptance-v2.md) · [引擎约定](protocols/elliott-wave-engine-contract.md)
 
 ## 现在就能使用

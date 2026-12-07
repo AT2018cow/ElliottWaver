@@ -64,7 +64,9 @@ index_guidance:
 data:
   us_feed: sip
   us_equity_feed: alpaca  # alpaca | yahoo
+  us_session: auto  # 未获证按常规盘 | regular | exchange-23h | native (Yahoo VIX)
   us_index_feed: ""  # "" | massive-index | yahoo-index
+  us_index_night_tools: {}  # optional, e.g. {SPX: SPY, NDX: QQQ}; not an index price source
   cn_equity_intraday_feed: sina
   cn_index_intraday_feed: ""  # "" | tushare-cn-index | tencent-cn-index
   tencent_max_pages: 20

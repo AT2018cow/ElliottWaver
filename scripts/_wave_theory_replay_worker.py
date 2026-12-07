@@ -4,7 +4,7 @@ import hashlib
 import json
 import resource
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -86,7 +86,11 @@ def _verify_signal(slot: dict, source, prepared) -> tuple[str, str]:
         raise ValueError("prepared interval differs from the frozen grid")
     if slot["timeframe"] == "1w" and source.timeframe == "1d":
         week = original.session_date.isocalendar()[:2]
-        expected = tuple(day for day in source.sessions if day.isocalendar()[:2] == week)
+        expected = (
+            tuple(date.fromisoformat(day) for day in slot["constituent_sessions"])
+            if slot.get("session_scope")
+            else tuple(day for day in source.sessions if day.isocalendar()[:2] == week)
+        )
         constituents = tuple(
             bar for bar in prepared.raw_daily_context if start <= bar.start_at < end
         )
@@ -182,8 +186,42 @@ def main() -> int:
         or snapshot.provenance.feed != sample["feed"]
         or snapshot.provenance.adjustment != sample["adjustment"]
         or snapshot.timeframe != sample["timeframe"]
+        or (
+            sample.get("archive_calendar_version") is not None
+            and snapshot.provenance.calendar_version != sample["archive_calendar_version"]
+        )
+        or (
+            sample.get("asset_type") is not None
+            and snapshot.instrument.asset_type != sample["asset_type"]
+        )
     ):
         raise ValueError("snapshot identity does not match the frozen slot input")
+    session_scope = slot.get("session_scope")
+    if session_scope != sample.get("session_scope"):
+        raise ValueError("snapshot request and theory slot have different session scopes")
+    if session_scope:
+        # Import only for the new contract so v1 grids still run in old wheels.
+        from elliottwaver.data.calendar import load_calendar
+        from elliottwaver.data.scoped_forecast_calendar import forecast_signal_phase
+        from elliottwaver.evaluation.theory_grid import TheorySessionScope
+
+        binding = TheorySessionScope.model_validate(session_scope)
+        start, end = (date.fromisoformat(day) for day in task["scope_calendar_window"])
+        loaded_calendar = load_calendar(snapshot.instrument, start, end)
+        if (
+            not binding.matches(snapshot)
+            or loaded_calendar.version != binding.calendar_version
+            or slot["phase"]
+            != forecast_signal_phase(
+                sample["symbol"],
+                binding.profile,
+                slot["timeframe"],
+                date.fromisoformat(slot["session"]),
+                datetime.fromisoformat(slot["start"]),
+                signal_end,
+            )
+        ):
+            raise ValueError("theory slot does not match its declared exchange session interval")
     # Older AnalysisRequest has no specific bar-end pin. Physically truncate
     # both versions at the exact same bar, before either prepares the input.
     matched = tuple(
@@ -200,6 +238,7 @@ def main() -> int:
         timeframe=slot["timeframe"],
         as_of=cutoff,
         mode="FROZEN_DATA_REPLAY",
+        **({"bar_end_at": signal_end} if session_scope else {}),
     )
     prepared = prepare_bundle(request, source)
     signal_id, prepared_signal_id = _verify_signal(slot, source, prepared)
@@ -327,6 +366,11 @@ def main() -> int:
                 "prefix_snapshot_id": prepared.snapshot_id,
                 "rounds": rounds,
                 "cold": cold,
+                **(
+                    {"session_scope": session_scope, "signal_phase": slot["phase"]}
+                    if session_scope
+                    else {}
+                ),
             }
         )
     )

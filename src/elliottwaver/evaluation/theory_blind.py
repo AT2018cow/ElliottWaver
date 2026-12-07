@@ -10,8 +10,10 @@ import math
 import re
 import shutil
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterable
 from decimal import Decimal
+from itertools import pairwise
 from operator import attrgetter
 from pathlib import Path
 from secrets import token_hex
@@ -19,11 +21,12 @@ from typing import Literal, get_args
 
 from pydantic import Field, model_validator
 
+from elliottwaver.data.calendar import load_calendar
 from elliottwaver.data.periods import bar_available
 from elliottwaver.data.snapshots import SnapshotStore
-from elliottwaver.evaluation.theory_grid import TheoryGridProtocol, TheorySlot
+from elliottwaver.evaluation.theory_grid import TheoryGridProtocol, TheorySlot, scoped_observations
 from elliottwaver.evaluation.theory_seal import TheoryCandidateSeal
-from elliottwaver.schemas.market import Bar, Contract, MarketDataBundle
+from elliottwaver.schemas.market import AnalysisRequest, Bar, Contract, MarketDataBundle
 from elliottwaver.schemas.wave import Degree, Pattern
 from elliottwaver.util import atomic_write, canonical_json, digest
 
@@ -93,7 +96,11 @@ def select_review_slots(
     def covered(slot: TheorySlot) -> bool:
         return (
             slot.sample in samples
-            and slot.timeframe == samples[slot.sample].timeframe
+            and (
+                slot.timeframe == samples[slot.sample].timeframe
+                or slot.session_scope is not None
+                and (samples[slot.sample].timeframe, slot.timeframe) == ("1d", "1w")
+            )
             and slot.status == "PRESENT"
             and not slot.missing_in_window
         )
@@ -143,6 +150,8 @@ def review_prefix(
     bundle: MarketDataBundle, slot: TheorySlot, window: int
 ) -> tuple[tuple[Bar, Bar], ...]:
     """Check the registered denominator against both raw and analysis prices."""
+    if slot.session_scope is not None:
+        return tuple(pair for pair, _ in _scoped_review_prefix(bundle, slot, window))
     if not (slot.start and slot.end and slot.cutoff and slot.signal_bar_id) or (
         slot.status != "PRESENT" or slot.timeframe != bundle.timeframe
     ):
@@ -183,17 +192,94 @@ def review_prefix(
     return tuple(pairs)
 
 
-def _bars_csv(bars: tuple[Bar, ...]) -> str:
+def _scoped_review_prefix(bundle, slot, window):
+    scope = slot.session_scope
+    if not (
+        scope.matches(bundle)
+        and slot.start
+        and slot.end
+        and slot.cutoff
+        and slot.status == "PRESENT"
+    ):
+        raise ValueError(f"ineligible scoped blind slot {slot.key}")
+    history = deque(maxlen=window)
+    for observation in scoped_observations(
+        bundle,
+        slot.timeframe,
+        bundle.bars[0].session_date,
+        slot.session,
+        scope.nominal_delay_minutes,
+    ):
+        market_slot = observation[0]
+        if market_slot.start is not None and market_slot.start > slot.start:
+            break
+        history.append(observation)
+    if not history:
+        raise ValueError(f"scoped blind prefix is empty for {slot.key}")
+    market_slot, state, available, raw = history[-1]
+    if (
+        state != "PRICED"
+        or raw.bar_id != slot.signal_bar_id
+        or available != slot.cutoff
+        or (market_slot.day, market_slot.start, market_slot.end, market_slot.phase)
+        != (slot.session, slot.start, slot.end, slot.phase)
+        or (
+            slot.constituent_sessions is not None
+            and market_slot.sessions != slot.constituent_sessions
+        )
+    ):
+        raise ValueError(f"scoped blind prefix differs from the frozen slot for {slot.key}")
+    priced = []
+    empty = 0
+    for observed_slot, status, known, _raw in history:
+        if status == "PRICED" and known <= slot.cutoff:
+            priced.append(observed_slot)
+        elif status == "VERIFIED_NO_TRADE" and known <= slot.cutoff:
+            empty += 1
+        else:
+            raise ValueError(
+                f"missing or late evidence inside the scoped blind prefix for {slot.key}"
+            )
+    if len(priced) != slot.available_bars or empty != slot.verified_empty_in_window:
+        raise ValueError(f"scoped blind prefix denominator differs for {slot.key}")
+    if bundle.timeframe != slot.timeframe:
+        from elliottwaver.service import prepare_bundle
+
+        bundle = prepare_bundle(
+            AnalysisRequest(
+                symbol=bundle.instrument.canonical_symbol,
+                timeframe=slot.timeframe,
+                mode="FROZEN_DATA_REPLAY",
+                as_of=slot.cutoff,
+                bar_end_at=slot.end,
+            ),
+            bundle,
+        )
+    pairs = {
+        (bar.start_at, bar.end_at): (bar, original)
+        for bar, original in zip(bundle.bars, bundle.raw_bars, strict=True)
+    }
+    return tuple((pairs[item.start, item.end], item.phase) for item in priced)
+
+
+def _bars_csv(bars: tuple[Bar, ...], phases: tuple[str, ...] = ()) -> str:
     content = io.StringIO(newline="")
     writer = csv.writer(content, lineterminator="\n")
-    writer.writerow(("bar", "session", "open", "high", "low", "close"))
+    columns = ("bar", "session", "open", "high", "low", "close")
+    if phases:
+        columns += ("exchange_phase", "interval_minutes", "gap_minutes")
+    writer.writerow(columns)
     session = 0
     prior = None
     for pos, bar in enumerate(bars, 1):
         if bar.session_date != prior:
             session += 1
             prior = bar.session_date
-        writer.writerow((pos, session, bar.open, bar.high, bar.low, bar.close))
+        row = (pos, session, bar.open, bar.high, bar.low, bar.close)
+        if phases:
+            gap = (bar.start_at - bars[pos - 2].end_at).total_seconds() / 60 if pos > 1 else 0
+            row += (phases[pos - 1], (bar.end_at - bar.start_at).total_seconds() / 60, gap)
+        writer.writerow(row)
     return content.getvalue()
 
 
@@ -237,7 +323,9 @@ def _candles(bars: tuple[Bar, ...], tick: float) -> str:
     return "\n".join([*svg, "</svg>"]) + "\n"
 
 
-def _write_review(path: Path, packet_id: str, cases: list[dict], charts: dict) -> None:
+def _write_review(
+    path: Path, packet_id: str, cases: list[dict], charts: dict, phases: dict
+) -> None:
     path.mkdir()
     for name in ("charts", "data"):
         (path / name).mkdir()
@@ -245,11 +333,13 @@ def _write_review(path: Path, packet_id: str, cases: list[dict], charts: dict) -
     for row in cases:
         key = row["case_id"]
         bars = charts[key]
-        atomic_write(path / f"data/{key}.csv", _bars_csv(bars))
+        atomic_write(path / f"data/{key}.csv", _bars_csv(bars, phases.get(key, ())))
         atomic_write(path / f"charts/{key}.svg", _candles(bars, row["tick_size"]))
         sections.append(
             f"<section><h2>{key} · {row['timeframe']} · {len(bars)} 栏</h2>"
-            f'<p>最小报价单位 {row["tick_size"]}。<a href="data/{key}.csv">栏号与价格表（仅 OHLC）</a></p>'
+            f'<p>最小报价单位 {row["tick_size"]}。<a href="data/{key}.csv">栏号与价格表</a>'
+            + ("。价格表含匿名交易阶段、栏时长与两栏空档。" if key in phases else "")
+            + "</p>"
             f'<div class="chart"><img src="charts/{key}.svg" alt="线性价格 K 线图"></div></section>'
         )
     names = "、".join(get_args(Degree))
@@ -310,7 +400,7 @@ def export_review_packet(
         raise ValueError("blind candidate seal does not match the grid")
     if output.exists():
         raise ValueError("blind packet directory already exists")
-    private, cases, charts = {}, [], {}
+    private, cases, charts, phases = {}, [], {}, {}
     nonce = token_hex(16)
     packet_id = digest(
         [BLIND_VERSION, grid["grid_digest"], scope, nonce, [slot.key for slot in slots]]
@@ -322,17 +412,25 @@ def export_review_packet(
         bundle = SnapshotStore(root / sample.root).load(sample.snapshot_id)
         source = grid["samples"][sample.key]
         if (
-            bundle.instrument.asset_type != "INDEX"
-            or bundle.instrument.canonical_symbol != sample.symbol
-            or bundle.timeframe != sample.timeframe
-            or bundle.provenance.feed != sample.feed
-            or bundle.provenance.adjustment != sample.adjustment
+            not sample.matches(bundle)
             or bundle.provenance.price_coordinate_id != source["price_coordinate_id"]
             or bundle.provenance.calendar_version != source["calendar_version"]
         ):
             raise ValueError(f"blind sample identity differs for {sample.key}")
+        if sample.session_scope is not None:
+            windows = protocol.decision_windows[
+                "intraday" if sample.timeframe.endswith("m") else "daily"
+            ]
+            calendar = load_calendar(bundle.instrument, windows.development[0], windows.holdout[1])
+            if calendar.version != sample.session_scope.calendar_version:
+                raise ValueError(f"blind sample calendar differs for {sample.key}")
         for slot in batch:
-            pairs = review_prefix(bundle, slot, protocol.baseline.lookback_bars)
+            if slot.session_scope is not None:
+                scoped = _scoped_review_prefix(bundle, slot, protocol.baseline.lookback_bars)
+                pairs, phase_trace = zip(*scoped, strict=True)
+            else:
+                pairs = review_prefix(bundle, slot, protocol.baseline.lookback_bars)
+                phase_trace = ()
             case = digest([nonce, slot.key])[:24]
             bars, raws = zip(*pairs, strict=True)
             private[case] = {
@@ -340,8 +438,35 @@ def export_review_packet(
                 "sample": slot.sample,
                 "snapshot_id": sample.snapshot_id,
                 "raw_bar_ids": [bar.bar_id for bar in raws],
-                "ohlc_sha256": hashlib.sha256(_bars_csv(bars).encode()).hexdigest(),
+                "ohlc_sha256": hashlib.sha256(_bars_csv(bars, phase_trace).encode()).hexdigest(),
             }
+            if slot.session_scope is not None:
+                private[case].update(
+                    session_scope=slot.session_scope.model_dump(mode="json"),
+                    signal_phase=slot.phase,
+                    timeframe=slot.timeframe,
+                    split=slot.split,
+                    decision_date=slot.session.isoformat(),
+                    symbol=sample.symbol,
+                    asset_type=sample.asset_type,
+                    feed=sample.feed,
+                    adjustment=sample.adjustment,
+                    partition_key=digest([sample.symbol, slot.timeframe, slot.start, slot.end]),
+                    frozen_case_key=digest(
+                        [
+                            sample.symbol,
+                            sample.feed,
+                            sample.adjustment,
+                            slot.session_scope.profile,
+                            slot.session_scope.instrument_id,
+                            slot.session_scope.nominal_delay_minutes,
+                            slot.timeframe,
+                            slot.start,
+                            slot.end,
+                        ]
+                    ),
+                )
+                phases[case] = phase_trace
             cases.append(
                 {
                     "case_id": case,
@@ -357,7 +482,7 @@ def export_review_packet(
     stage = Path(tempfile.mkdtemp(prefix=".blind-", dir=output.parent))
     try:
         cases.sort(key=lambda row: row["case_id"])
-        _write_review(stage / "review", packet_id, cases, charts)
+        _write_review(stage / "review", packet_id, cases, charts, phases)
         hashes = {
             str(p.relative_to(stage / "review")): _file_hash(p)
             for p in (stage / "review").rglob("*")
@@ -422,10 +547,38 @@ def validate_review_submission(packet: Path, labels: Path) -> dict:
         raise ValueError("submission must cover each frozen case exactly once")
     totals = Counter()
     witnesses = []
+    scoped_results = []
     for label in submission.cases:
         case = receipt["cases"][label.case_id]
         source = case["raw_bar_ids"]
+        if case["ohlc_sha256"] != receipt["reviewer_files"][f"data/{label.case_id}.csv"]:
+            raise ValueError("blind case prices do not match the reviewer artifact")
         totals[case["sample"], label.status] += 1
+        if case.get("session_scope"):
+            scoped_results.append(
+                {
+                    "case_id": label.case_id,
+                    "status": label.status,
+                    **{
+                        key: case[key]
+                        for key in (
+                            "frozen_case_key",
+                            "partition_key",
+                            "signal_phase",
+                            "timeframe",
+                            "split",
+                            "decision_date",
+                            "asset_type",
+                            "symbol",
+                            "feed",
+                            "adjustment",
+                            "session_scope",
+                            "ohlc_sha256",
+                        )
+                    },
+                    "observed_bar_count": len(source),
+                }
+            )
         for count in label.counts:
             if count.endpoints[-1].bar > len(source):
                 raise ValueError(f"endpoint lies beyond cutoff for {label.case_id}")
@@ -435,6 +588,11 @@ def validate_review_submission(packet: Path, labels: Path) -> dict:
                     slot=case["slot"],
                     count=count.model_dump(mode="json"),
                     raw_bar_ids=[source[p.bar - 1] for p in count.endpoints],
+                    **(
+                        {"frozen_case_key": case["frozen_case_key"]}
+                        if case.get("session_scope")
+                        else {}
+                    ),
                 )
             )
     return {
@@ -451,4 +609,132 @@ def validate_review_submission(packet: Path, labels: Path) -> dict:
             for (sample, status), n in sorted(totals.items())
         ],
         "witnesses": witnesses,
+        **({"case_results": scoped_results} if scoped_results else {}),
     }
+
+
+def import_scoped_reviews(reviews: Iterable[tuple[Path, Path]], output: Path) -> dict:
+    """Join verified private packet results on their non-random frozen case identity."""
+    if output.exists():
+        raise ValueError("use a fresh path for the private scoped label dataset")
+    cases = {}
+    ratings = {}
+    partitions = {}
+    evidence = {}
+    splits = {"development": "train", "calibration": "calibration", "holdout": "test"}
+    for packet, labels in reviews:
+        if output.resolve().is_relative_to(packet.resolve()):
+            raise ValueError("keep the private label dataset outside the blind packet")
+        checked = validate_review_submission(packet, labels)
+        if not checked.get("case_results") or sum(
+            row["cases"] for row in checked["samples"]
+        ) != len(checked["case_results"]):
+            raise ValueError("scoped label import requires fully scoped review packets")
+        by_case = defaultdict(list)
+        for witness in checked["witnesses"]:
+            by_case[witness["case_id"]].append(witness)
+        evidence[checked["packet_id"], checked["submission_digest"]] = {
+            key: checked[key]
+            for key in (
+                "packet_id",
+                "receipt_digest",
+                "submission_digest",
+                "candidate_seal_digest",
+                "grid_digest",
+                "scope",
+            )
+        }
+        for row in checked["case_results"]:
+            case_id = row["frozen_case_key"]
+            split = splits[row["split"]]
+            if partitions.setdefault(row["partition_key"], split) != split:
+                raise ValueError("one market interval spans multiple recognition splits")
+            case = {
+                key: row[key]
+                for key in (
+                    "partition_key",
+                    "signal_phase",
+                    "timeframe",
+                    "decision_date",
+                    "asset_type",
+                    "symbol",
+                    "feed",
+                    "adjustment",
+                    "session_scope",
+                    "ohlc_sha256",
+                    "observed_bar_count",
+                )
+            }
+            case.update(case_id=case_id, split=split, bars_available=True)
+            # Inputs to the recognition model come from the identical blinded price artifact,
+            # never from an annotator's chosen endpoints or the engine's preferred count.
+            with (packet / "review" / "data" / f"{row['case_id']}.csv").open(newline="") as stream:
+                prices = list(csv.DictReader(stream))
+            closes = [float(item["close"]) for item in prices]
+            highs = [float(item["high"]) for item in prices]
+            lows = [float(item["low"]) for item in prices]
+            if (
+                len(closes) != row["observed_bar_count"]
+                or not closes
+                or not all(math.isfinite(value) and value > 0 for value in (*closes, *highs, *lows))
+                or any(
+                    not lo <= close <= hi for lo, close, hi in zip(lows, closes, highs, strict=True)
+                )
+            ):
+                raise ValueError("recognition inputs do not match the observed price denominator")
+            path = sum(abs(b - a) for a, b in pairwise(closes))
+            case["blind_price_features"] = {
+                "return": (closes[-1] - closes[0]) / closes[0],
+                "range": (max(highs) - min(lows)) / closes[0],
+                "path_efficiency": (closes[-1] - closes[0]) / path if path else 0.0,
+            }
+            if cases.setdefault(case_id, case) != case:
+                raise ValueError("repeated recognition case has conflicting evidence or split")
+            annotator = checked["reviewer"]
+            witnesses = by_case[row["case_id"]]
+            patterns = {item["count"]["pattern"] for item in witnesses}
+            record = {
+                "case_id": case_id,
+                "annotator_id": annotator,
+                "split": split,
+                "selected_patterns": sorted(
+                    "OTHER" if pattern == "WXYXZ" else pattern for pattern in patterns
+                ),
+                "abstain": row["status"] == "ABSTAIN",
+                "direction": "ABSTAIN",
+                "raw_endpoint_witnesses": [
+                    {"count": item["count"], "raw_bar_ids": item["raw_bar_ids"]}
+                    for item in witnesses
+                ],
+            }
+            identity = case_id, annotator
+            if ratings.setdefault(identity, record) != record:
+                raise ValueError("repeated independent reviewer supplied conflicting labels")
+    if not cases:
+        raise ValueError("no scoped review cases were supplied")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".scoped-recognition-", dir=output.parent))
+    try:
+        atomic_write(
+            stage / "cases.json",
+            canonical_json({"cases": [cases[key] for key in sorted(cases)]}) + "\n",
+        )
+        atomic_write(
+            stage / "labels.json",
+            canonical_json({"labels": [ratings[key] for key in sorted(ratings)]}) + "\n",
+        )
+        manifest = {
+            "schema_version": "scoped-recognition-v1",
+            "state": "LABELS_RECORDED_NOT_SCORED",
+            "case_count": len(cases),
+            "rating_count": len(ratings),
+            "receipts": [evidence[key] for key in sorted(evidence)],
+            "files": {name: _file_hash(stage / name) for name in ("cases.json", "labels.json")},
+        }
+        manifest["dataset_digest"] = digest(manifest)
+        atomic_write(stage / "manifest.json", canonical_json(manifest) + "\n")
+        stage.rename(output)
+        return manifest
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
+from elliottwaver.data.us_index_series import US_INDEX_SERIES
 from elliottwaver.errors import DataError
 from elliottwaver.util import atomic_write
 from elliottwaver.visualization.brief_text import (
@@ -48,6 +49,8 @@ def catalog_metadata(
     as_of: datetime,
     retrospective: bool = False,
     continuous: bool = False,
+    us_equity_calendar: str | None = None,
+    us_native_index_calendar: str | None = None,
 ) -> dict:
     return {
         "timeframe": timeframe,
@@ -59,6 +62,12 @@ def catalog_metadata(
         "as_of": as_of,
         "retrospective": retrospective,
         **({"continuous": True} if continuous else {}),
+        **({"us_equity_calendar": us_equity_calendar} if us_equity_calendar else {}),
+        **(
+            {"us_native_index_calendar": us_native_index_calendar}
+            if us_native_index_calendar
+            else {}
+        ),
     }
 
 
@@ -77,6 +86,18 @@ class ReportLink:
     business_id: str
     checksum: str
     continuous: bool = False
+    us_equity_calendar: str | None = None
+    us_native_index_calendar: str | None = None
+
+    @property
+    def scope(self) -> str | None:
+        return self.us_equity_calendar or self.us_native_index_calendar
+
+    @property
+    def scope_label(self) -> str:
+        if self.us_native_index_calendar:
+            return "原生 VIX 发布时段"
+        return "23 小时" if self.us_equity_calendar else ""
 
     @property
     def operational(self) -> bool:
@@ -141,6 +162,8 @@ def _read_link(directory: Path, kind: str) -> ReportLink | None:
             business_id,
             files[file.name],
             info.get("continuous", False),
+            info.get("us_equity_calendar"),
+            info.get("us_native_index_calendar"),
         )
     except (OSError, ValueError, TypeError, KeyError):
         return None
@@ -162,6 +185,8 @@ def _daily_entry(entry: ReportLink, brief: "Brief", symbol_dir: Path) -> str:
         if prior := watch_history(brief):
             lines.append("上次的观察 · " + prior[0])
     heading = "最近日线判断" if daily else "最近盘中观察"
+    if entry.scope_label:
+        heading = f"{entry.scope_label} · {heading}"
     if not entry.operational:
         heading = f"{entry.label} · {heading}"
     rows = "".join(f"<li>{html.escape(line)}</li>" for line in lines)
@@ -177,13 +202,24 @@ def _daily_entry(entry: ReportLink, brief: "Brief", symbol_dir: Path) -> str:
     else:
         data = quote((entry.file.parent / "brief.json").relative_to(symbol_dir).as_posix())
         links.append(f'<a href="{data}">查历史与证据字段</a>')
+    price = (
+        f"分析价 {price_text(brief.latest_price)} 美元"
+        if brief.us_equity_calendar
+        else f"指数 {price_text(brief.latest_price)} 点"
+    )
     return (
-        f"<section><h2>{heading}</h2><p>{brief.market_asof} · {html.escape(feed_text(brief.feed))} · 指数 {price_text(brief.latest_price)} 点</p>"
+        f"<section><h2>{heading}</h2><p>{brief.market_asof} · {html.escape(feed_text(brief.feed))} · {price}</p>"
         + f"<ul>{rows}</ul><p>{' · '.join(links)}</p></section>"
     )
 
 
-def _verified_link(entry: ReportLink, symbol: str, feature: dict[str, str] | None = None) -> bool:
+def _verified_link(
+    entry: ReportLink,
+    symbol: str,
+    feature: dict[tuple[str, str | None], str] | None = None,
+    *,
+    independent_tool: bool = False,
+) -> bool:
     if entry.kind == "brief":
         # The formatter imports the shared layout metadata above.
         from elliottwaver.visualization.brief_formatter import read_brief_report
@@ -203,14 +239,25 @@ def _verified_link(entry: ReportLink, symbol: str, feature: dict[str, str] | Non
             and brief.last_bar_end_at == entry.bar_end
             and brief.as_of == entry.as_of
             and (result.instrument.continuous_calendar is not None) == entry.continuous
+            and brief.us_equity_calendar == entry.us_equity_calendar
+            and brief.us_native_index_calendar == entry.us_native_index_calendar
+            and (
+                not independent_tool
+                or (
+                    result.instrument.asset_type == "EQUITY"
+                    and result.instrument.identity_verified
+                    and result.instrument.currency == "USD"
+                )
+            )
         )
         if (
             valid
             and feature is not None
-            and result.instrument.asset_type == "INDEX"
+            and (result.instrument.asset_type == "INDEX" or brief.us_equity_calendar)
             and entry.timeframe in {"1d", "15m"}
         ):
-            feature[entry.timeframe] = _daily_entry(entry, brief, entry.file.parents[3])
+            key = (entry.timeframe, entry.scope)
+            feature[key] = _daily_entry(entry, brief, entry.file.parents[3])
         return valid
     from elliottwaver.visualization.report_formatter import read_analysis_archive
 
@@ -227,6 +274,8 @@ def _verified_link(entry: ReportLink, symbol: str, feature: dict[str, str] | Non
             and result.as_of == entry.as_of
             and bar_end == entry.bar_end
             and (result.instrument.continuous_calendar is not None) == entry.continuous
+            and result.instrument.us_equity_calendar == entry.us_equity_calendar
+            and result.instrument.us_native_index_calendar == entry.us_native_index_calendar
         )
     except DataError:
         return False
@@ -246,7 +295,7 @@ def _table(entries: list[ReportLink], symbol_dir: Path) -> str:
             else entry.market_asof.isoformat()
         )
         fields = (
-            f"{period}{kind}",
+            f"{period}{kind}" + (f" · {entry.scope_label}" if entry.scope_label else ""),
             data_at,
             entry.label,
             feed_text(entry.feed),
@@ -262,7 +311,58 @@ def _table(entries: list[ReportLink], symbol_dir: Path) -> str:
     )
 
 
-def write_report_index(symbol_dir: Path, *, current_report: Path | None = None) -> Path:
+def _night_reference_section(symbol_dir: Path, tool: str) -> str:
+    series = US_INDEX_SERIES.get(symbol_dir.name)
+    if series is None or tool != series.reference_etf:
+        return ""
+    peer = symbol_dir.with_name(tool)
+    found: dict[str, ReportLink] = {}
+    candidates = (
+        _read_link(directory, "brief") for directory in (peer / "archive" / "brief").glob("[0-9]*")
+    )
+    for entry in sorted(
+        (
+            row
+            for row in candidates
+            if row
+            and row.operational
+            and row.us_equity_calendar == "nyse-arca-23h-v1"
+            and row.feed == "sip"
+            and row.timeframe in {"1d", "15m"}
+            and row.status not in {"STALE_DATA", "INSUFFICIENT_DATA"}
+        ),
+        key=lambda row: (row.bar_end, row.as_of, row.file.suffix == ".html", row.file.as_posix()),
+        reverse=True,
+    ):
+        if entry.timeframe not in found and _verified_link(entry, tool, independent_tool=True):
+            found[entry.timeframe] = entry
+            if len(found) == 2:
+                break
+    rows = []
+    for frame in ("1d", "15m"):
+        if entry := found.get(frame):
+            href = quote("../" + entry.file.relative_to(symbol_dir.parent).as_posix())
+            at = market_time_text(entry.bar_end, tool)
+            rows.append(
+                f'<li><a href="{href}">打开 {tool} {timeframe_text(frame)}报告</a>'
+                f" · 最后完整栏 {html.escape(at)} · {html.escape(feed_text(entry.feed))}</li>"
+            )
+    role = "波动率期货 ETF" if series.reference_role == "VOLATILITY_FUTURES" else "跟踪指数的 ETF"
+    reports = "<ul>" + "".join(rows) + "</ul>" if rows else "<p>暂无可核验的全时段实时报表。</p>"
+    history = f"<code>elliottwaver history {tool} --session exchange-23h</code>"
+    return (
+        f"<section><h2>独立夜盘参考 · {tool}</h2><p>{role}。价格、预案和结果只属于 {tool}，"
+        f"不替代 {symbol_dir.name} 点位。</p>{reports}<p>{history}</p></section>"
+    )
+
+
+def _feature_order(key: tuple[str, str | None]) -> tuple[bool, bool, str]:
+    return key[1] is not None, key[0] != "1d", key[1] or ""
+
+
+def write_report_index(
+    symbol_dir: Path, *, current_report: Path | None = None, night_reference: str | None = None
+) -> Path:
     archive = symbol_dir / "archive"
     with (archive / ".index.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -292,6 +392,8 @@ def write_report_index(symbol_dir: Path, *, current_report: Path | None = None) 
             key = (entry.kind, entry.timeframe)
             if entry.continuous:
                 key = (*key, entry.feed)
+            if entry.scope:
+                key = (*key, entry.scope)
             featured, featured_key = (
                 (live, key) if entry.operational else (other, (*key, entry.label))
             )
@@ -328,16 +430,18 @@ def write_report_index(symbol_dir: Path, *, current_report: Path | None = None) 
             elif len(older) < 20:
                 older.append(entry)
         sections = ["<h2>本次报告</h2>" + _table([current], symbol_dir)] if current else []
-        sections.extend(feature[period] for period in ("1d", "15m") if period in feature)
+        sections.extend(feature[key] for key in sorted(feature, key=_feature_order))
+        if night_reference:
+            sections.append(_night_reference_section(symbol_dir, night_reference))
         if live:
             sections.append("<h2>最新实时报告</h2>" + _table(list(live.values()), symbol_dir))
         if other:
             sections.append(
                 "<h2>回放和演示</h2>"
                 + "".join(
-                    replay_feature[period]
-                    for period in ("1d", "15m")
-                    if period in replay_feature and period not in feature
+                    replay_feature[key]
+                    for key in sorted(replay_feature, key=_feature_order)
+                    if key not in feature
                 )
                 + _table(list(other.values()), symbol_dir)
             )

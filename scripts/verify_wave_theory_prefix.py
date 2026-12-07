@@ -31,6 +31,18 @@ def cut(source: MarketDataBundle, end_at: datetime, as_of: datetime) -> MarketDa
     if not raw:
         raise ValueError("registered prefix has no available original bars")
     daily, raw_daily = pairs(source.daily_context, source.raw_daily_context)
+    halts = tuple(
+        row for row in source.us_halts if row.resume.effective_at <= as_of and row.known_at <= as_of
+    )
+    retained_halts = {row.evidence_id for row in halts}
+    empty = tuple(
+        row
+        for row in source.no_trade_intervals
+        if row.end_at <= end_at
+        and row.available_at <= as_of
+        and set(row.halt_evidence_ids) <= retained_halts
+    )
+    last_expected = max(raw[-1].start_at, empty[-1].start_at) if empty else raw[-1].start_at
     return source.model_copy(
         update=dict(
             as_of=as_of,
@@ -47,8 +59,16 @@ def cut(source: MarketDataBundle, end_at: datetime, as_of: datetime) -> MarketDa
                 if f.effective_date <= raw[-1].session_date
                 and (f.known_at is None or f.known_at <= as_of)
             ),
-            expected_bar_starts=tuple(
-                t for t in source.expected_bar_starts if t <= raw[-1].start_at
+            expected_bar_starts=tuple(t for t in source.expected_bar_starts if t <= last_expected),
+            no_trade_intervals=empty,
+            us_halts=halts,
+            us_official_closes=tuple(
+                row
+                for row in source.us_official_closes
+                if row.source_at <= end_at and row.observed_at <= as_of
+            ),
+            native_index_boundary_points=tuple(
+                row for row in source.native_index_boundary_points if row.nominal_at <= end_at
             ),
             provenance=source.provenance.model_copy(update={"basis_date": raw[-1].session_date}),
         )
@@ -192,15 +212,96 @@ def run(case, registration, output):
     atomic_write(output / f"{case}.json", canonical_json(payload) + "\n")
 
 
+def scoped_run(protocol_path: Path, grid_path: Path, slot_key: str, output: Path) -> dict:
+    """Keep holdout prices out of analysis and do not reassign a late bar."""
+    from elliottwaver.data.calendar import load_calendar
+    from elliottwaver.data.scoped_forecast_calendar import forecast_signal_phase
+    from elliottwaver.evaluation.theory_grid import TheorySlot
+
+    protocol = load_theory_grid(protocol_path)
+    grid = read_sealed_grid(grid_path, protocol)
+    rows = [row for row in grid["slots"] if row["key"] == slot_key]
+    if len(rows) != 1:
+        raise ValueError("physical-prefix slot was not registered")
+    slot = TheorySlot.model_validate({k: v for k, v in rows[0].items() if k != "key"})
+    scope = slot.session_scope
+    if scope is None or slot.status != "PRESENT" or slot.split == "holdout":
+        raise ValueError("physical-prefix proof needs a present non-holdout scoped slot")
+    sample = next(row for row in protocol.samples if row.key == slot.sample)
+    source = SnapshotStore(sample.root).load(sample.snapshot_id)
+    windows = protocol.decision_windows["intraday" if sample.timeframe.endswith("m") else "daily"]
+    calendar = load_calendar(source.instrument, windows.development[0], windows.holdout[1])
+    if (
+        not sample.matches(source)
+        or scope.calendar_version != calendar.version
+        or source.provenance.calendar_version != grid["samples"][sample.key]["calendar_version"]
+        or forecast_signal_phase(
+            sample.symbol, scope.profile, slot.timeframe, slot.session, slot.start, slot.end
+        )
+        != slot.phase
+    ):
+        raise ValueError("scoped prefix slot is not from the declared source and exchange interval")
+    later = [
+        row
+        for row in grid["slots"]
+        if row["sample"] == sample.key
+        and row["split"] != "holdout"
+        and row.get("signal_bar_id")
+        and row.get("end")
+        and row.get("cutoff")
+        and row["status"] == "PRESENT"
+    ]
+    source = cut(
+        source,
+        max(datetime.fromisoformat(row["end"]) for row in later),
+        max(datetime.fromisoformat(row["cutoff"]) for row in later),
+    )
+    settings = Settings(
+        analysis=dict(engine_profile="classical_v1", max_analysis_bars=180, top_k=8),
+        search=dict(max_expansions=14000, max_subwave_depth=1),
+    )
+    row = compare(
+        source,
+        AnalysisRequest(
+            symbol=sample.symbol,
+            timeframe=slot.timeframe,
+            as_of=slot.cutoff,
+            bar_end_at=slot.end,
+            mode="FROZEN_DATA_REPLAY",
+        ),
+        settings,
+        output,
+    )
+    if row["final_source_bar_id"] != slot.signal_bar_id:
+        raise ValueError("physical prefix used a different original bar")
+    result = {
+        **row,
+        "grid_digest": grid["grid_digest"],
+        "slot": slot.key,
+        "session_scope": scope,
+        "signal_phase": slot.phase,
+    }
+    atomic_write(output / "scoped-prefix.json", canonical_json(result) + "\n")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case")
+    parser.add_argument("case", nargs="?")
     parser.add_argument(
         "--registration", type=Path, default=PROTOCOLS / "elliott-wave-prefix-cases-v1.json"
     )
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--scoped-slot")
+    parser.add_argument("--protocol", type=Path)
+    parser.add_argument("--grid", type=Path)
     args = parser.parse_args()
-    run(args.case, args.registration, args.output)
+    if args.scoped_slot and args.protocol and args.grid and not args.case:
+        scoped_run(args.protocol, args.grid, args.scoped_slot, args.output)
+    elif args.case and not any((args.scoped_slot, args.protocol, args.grid)):
+        run(args.case, args.registration, args.output)
+    else:
+        parser.error("provide a legacy case or all of --scoped-slot, --protocol and --grid")
 
 
 if __name__ == "__main__":

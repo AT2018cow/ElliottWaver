@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from math import isclose
 from statistics import median
 from zoneinfo import ZoneInfo
 
 from elliottwaver.config import IndexGuidanceConfig
-from elliottwaver.data.calendar import load_calendar
+from elliottwaver.data.calendar import load_calendar, session_date_at
 from elliottwaver.data.periods import (
     available_pairs,
     background_bundle,
@@ -17,9 +18,10 @@ from elliottwaver.data.periods import (
     coherent_bar_prices,
     intraday_windows,
 )
+from elliottwaver.equity_intraday_plan import observe_equity_intraday, verify_equity_prefix
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import condition_hit
-from elliottwaver.index_guidance import WAIT_STATES
+from elliottwaver.index_guidance import WAIT_STATES, compatible_scoped_intraday_series
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_context import (
     IndexIntraday,
@@ -28,8 +30,9 @@ from elliottwaver.schemas.index_context import (
     IntradayVariant,
     IntradayVolume,
 )
-from elliottwaver.schemas.index_plan import IndexPlan
+from elliottwaver.schemas.index_plan import IndexPlan, PublishedEquityLifecycle
 from elliottwaver.schemas.market import WICK_UNVERIFIED, MarketDataBundle
+from elliottwaver.timeframes import minutes
 from elliottwaver.util import digest
 
 METHODS = ("TOUCH", "CLOSE", "RETEST")
@@ -80,14 +83,18 @@ def _input(
     )
 
 
-def relative_volume(bundle: MarketDataBundle, policy: IndexGuidanceConfig) -> IntradayVolume:
+def relative_volume(
+    bundle: MarketDataBundle, policy: IndexGuidanceConfig, *, observed_by: datetime | None = None
+) -> IntradayVolume:
     if not bundle.provenance.volume_comparable:
         return IntradayVolume(status="VOLUME_NOT_COMPARABLE")
     cutoff = bundle.as_of
-    pairs = available_pairs(bundle.bars, bundle.raw_bars, cutoff)
+    pairs = available_pairs(bundle.bars, bundle.raw_bars, cutoff, observed_by=observed_by)
     if not pairs:
         return IntradayVolume(status="NO_VISIBLE_BAR")
     current = pairs[-1][1]
+    if current.volume is None:
+        return IntradayVolume(status="VOLUME_NOT_COMPARABLE")
     timezone = ZoneInfo(bundle.instrument.timezone)
     slot = current.start_at.astimezone(timezone).timetz().replace(tzinfo=None)
     elapsed = current.end_at - current.start_at
@@ -96,20 +103,66 @@ def relative_volume(bundle: MarketDataBundle, policy: IndexGuidanceConfig) -> In
             -policy.volume_history_sessions :
         ]
     )
-    volumes = [
-        raw.volume
-        for _, raw in pairs
-        if raw.session_date in prior_dates
-        and raw.end_at - raw.start_at == elapsed
-        and raw.start_at.astimezone(timezone).timetz().replace(tzinfo=None) == slot
-    ]
+    scope = {}
+    if bundle.instrument.us_equity_calendar:
+        duration = minutes(bundle.timeframe)
+        if duration is None:
+            return IntradayVolume(status="VOLUME_NOT_COMPARABLE")
+        try:
+            calendar = load_calendar(
+                bundle.instrument,
+                min(prior_dates, default=current.session_date),
+                current.session_date,
+            )
+            session = calendar.session(current.session_date)
+        except DataError:
+            return IntradayVolume(status="CALENDAR_UNAVAILABLE")
+
+        def phase_slots(session, name):
+            phase = next((p for p in session.phases if p.phase == name), None)
+            return tuple(
+                slot
+                for slot in intraday_windows(session, duration)
+                if phase and phase.open_at <= slot[0] < phase.close_at
+            )
+
+        phase = next(
+            (p for p in session.phases if p.open_at <= current.start_at < p.close_at), None
+        )
+        grid = phase_slots(session, phase.phase) if phase else ()
+        item = (current.start_at, current.end_at)
+        if item not in grid:
+            return IntradayVolume(status="PRICE_BASIS_UNVERIFIED")
+        ordinal = grid.index(item)
+        matches = {
+            seq[ordinal]
+            for row in calendar.sessions
+            if row.date in prior_dates
+            if len(seq := phase_slots(row, phase.phase)) > ordinal
+            and seq[ordinal][1] - seq[ordinal][0] == elapsed
+        }
+        volumes = [
+            raw.volume
+            for _, raw in pairs
+            if (raw.start_at, raw.end_at) in matches and raw.volume is not None
+        ]
+        scope = {"phase": phase.phase, "phase_slot": ordinal + 1, "eligible_days": len(matches)}
+    else:
+        volumes = [
+            raw.volume
+            for _, raw in pairs
+            if raw.volume is not None
+            and raw.session_date in prior_dates
+            and raw.end_at - raw.start_at == elapsed
+            and raw.start_at.astimezone(timezone).timetz().replace(tzinfo=None) == slot
+        ]
     if len(volumes) < policy.min_volume_sessions:
-        return IntradayVolume(status="INSUFFICIENT_SAMPLE", sample_days=len(volumes))
+        return IntradayVolume(status="INSUFFICIENT_SAMPLE", sample_days=len(volumes), **scope)
     center = median(volumes)
     if center <= 0:
-        return IntradayVolume(status="ZERO_BASELINE", sample_days=len(volumes))
+        return IntradayVolume(status="ZERO_BASELINE", sample_days=len(volumes), **scope)
     return IntradayVolume(
-        status="AVAILABLE", sample_days=len(volumes), value=current.volume / center
+        status="AVAILABLE", sample_days=len(volumes), value=current.volume / center, **scope
     )
 
 
@@ -131,11 +184,58 @@ def verify_price_basis(
         or underlying.currency != child.instrument.currency
         or underlying.market != child.instrument.market
         or underlying.instrument_id != child.instrument.instrument_id
+        or underlying.us_equity_calendar != child.instrument.us_equity_calendar
+        or underlying.us_native_index_calendar != plan.native_index_calendar
+        or child.instrument.us_native_index_calendar != plan.native_index_calendar
         or daily.provenance.feed != plan.feed
         or daily.provenance.adjustment != plan.adjustment
         or child.provenance.adjustment != plan.adjustment
         or daily.raw_bars[-1].bar_id != plan.signal_bar_id
     ):
+        return "PRICE_BASIS_UNVERIFIED", (), None
+    if plan.equity is not None or plan.native_index_calendar:
+        upper = observed_cutoff or child.as_of
+        if plan.intraday_binding and (
+            not compatible_scoped_intraday_series(plan, daily)
+            or not compatible_scoped_intraday_series(plan, child)
+            or daily.bars[-1].bar_id != plan.intraday_binding.signal_analysis_bar_id
+        ):
+            return "PRICE_BASIS_UNVERIFIED", (), None
+        if plan.native_index_calendar and (
+            not underlying.identity_verified
+            or not child.instrument.identity_verified
+            or child.provenance.feed != plan.feed
+            or child.provenance.price_coordinate_id != plan.index_coordinate_id
+            or daily.provenance.price_coordinate_id != plan.index_coordinate_id
+        ):
+            return "PRICE_BASIS_UNVERIFIED", (), None
+        try:
+            derived = background_bundle(child, "1d", as_of=child.as_of)
+        except DataError:
+            return "PRICE_BASIS_UNVERIFIED", (), None
+        witness = next(
+            (
+                (bar, raw)
+                for bar, raw in zip(derived.bars, derived.raw_bars, strict=True)
+                if bar.session_date == plan.decision_session
+            ),
+            None,
+        )
+        if witness is None or any(
+            (a.start_at, a.end_at, a.range_source) != (b.start_at, b.end_at, "OHLC")
+            or b.range_source != "OHLC"
+            or any(
+                not isclose(getattr(a, field), getattr(b, field), rel_tol=1e-10, abs_tol=1e-8)
+                for field in ("open", "high", "low", "close")
+            )
+            for a, b in zip(witness, (daily.bars[-1], daily.raw_bars[-1]), strict=True)
+        ):
+            return "PRICE_BASIS_UNVERIFIED", (), None
+        proof_at = max(origin.visible_at, bar_available(*witness, plan.mode == "LIVE"))
+        if proof_at > upper:
+            return "PRICE_BASIS_UNVERIFIED", (), None
+        return "SAME_FEED", (plan.decision_session,), proof_at
+    if underlying.us_equity_calendar is not None:
         return "PRICE_BASIS_UNVERIFIED", (), None
     if child.provenance.feed == plan.feed:
         if (
@@ -203,6 +303,7 @@ def _check_track(
     child: MarketDataBundle,
     hourly: MarketDataBundle | None,
     ready: datetime,
+    prior: PublishedEquityLifecycle | None = None,
 ) -> IntradayTrack:
     policy = plan.intraday_policy
     base = dict(
@@ -214,6 +315,7 @@ def _check_track(
         deadline=plan.activation_deadline,
         threshold=plan.trigger.price,
         plan_digest=digest(plan),
+        prior_lifecycle=prior,
     )
     if origin.plan_digest is not None and origin.plan_digest != base["plan_digest"]:
         return IntradayTrack(
@@ -233,13 +335,44 @@ def _check_track(
         return IntradayTrack(status=basis, **base)
     base.update(price_basis=basis, basis_sessions=basis_days, basis_observable_at=proof_at)
     issue = max(origin.visible_at, plan.issued_at)
+    binding = plan.intraday_binding
+    scan_from = max(issue, binding.intraday_start_at) if binding else issue
     live = plan.mode == "LIVE"
     if issue > ready:
         return IntradayTrack(status="PARENT_NOT_VISIBLE", **base)
+    lifecycle = None
+    if binding is not None:
+        try:
+            if prior is not None:
+                verify_equity_prefix(
+                    plan,
+                    prior.lifecycle,
+                    child,
+                    hourly,
+                    receipt_cutoff=ready,
+                    parent_visible_at=origin.visible_at,
+                    basis_visible_at=proof_at or issue,
+                )
+            lifecycle = observe_equity_intraday(
+                plan,
+                child,
+                hourly,
+                receipt_cutoff=ready,
+                parent_visible_at=origin.visible_at,
+                basis_visible_at=proof_at or issue,
+            )
+        except DataError as exc:
+            return IntradayTrack(status=str(exc), **base)
+        base["lifecycle"] = lifecycle
+    first_day = (
+        session_date_at(child.instrument, binding.intraday_start_at)
+        if binding is not None
+        else plan.periods[0].end_session
+    )
     try:
         calendar = load_calendar(
             child.instrument,
-            plan.periods[0].end_session,
+            first_day,
             plan.periods[plan.activation_sessions - 1].end_session,
         )
     except DataError:
@@ -260,6 +393,12 @@ def _check_track(
     last = child.bars[-1]
     nominal_delay = max(timedelta(), last.usable_at - last.end_at)
     scheduled = {period.end_session for period in plan.periods[: plan.activation_sessions]}
+    scheduled.add(first_day)
+    empty = {
+        (row.start_at, row.end_at): row
+        for row in child.no_trade_intervals
+        if (row.usable_at if live or row.halt_evidence_ids else row.available_at) <= ready
+    }
     results = {}
     quality = idle_quality or ("BACKGROUND_60M_NOT_READY" if not hours else None)
     prefix_at = max(issue, proof_at or issue)
@@ -271,13 +410,20 @@ def _check_track(
             continue
         for opened, closed in intraday_windows(session, 15):
             if (
-                opened < issue
+                opened < scan_from
                 or closed > plan.activation_deadline
                 or closed + nominal_delay > ready
             ):
                 continue
             item = paired.get(opened)
             if item is None or item[0].end_at != closed:
+                if plan.equity is not None and (proof := empty.get((opened, closed))) is not None:
+                    prefix_at = max(
+                        prefix_at,
+                        proof.usable_at if live or proof.halt_evidence_ids else proof.available_at,
+                    )
+                    if prefix_at <= plan.activation_deadline:
+                        continue
                 quality = "MISSING_15M_SLOT"
                 stopped = True
                 break
@@ -302,6 +448,9 @@ def _check_track(
             threshold = plan.trigger.price
             touches = bar.high >= threshold
             closes = bar.close > threshold
+            if plan.equity is not None or plan.native_index_calendar:
+                touches = bar.high > threshold if plan.trigger.op == ">" else touches
+                closes = bar.close >= threshold if plan.trigger.op == ">=" else closes
             retests = (
                 breakout_at is not None
                 and breakout_at <= prefix_at
@@ -320,7 +469,7 @@ def _check_track(
                 stopped = True
                 break
             with_background = any(
-                h.session_date == bar.session_date
+                (h.session_date == bar.session_date or binding is not None)
                 and h.range_source == original.range_source == "OHLC"
                 and bar_available(h, original, live) <= prefix_at
                 and h.end_at <= bar.end_at
@@ -379,6 +528,14 @@ def _check_track(
         if match
         else quality or "WAITING"
     )
+    if lifecycle is not None:
+        observation = lifecycle.observation
+        if observation.state not in WAIT_STATES:
+            status = observation.state
+        elif observation.quality != "OK":
+            status = observation.reason
+        elif status not in {"BACKGROUND_60M_NOT_READY", "STALE_15M", "RECEIPT_NOT_VISIBLE"}:
+            status = "WAITING"
     return IntradayTrack(status=status, variants=states, **base)
 
 
@@ -390,6 +547,7 @@ def build_intraday_tracking(
     policy: IndexGuidanceConfig,
     *,
     hourly: MarketDataBundle | None = None,
+    prior_lifecycles: Mapping[str, PublishedEquityLifecycle] | None = None,
 ) -> IndexIntraday:
     if hourly is None:
         try:
@@ -397,7 +555,13 @@ def build_intraday_tracking(
         except DataError:
             hourly = None
     live = brief.mode == "LIVE"
-    ready = max(brief.as_of, brief.generated_at) if live else brief.as_of
+    ready = (
+        (brief.evidence_as_of or brief.as_of)
+        if live and prepared.instrument.scoped_us_calendar is not None
+        else max(brief.as_of, brief.generated_at)
+        if live
+        else brief.as_of
+    )
     evidence = {("15m", prepared.snapshot_id): _input(prepared, live=live)}
     if hourly is not None:
         evidence[("60m", hourly.snapshot_id)] = _input(hourly, live=live)
@@ -415,13 +579,20 @@ def build_intraday_tracking(
             continue
         identity = digest(plan)
         origin = issuances.get(identity) or issuances.get(plan.plan_id)
-        if track.observation.state not in WAIT_STATES or track.observation.quality != "OK":
+        prior = (
+            (prior_lifecycles or {}).get(identity, track.intraday_witness)
+            if plan.intraday_binding
+            else None
+        )
+        if prior is None and (
+            track.observation.state not in WAIT_STATES or track.observation.quality != "OK"
+        ):
             status = "PARENT_INACTIVE"
         elif origin is None or (origin.plan_digest is not None and origin.plan_digest != identity):
             status = "PARENT_RECEIPT_UNAVAILABLE"
         else:
             evidence[("1d", origin.daily.snapshot_id)] = _input(origin.daily, live=live)
-            tracks.append(_check_track(plan, origin, prepared, hourly, ready))
+            tracks.append(_check_track(plan, origin, prepared, hourly, ready, prior))
             continue
         tracks.append(
             IntradayTrack(
@@ -432,6 +603,7 @@ def build_intraday_tracking(
                 plan_digest=identity,
                 deadline=plan.activation_deadline,
                 threshold=plan.trigger.price,
+                prior_lifecycle=prior,
             )
         )
     parent_bias = brief.cross_timeframe.background_bias if brief.cross_timeframe else None
@@ -448,6 +620,10 @@ def build_intraday_tracking(
         ),
         inputs=tuple(evidence.values()),
         background_bias=parent_bias or "UNKNOWN",
-        volume=relative_volume(prepared, policy),
+        volume=relative_volume(
+            prepared,
+            policy,
+            observed_by=ready if live and prepared.instrument.scoped_us_calendar else None,
+        ),
         tracks=tuple(tracks),
     )

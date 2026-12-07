@@ -9,10 +9,12 @@ from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+from elliottwaver.data.us_index_calendar import VIX_PUBLICATION_PROFILE
 from elliottwaver.errors import DataError
-from elliottwaver.index_guidance import transition_plan_digest
+from elliottwaver.index_guidance import TERMINAL_STATES, WAIT_STATES, transition_plan_digest
 from elliottwaver.schemas.brief import Brief
-from elliottwaver.schemas.index_plan import IndexPlan
+from elliottwaver.schemas.index_plan import IndexPlan, PlanTransition, PublishedEquityLifecycle
+from elliottwaver.schemas.market import USEquityCalendar, USNativeIndexCalendar
 from elliottwaver.util import canonical_json, digest
 from elliottwaver.visualization.brief_formatter import read_brief_report, read_issuance
 
@@ -26,13 +28,38 @@ def lineage_key(brief: Brief) -> str:
             brief.timeframe,
             brief.config_hash,
             brief.engine_version,
+            *([brief.us_equity_calendar] if brief.us_equity_calendar else []),
+            *([brief.us_native_index_calendar] if brief.us_native_index_calendar else []),
         ]
     )
 
 
 def base_lineage_key(brief: Brief) -> str:
     """Stable symbol identity; config/feed/adjustment/timeframe changes remain comparable."""
-    return digest([brief.symbol, "retrospective"] if brief.retrospective else [brief.symbol])
+    return _symbol_lineage(
+        brief.symbol,
+        brief.retrospective,
+        brief.us_equity_calendar or brief.us_native_index_calendar,
+    )
+
+
+def _symbol_lineage(
+    symbol: str,
+    retrospective: bool,
+    calendar: USEquityCalendar | USNativeIndexCalendar | None = None,
+) -> str:
+    fields = [symbol]
+    if retrospective:
+        fields.append("retrospective")
+    if calendar:
+        fields.append(calendar)
+    return digest(fields)
+
+
+def _calendar_for_session(session: str | None) -> USEquityCalendar | USNativeIndexCalendar | None:
+    if session == "exchange-23h":
+        return "nyse-arca-23h-v1"
+    return VIX_PUBLICATION_PROFILE if session == "native" else None
 
 
 class HistoryStore:
@@ -98,6 +125,13 @@ class HistoryStore:
                 )
                 db.execute(
                     """
+                    CREATE TABLE IF NOT EXISTS frozen_report_requests (
+                        request_key TEXT PRIMARY KEY, brief_digest TEXT NOT NULL, report_path TEXT NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    """
                     CREATE TABLE IF NOT EXISTS index_plan_issuances (
                         plan_digest TEXT NOT NULL, brief_digest TEXT NOT NULL,
                         plan_id TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -115,6 +149,19 @@ class HistoryStore:
                     """
                 )
                 db.execute(
+                    """CREATE TABLE IF NOT EXISTS equity_intraday_plan_reports (
+                           plan_digest TEXT NOT NULL, brief_digest TEXT NOT NULL,
+                           decisive INTEGER NOT NULL DEFAULT 0,
+                           PRIMARY KEY(plan_digest, brief_digest)
+                       )"""
+                )
+                if "decisive" not in {
+                    row[1] for row in db.execute("PRAGMA table_info(equity_intraday_plan_reports)")
+                }:
+                    db.execute(
+                        "ALTER TABLE equity_intraday_plan_reports ADD COLUMN decisive INTEGER NOT NULL DEFAULT 0"
+                    )
+                db.execute(
                     "CREATE INDEX IF NOT EXISTS index_reminder_history "
                     "ON index_reminders(symbol, mode, decision_session)"
                 )
@@ -128,6 +175,8 @@ class HistoryStore:
                     "last_bar_end_at",
                     "last_bar_id",
                     "last_bar_available_at",
+                    "us_equity_calendar",
+                    "us_native_index_calendar",
                 ):
                     if column not in columns:
                         db.execute(f"ALTER TABLE briefs ADD COLUMN {column} TEXT")
@@ -231,7 +280,9 @@ class HistoryStore:
         retrospective: bool = False,
     ) -> dict | None:
         identity = digest(plan) if plan else None
-        lineage = digest([symbol, "retrospective"] if retrospective else [symbol])
+        lineage = _symbol_lineage(
+            symbol, retrospective, plan.scoped_session_profile if plan else None
+        )
         with closing(self._connect()) as db:
             db.row_factory = sqlite3.Row
             row = db.execute(
@@ -286,6 +337,131 @@ class HistoryStore:
             ).fetchone()
         return (Path(row[0]), row[1]) if row is not None else None
 
+    def lookup_frozen_report(self, key: str) -> tuple[Path, str] | None:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT report_path, brief_digest FROM frozen_report_requests WHERE request_key = ?",
+                (key,),
+            ).fetchone()
+        return (Path(row[0]), row[1]) if row is not None else None
+
+    def by_digest(self, brief_digest: str) -> dict | None:
+        with closing(self._connect()) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                "SELECT * FROM briefs WHERE brief_digest = ?", (brief_digest,)
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def latest_equity_lifecycle(
+        self, plan: IndexPlan, *, retrospective: bool, visible_by: datetime
+    ) -> PublishedEquityLifecycle | None:
+        if plan.intraday_binding is None:
+            return None
+        plan_key = digest(plan)
+        cutoff = visible_by.astimezone(UTC).isoformat()
+        with closing(self._connect()) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """SELECT b.* FROM equity_intraday_plan_reports AS p JOIN briefs AS b USING (brief_digest)
+                   WHERE p.plan_digest=? AND p.decisive=1 AND b.mode=? AND b.base_lineage_key=?
+                     AND b.as_of<=? AND (b.mode!='LIVE' OR b.observed_at<=?)
+                   ORDER BY CASE WHEN b.mode='LIVE' THEN b.observed_at ELSE b.as_of END, b.brief_digest""",
+                (
+                    plan_key,
+                    plan.mode,
+                    _symbol_lineage(plan.symbol, retrospective, plan.scoped_session_profile),
+                    cutoff,
+                    cutoff,
+                ),
+            ).fetchall()
+        chosen = None
+        for row in rows:
+            try:
+                brief = self.load(row)
+                at = (
+                    read_issuance(Path(row["report_path"]), brief)
+                    if brief.mode == "LIVE"
+                    else brief.outlook.issued_at
+                    if brief.outlook
+                    else brief.as_of
+                )
+            except (OSError, ValueError, DataError):
+                continue
+            intraday = brief.index_context.intraday if brief.index_context is not None else None
+            if at is None or at > visible_by or intraday is None:
+                continue
+            lifecycle = next(
+                (t.lifecycle for t in intraday.tracks if t.plan_digest == plan_key), None
+            )
+            if lifecycle is None or lifecycle.observation.state in WAIT_STATES:
+                continue
+            if chosen is not None:
+                older, current = chosen.lifecycle.observation, lifecycle.observation
+                if (older.activation_bar_id, older.activation_at) != (
+                    current.activation_bar_id,
+                    current.activation_at,
+                ) or current.through_observed_at < older.through_observed_at:
+                    continue
+            chosen = PublishedEquityLifecycle(
+                report_digest=brief.brief_digest, readable_at=at, lifecycle=lifecycle
+            )
+            if lifecycle.observation.state in TERMINAL_STATES:
+                break
+        return chosen
+
+    def equity_cancellation(
+        self, plan: IndexPlan, *, retrospective: bool, visible_by: datetime
+    ) -> PlanTransition | None:
+        if plan.intraday_binding is None:
+            return None
+        cutoff = visible_by.astimezone(UTC).isoformat()
+        identity = digest(plan)
+        with closing(self._connect()) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                """SELECT b.*, r.payload FROM index_reminders AS r JOIN briefs AS b USING (brief_digest)
+                   WHERE r.state='CANCELLED' AND b.mode=? AND b.base_lineage_key=?
+                     AND b.as_of<=? AND (b.mode!='LIVE' OR b.observed_at<=?)""",
+                (
+                    plan.mode,
+                    _symbol_lineage(plan.symbol, retrospective, plan.scoped_session_profile),
+                    cutoff,
+                    cutoff,
+                ),
+            ).fetchall()
+        candidates = []
+        for row in rows:
+            try:
+                event = PlanTransition.model_validate_json(row["payload"])
+                if event.plan_digest != identity or event.reason not in {
+                    "STRUCTURE_REPLACED",
+                    "POLICY_CHANGED",
+                }:
+                    continue
+                brief = self.load(row)
+                at = (
+                    read_issuance(Path(row["report_path"]), brief)
+                    if brief.mode == "LIVE"
+                    else brief.outlook.issued_at
+                    if brief.outlook
+                    else brief.as_of
+                )
+                if (
+                    at is None
+                    or brief.index_guidance is None
+                    or not any(event in track.transitions for track in brief.index_guidance.tracks)
+                ):
+                    continue
+                available = max(at, event.observable_at)
+                if available <= visible_by:
+                    candidates.append(event.model_copy(update={"observable_at": available}))
+            except (DataError, OSError, ValueError):
+                continue
+        return min(
+            candidates, key=lambda item: (item.observable_at, item.transition_id), default=None
+        )
+
     def register(
         self,
         brief: Brief,
@@ -327,8 +503,9 @@ class HistoryStore:
                 INSERT INTO briefs
                 (brief_digest, lineage_key, base_lineage_key, symbol, market_asof, as_of,
                  observed_at, source_snapshot_id, report_path, mode, timeframe, feed,
-                 adjustment, last_bar_end_at, last_bar_id, last_bar_available_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 adjustment, last_bar_end_at, last_bar_id, last_bar_available_at, us_equity_calendar,
+                 us_native_index_calendar)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(brief_digest) DO NOTHING
                 """,
                 (
@@ -350,15 +527,24 @@ class HistoryStore:
                     brief.last_bar_available_at.isoformat()
                     if brief.last_bar_available_at
                     else None,
+                    brief.us_equity_calendar,
+                    brief.us_native_index_calendar,
                 ),
             )
             if request_key is not None:
-                if visible_at is None:
-                    raise ValueError("live issuance lookup requires a verified receipt")
-                db.execute(
-                    "INSERT INTO live_issuances VALUES (?, ?, ?) ON CONFLICT(request_key) DO NOTHING",
-                    (request_key, brief.brief_digest, str(report_path)),
-                )
+                if brief.mode == "FROZEN_DATA_REPLAY":
+                    db.execute(
+                        "INSERT INTO frozen_report_requests VALUES (?, ?, ?) "
+                        "ON CONFLICT(request_key) DO NOTHING",
+                        (request_key, brief.brief_digest, str(report_path)),
+                    )
+                else:
+                    if visible_at is None:
+                        raise ValueError("live issuance lookup requires a verified receipt")
+                    db.execute(
+                        "INSERT INTO live_issuances VALUES (?, ?, ?) ON CONFLICT(request_key) DO NOTHING",
+                        (request_key, brief.brief_digest, str(report_path)),
+                    )
             if brief.index_guidance is not None and (
                 brief.mode != "LIVE" or visible_at is not None
             ):
@@ -407,6 +593,44 @@ class HistoryStore:
             context = brief.index_context
             if context is not None and context.intraday is not None:
                 first_seen = (visible_at or datetime.now(UTC)).isoformat()
+                formal_tracks = tuple(
+                    track
+                    for track in context.intraday.tracks
+                    if track.lifecycle is not None
+                    and track.plan_digest is not None
+                    and (brief.mode != "LIVE" or visible_at is not None)
+                )
+                db.executemany(
+                    """INSERT OR IGNORE INTO equity_intraday_plan_reports
+                       (plan_digest, brief_digest, decisive) VALUES (?, ?, ?)""",
+                    (
+                        (
+                            track.plan_digest,
+                            brief.brief_digest,
+                            int(track.lifecycle.observation.state not in WAIT_STATES),
+                        )
+                        for track in formal_tracks
+                    ),
+                )
+                db.executemany(
+                    """INSERT OR IGNORE INTO index_reminders
+                       (transition_id, brief_digest, symbol, mode, decision_session, state,
+                        first_seen_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        (
+                            event.transition_id,
+                            brief.brief_digest,
+                            brief.symbol,
+                            brief.mode,
+                            event.session.isoformat(),
+                            event.to_state,
+                            first_seen,
+                            canonical_json(event),
+                        )
+                        for track in formal_tracks
+                        for event in track.lifecycle.transitions
+                    ),
+                )
                 db.executemany(
                     """
                     INSERT INTO intraday_index_alerts
@@ -435,10 +659,11 @@ class HistoryStore:
                             ),
                         )
                         for track in context.intraday.tracks
-                        if track.status == "TRIGGERED"
+                        if track.status == "TRIGGERED" and track.lifecycle is None
                         for item in track.variants
                         if item.method
                         == (track.selected_method or context.intraday.selected_method)
+                        and item.status == "TRIGGERED"
                         and item.transition_id is not None
                     ),
                 )
@@ -509,9 +734,10 @@ class HistoryStore:
         mode: str | None = None,
         as_of: date | None = None,
         retrospective: bool | None = None,
+        session: str | None = None,
     ) -> list[dict]:
         lineage = (
-            digest([symbol, "retrospective"] if retrospective else [symbol])
+            _symbol_lineage(symbol, retrospective, _calendar_for_session(session))
             if retrospective is not None
             else None
         )
@@ -523,6 +749,7 @@ class HistoryStore:
                 WHERE a.symbol = ? AND a.acknowledged_at IS NULL
                 AND (? IS NULL OR a.mode = ?) AND (? IS NULL OR b.market_asof <= ?)
                 AND (? IS NULL OR b.base_lineage_key = ?)
+                AND (? IS NULL OR COALESCE(b.us_native_index_calendar, b.us_equity_calendar, '') = ?)
                 ORDER BY a.first_seen_at DESC, a.transition_id
                 """,
                 (
@@ -533,6 +760,8 @@ class HistoryStore:
                     as_of.isoformat() if as_of else None,
                     lineage,
                     lineage,
+                    None if session is None else _calendar_for_session(session) or "",
+                    _calendar_for_session(session) or "",
                 ),
             ).fetchall()
         return [
@@ -589,6 +818,7 @@ class HistoryStore:
         retrospective: bool | None = None,
         visible_by: datetime | None = None,
         feed: str | None = None,
+        session: str | None = None,
     ) -> list[dict]:
         clauses = ["symbol = ?"]
         values: list[object] = [symbol]
@@ -604,9 +834,17 @@ class HistoryStore:
         if timeframe is not None:
             clauses.append("timeframe = ?")
             values.append(timeframe)
+        if session is not None:
+            clauses.append(
+                {
+                    "exchange-23h": "us_equity_calendar IS NOT NULL",
+                    "native": "us_native_index_calendar IS NOT NULL",
+                    "regular": "us_equity_calendar IS NULL AND us_native_index_calendar IS NULL",
+                }[session]
+            )
         if retrospective is not None:
             clauses.append("base_lineage_key = ?")
-            values.append(digest([symbol, "retrospective"] if retrospective else [symbol]))
+            values.append(_symbol_lineage(symbol, retrospective, _calendar_for_session(session)))
         if visible_by is not None:
             cutoff = visible_by.astimezone(UTC).isoformat()
             clauses.extend(("as_of <= ?", "(mode != 'LIVE' OR observed_at <= ?)"))

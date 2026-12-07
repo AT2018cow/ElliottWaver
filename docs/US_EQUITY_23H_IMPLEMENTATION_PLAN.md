@@ -1,17 +1,19 @@
 # 美股 23 小时交易全功能实施与验收方案
 
-设计基线为 ElliottWaver `v1.0.1`（`b693955`），核对日期为 2026-12-07。本页规划后续开发。目标是在同一只美股股票、ETF 或有对应发布时段的原生指数上，从取数、七个周期数浪、简报和预案，一直走到历史、核销、回放、影子交易和概率研究。最终交付包括 **23 小时口径自己的日线、周线、正式预案和研究结果**。常规时段也是可独立选用、可复现的口径。[现有能力清单](IMPLEMENTATION_STATUS.md) · [美股使用手册](USER_GUIDE.md#42-美股) · [单指数 TD-01 至 TD-15](SINGLE_INDEX_TRADING_IMPLEMENTATION_PLAN.md)
+**交付状态。** 1.1.0 已按离线验收发布，T13 工程验收已签收。原定真实前向采集已在启动前取消，T12 的正式行情实收、完整周和 5／20 日成熟结果未验收，也不作为本次发布门槛。下文保留设计和逐批记录，涉及前向日期、配置及调度的内容不是现行运行安排。 [1.1.0 验收记录](reviews/v1.1.0-release-validation.md)
+
+原设计基线为 ElliottWaver `v1.0.1`（`b693955`）。方案覆盖美股股票、ETF 或有对应发布时段的原生指数，从取数、七个周期数浪、简报和预案，到历史、核销、回放、影子交易和概率研究。常规时段是可独立选用、可复现的口径。 [现有能力清单](IMPLEMENTATION_STATUS.md) · [美股使用手册](USER_GUIDE.md#42-美股) · [单指数 TD-01 至 TD-15](SINGLE_INDEX_TRADING_IMPLEMENTATION_PLAN.md)
 
 ## 一、用户最终如何使用
 
 | 用户输入或场景 | 完成后的行为 |
 | --- | --- |
-| `elliottwaver AAPL` 或 `elliottwaver SPY` | 对已验证的 23 小时行情，任何时候都给出最近完成的全时段日线、完整周线背景及同口径历史。在夜盘、盘前、常规和盘后，有可读的完整栏就追加 15 分钟判断、60 分钟背景和预案状态。维护时显示最近有效结果和下一个可观察时刻。 |
+| `elliottwaver AAPL` 或 `elliottwaver SPY` | 未登记相应自动资格时仍按常规盘。使用全时段口径后，证据和历史长度足够时才显示相应的日线、完整周线背景，以及各交易阶段可用的 15 分钟判断、60 分钟背景和预案状态。维护时显示最近有效结果和下一个可观察时刻。 |
 | `elliottwaver SPX` 等原生指数 | 先显示指数本身可核的最新判断和预案。按指数、供应商和日期登记点位发布时间。如果已配置夜盘参考工具，则同一首页还能打开该工具自己的完整夜盘分析、预案和历史。两套价格、发行和核销各有归属。 |
 | 指定时段或重放旧判断 | 高级选项 `--session` 和对应的持久配置 `data.us_session` 支持 `regular`、`exchange-23h` 或 `auto`。已接入独立发布日历的 VIX 可以显式选 `native`。日用采用已解析的口径，同一交易日内不会随时间段切换分析口径。历史快照、发行预案和研究协议使用自己冻结的口径，与显式请求冲突时说明原因。 |
 | 数据延迟、无权限、缺少本次夜盘，或全时段历史还短 | 首屏分别显示交易日、当前时段、最后有效栏、数据实际可见时间和当前可做的判断。仍可打开已签发的报告及独立的常规时段背景。切换数据来源或模型有单独标识。 |
 
-**品种的处理原则。** 股票和 ETF 可以直接以自己为判断、观察及模拟成交标的。当前两者都落在 `EQUITY`，而短线和波段正式预案只在指数日线生成，经典决策阅读也有品种门控。要完成本方案，应把可通用的单标的决策、发行、观察、本地提醒和核销流程提取出来，为股票、ETF、指数分别定义价格和背景证据。个股使用自己的财报，ETF 可读有时间版本的持仓，指数可读成分和权重。没有相应成分定义的品种清楚标为不适用。[品种分类](../src/elliottwaver/schemas/market.py) · [简报与预案入口](../src/elliottwaver/brief.py) · [既有执行研究约束](../src/elliottwaver/schemas/index_execution.py)
+**品种的处理原则。** 股票和 ETF 可以直接以自己为判断、观察及模拟成交标的。1.0.1 基线的短线和波段正式预案只在指数日线生成。1.1.0 的全时段股票、ETF 日线在证据齐备时也可生成独立预案，核销沿用原发行的行情口径。个股使用自己的财报，ETF 可读有时间版本的持仓，指数可读成分和权重。没有相应成分定义的品种标为不适用。 [品种分类](../src/elliottwaver/schemas/market.py) · [简报与预案入口](../src/elliottwaver/brief.py) · [执行研究约束](../src/elliottwaver/schemas/index_execution.py)
 
 **原生指数的边界。** SPX、NDX、DJI、RUT、VIX 分别登记编制方、系列代码、发布区间、源权限、精度和生效版次。对于未发布的时段，指数预案等待指数自身下一条合格证据。SPY、QQQ、DIA、IWM 可分别作为前四项的独立工具候选，须在映射表中登记及验证。VIX 按自身方法和发布时段接入，波动率期货或 ETF 如有配置按独立产品分析。有实际夜间指数系列时按其真实标识接入，取得同系列连续性的证据后才能延续原判断。例如 Nasdaq 给其盘前指示值单独分配了 QMI 代码。验收时逐个列出五个指数实际可用的格子。[Nasdaq QMI 定义](https://indexes.nasdaq.com/Index/Overview/QMI) · [Cboe VIX 指数方法](https://cdn.cboe.com/resources/indices/governance/Volatility_Index_Methodology_Cboe_Volatility_Index.pdf)
 
@@ -50,7 +52,7 @@
 | 结果和发行 | 分析参数、选定的观察／触发时段、实际参与的标的、数据源、证据截止、原始快照、父报告和回执。源修订与重新解释时段的结果分别建版本。画图详略只参与渲染身份，研究若测展示结果则另封存展示参数。 |
 | 研究 | 事件版本、收盘定义、决策及工具的时段、交易日分组、模型范围、训练／校准／留出边界、预计发行网格以及实际结果。相同标的代码和周期仍须核对这些字段。 |
 
-Alpaca 已公布交易所夜盘 SIP 及延迟 SIP 的接入方式，也说明上线时交易所和 ATS 夜盘分别提供。当前适配器只接受 `sip/iex`，按纽约自然日和常规开收盘过滤。Yahoo 请求使用 `includePrePost=false`，Massive 指数路径另有会话过滤。开发时先验证目标账户的实际历史分钟端点、实时路径和修订行为，再逐源开放。IEX、Yahoo、Massive、BOATS 或自备授权档案均按实际证明的角色和区间登记。BOATS 的历史只能证明当时的 ATS 观测。若使用备用源，记录独立运行及覆盖，重叠成交须能去重才可合成。相同基础成交的两个聚合 OHLC 不能相加成“全市场量”。[Alpaca 23/5 行情说明](https://docs.alpaca.markets/us/docs/nms-exchanges-235-overnight-dec-6-2026-faq) · [Alpaca 历史分钟接口](https://docs.alpaca.markets/us/reference/stockbars) · [Alpaca ATS 夜盘说明](https://docs.alpaca.markets/us/docs/245-trading-for-trading-api) · [行情路由与缓存口径](../src/elliottwaver/data/workflow.py)
+1.1.0 的美股股票及 ETF 全时段路径使用 Alpaca SIP，按版本化交易日历归属分钟栏。常规盘另有自己的过滤和缓存口径。IEX、Yahoo、Massive、BOATS 或自备授权档案不能冒充同一全时段价格系列。BOATS 的历史只能证明当时的 ATS 观测。未来若接入备用源，应独立核对账户权限、运行结果、数据修订及覆盖，证明能对重叠成交去重后才可合并。相同基础成交的两个聚合 OHLC 不能相加成“全市场量”。 [Alpaca 23/5 行情说明](https://docs.alpaca.markets/us/docs/nms-exchanges-235-overnight-dec-6-2026-faq) · [Alpaca 历史分钟接口](https://docs.alpaca.markets/us/reference/stockbars) · [Alpaca ATS 夜盘说明](https://docs.alpaca.markets/us/docs/245-trading-for-trading-api) · [行情路由与缓存口径](../src/elliottwaver/data/workflow.py)
 
 ## 三、实施批次
 

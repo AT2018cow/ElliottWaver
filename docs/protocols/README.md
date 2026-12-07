@@ -313,7 +313,7 @@ Alpaca 的 CTA／UTP 源自 2025 年 11 月 3 日改以股为单位，流式字�
 
 ### 美股全时段与原生指数评估网格
 
-安装包和目标账户的前向签收使用独立的交易周协议。它不等同于事件概率留出、盘口执行研究或冻结回放。 [美股全时段前向验收登记](us23h-forward.md)
+目标账户的前向签收使用独立的交易周协议。它不等同于安装包离线验收、事件概率留出、盘口执行研究或冻结回放。1.1.0 未执行这项研究。 [前向研究协议](us23h-forward.md) · [1.1.0 离线验收](../reviews/v1.1.0-release-validation.md)
 
 全时段股票、ETF 及有独立扩展发布时段的原生指数，样本另填 `session_scope`。登记 `profile`、`instrument_id`、`feed`、`adjustment`、`nominal_delay_minutes`，并将同标的 `load_calendar(instrument, grid.start, grid.end).version` 写入 `calendar_version`。历史数据源和每份发行的原始快照均须与登记的口径一致。同一标的的常规、全时段以及不同来源回执不互用。盘中用 `EVERY_BAR`，日线用 `EVERY_SESSION`，周线用 `LAST_SESSION_OF_WEEK`。分钟步长从应有槽计算，不从有价记录计算。夜间起点按纽约交易日归属。发布边界未核的一天单列，不为它补造时槽，也不把包含该日的一周当作完整周。
 

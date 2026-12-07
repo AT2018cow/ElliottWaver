@@ -15,6 +15,14 @@
 
 单指数易用性研究使用 `decision-usability/2026-12-02/` 保存登记的中美连续会话、物理裁短对照、观察与 5/20 会话基线。离线测试账本也保存在该验收目录内。[复现步骤与结果](../docs/reviews/2026-12-02-single-index-decision-acceptance.md)
 
+## 近期版本验收
+
+| 本地子目录 | 保存的内容 | 记录入口 |
+| --- | --- | --- |
+| `audit-evidence/v110-release-2026-12-07/` | 1.1.0 正式 wheel 的版本对照、隔离安装、真实 SPY 冻结复跑、44 项定向测试及 GitHub 下载复验。`wheel-equivalence.json` 区分候选全量与正式包证据。 | [1.1.0 离线发布验收](../docs/reviews/v1.1.0-release-validation.md) |
+| `audit-evidence/us23h/t13-rc3-verified-2026-12-07/` | rc3 的 2,063 项离线台账、六组真实固定快照对照、旧档读回和 120 栏合成整周恢复。`forward-scheduler-preflight/formal-cron-cancelled.json` 为任务取消回执，旧封存、空网格和预检不代表正式行情实收。 | [候选工程验收](../docs/reviews/2026-12-07-us23h-candidate-validation.md) |
+| `audit-evidence/v101-release-2026-12-07/` | 1.0.1 的离线全量、隔离安装、旧档读回及发布资产核对。用于查找 1.1.0 兼容对照的旧版基线。 | [1.0.1 发布验收](../docs/reviews/v1.0.1-release-validation.md) |
+
 ## 指数与概率研究
 
 | 本地子目录 | 保存的内容 | 结论与复算入口 |

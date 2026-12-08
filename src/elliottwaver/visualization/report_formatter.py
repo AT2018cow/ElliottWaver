@@ -282,6 +282,11 @@ def read_analysis_archive(directory: Path) -> tuple[AnalysisResult, datetime]:
                     continuous=result.instrument.continuous_calendar is not None,
                     us_equity_calendar=result.instrument.us_equity_calendar,
                     us_native_index_calendar=result.instrument.us_native_index_calendar,
+                    us_archive_profile=(
+                        result.instrument.us_session_profile
+                        if result.instrument.us_archive_calendar
+                        else None
+                    ),
                 )
             )
         ):
@@ -391,6 +396,11 @@ def publish_report(
                         continuous=result.instrument.continuous_calendar is not None,
                         us_equity_calendar=result.instrument.us_equity_calendar,
                         us_native_index_calendar=result.instrument.us_native_index_calendar,
+                        us_archive_profile=(
+                            result.instrument.us_session_profile
+                            if result.instrument.us_archive_calendar
+                            else None
+                        ),
                     ),
                     "files": files,
                 }

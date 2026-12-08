@@ -825,6 +825,9 @@ def brief_feed_text(brief: Brief) -> str:
         label += " · 美股 23 小时"
     if brief.us_native_index_calendar:
         label += " · 原生 VIX 发布时段"
+    if brief.us_archive_profile:
+        _, _, venue, regime = brief.us_archive_profile.split(":", 3)
+        label += f" · {venue} 历史时段（{regime}）"
     if (audit := brief.daily_fallback) is not None:
         reason = (
             "新浪缺少当日日线" if audit.primary_status == "MISSING_SESSION" else "新浪取数暂时失败"
@@ -843,6 +846,7 @@ _US_PHASE_NAMES = {
     "INDEX_RTH": "指数常规时段",
     "SESSION": "全时段日线",
     "WEEK": "全时段周线",
+    "VENUE": "档案交易窗口",
 }
 
 
@@ -872,6 +876,241 @@ def us_scoped_phase_text(brief: Brief) -> str | None:
     if brief.forecast_market is not None and brief.forecast_market.signal_phase:
         line += f" · 信号栏 {_US_PHASE_NAMES[brief.forecast_market.signal_phase]}"
     return line
+
+
+def us_coverage_text(brief: Brief, *, details: bool = False) -> tuple[str, ...]:
+    if not brief.us_coverage:
+        return ()
+    coverage = brief.us_coverage[0]
+    priced = sum(p.priced for p in coverage.phases)
+    empty = sum(p.no_eligible_price for p in coverage.phases)
+    halted = sum(p.halted for p in coverage.phases)
+    unknown = sum(p.unknown for p in coverage.phases)
+    not_due = sum(p.not_due for p in coverage.phases)
+    totals = (
+        f"有价 {priced} · 无合格价 {empty} · 停牌 {halted} · 未知 {unknown} · 未到供应 {not_due}"
+    )
+    rows = [f"{timeframe_text(coverage.timeframe)}覆盖 · {totals}"]
+    if not details:
+        return tuple(rows)
+    if coverage.last_price_end_at:
+        rows.append(f"最后有价栏结束 · {market_time_text(coverage.last_price_end_at, brief)}")
+    if coverage.latest_evidence_at:
+        kind = "已收齐证据" if coverage.clock == "RECORDED_RECEIPTS" else "证据名义可用"
+        rows.append(f"最新{kind} · {market_time_text(coverage.latest_evidence_at, brief)}")
+    if coverage.contiguous_start_at and coverage.contiguous_end_at:
+        rows.append(
+            "最近连续可核片段 · "
+            f"{market_time_text(coverage.contiguous_start_at, brief)} 至 "
+            f"{market_time_text(coverage.contiguous_end_at, brief)}"
+        )
+    rows.extend(
+        f"{_US_PHASE_NAMES.get(p.phase, p.phase)} · {p.slots} 格 · 有价 {p.priced} · "
+        f"无合格价 {p.no_eligible_price} · 停牌 {p.halted} · 未知 {p.unknown} · 未到供应 {p.not_due}"
+        for p in coverage.phases
+    )
+    return tuple(rows)
+
+
+def us_index_desk_text(brief: Brief, *, details: bool = False) -> tuple[str, ...]:
+    if (desk := brief.us_index_desk) is None:
+        return ()
+    quote = desk.native
+    statuses = {
+        "REGULAR_FEED_ONLY": "当前来源仅核对常规时段，不推断夜间原生发布",
+        "WINDOW_UNVERIFIED": "当前日期或窗口的原生发布时间未证",
+        "OUTSIDE_PUBLICATION_WINDOW": "当前在已核原生发布窗口外，暂不检查新点位",
+        "OPEN_SLOT_NOT_DUE": "已进入原生发布窗口，当前周期尚未到可用时间",
+        "EXPECTED_PRICE_MISSING": "原生窗口应有一栏但缺少可用证据",
+        "PUBLISHED": "已核当前周期的原生行情",
+    }
+    quality = {
+        "BAR_OHLC": "完整 OHLC",
+        "CLOSE_ONLY": "仅收盘，不能核对影线",
+        "BOUNDARY_POINT": "原生发布边界点，不代替栏内区间",
+        "RANGE_UNVERIFIED": "高低区间未核",
+    }
+    lines = [
+        f"{quote.symbol} 原生点位 · {price_text(quote.value)} 点 · "
+        f"{market_time_text(quote.market_at, quote.symbol)} · {quote.feed} · {quality[quote.evidence]}",
+        statuses[desk.native_publication],
+    ]
+    if desk.next_native_at is not None:
+        lines.append(f"下一同系列栏预计可核 · {market_time_text(desk.next_native_at, brief)}")
+    if desk.next_native_condition is not None:
+        lines.append(f"原生下一条件 · {condition_price_text(desk.next_native_condition)}")
+    else:
+        lines.append("原生下一条件 · 暂无可核价位，不用工具价格补证")
+    if desk.tool is not None:
+        tool = desk.tool
+        role = "波动率期货 ETF" if desk.tool_role == "VOLATILITY_FUTURES" else "ETF"
+        lines.append(
+            f"独立夜盘参考 · {tool.symbol}（{role}） · {price_text(tool.value)} 美元 · "
+            f"{market_time_text(tool.market_at, tool.symbol)} · {tool.feed} · "
+            + (
+                direction_text(tool.direction)
+                if tool.direction in {"UP", "DOWN"}
+                else f"方向待证（{status_text(tool.wave_state)}）"
+            )
+            + f" · 不替代 {quote.symbol} 点位"
+        )
+    elif desk.tool_symbol:
+        lines.append(
+            f"独立夜盘参考 · {desk.tool_symbol} · 暂无本截止可见证据 · 不替代 {quote.symbol} 点位"
+        )
+    if details:
+        for row in (desk.native, desk.tool):
+            if row is not None:
+                lines.append(
+                    f"来源见证 · {row.symbol} · 系列 {row.series_id} · {row.scope} · "
+                    f"观察 {row.observation_id} · 快照 {row.snapshot_id}"
+                    + (f" · 独立历史简报 {row.archived_brief}" if row.archived_brief else "")
+                )
+    return tuple(lines)
+
+
+def us_equity_desk_text(brief: Brief, *, details: bool = False) -> tuple[str, ...]:
+    if (desk := brief.us_equity_desk) is None:
+        return ()
+    labels = {
+        "NATIVE_DAILY": "供应商原生日收盘",
+        "NATIVE_WEEKLY": "常规周末价",
+        "REGULAR_INTERVAL": "常规栏收盘",
+        "EXCHANGE_LAST_TRADE": "全时段最后合格成交价",
+    }
+    reasons = {
+        "NO_INDEPENDENT_SNAPSHOT": "没有独立的同标的行情档",
+        "FEWER_THAN_60_CLOSED_BARS": "不足 60 根已闭合栏",
+        "NO_COMPLETE_BACKGROUND_BARS": "没有可核的完整背景栏",
+        "PRICE_NOT_VISIBLE_AT_CUTOFF": "截止时点尚不可见",
+        "REFERENCE_SECURITY_OR_SESSION_MISMATCH": "参考档的证券或时段不匹配",
+        "ARCHIVE_SIGNAL_WITNESS_MISMATCH": "报告信号原栏未能在原件复核",
+    }
+    rows = ["常规盘与全时段分别数浪。方向可并列，不能互作父子浪或触发依据。"]
+    for period in desk.periods:
+        scope = "常规" if period.scope == "REGULAR" else "全时段"
+        line = f"{scope}{timeframe_text(period.timeframe)} · {period.count} 根 · "
+        state = {"UNAVAILABLE": "不可用", "NOT_REQUESTED": "未选择"}.get(period.state)
+        line += state if state else status_text(period.state)
+        if period.direction:
+            line += f" · {direction_text(period.direction)}"
+        if period.price is not None:
+            line += (
+                f" · {labels[period.price_definition]} {price_text(period.price)} · "
+                f"截至 {market_time_text(period.last_bar_end_at, brief)} · {feed_text(period.feed)}"
+            )
+        if period.reason == "VERIFIED_ARCHIVE":
+            line += " · 引用原报告"
+        elif period.reason and period.reason != "SEPARATE_SERIES_ANALYSIS":
+            line += f" · {reasons.get(period.reason, period.reason)}"
+        rows.append(line)
+        if details and period.last_raw_bar_id:
+            evidence = (
+                f"{scope}{timeframe_text(period.timeframe)}依据 · 原栏 {period.last_raw_bar_id} · "
+                f"可用 {market_time_text(period.last_bar_available_at, brief)} · "
+                f"{adjustment_text(period.adjustment)} · 原快照 {period.source_snapshot_id}"
+            )
+            if period.analysis_start_at:
+                evidence += f" · 分析窗自 {market_time_text(period.analysis_start_at, brief)}"
+            if period.report_digest:
+                evidence += f" · 报告 {period.report_digest}"
+            rows.append(evidence)
+    overnight = desk.overnight
+    if overnight.state != "NOT_APPLICABLE":
+        change = {
+            "SAME_PRIMARY": "主选未换",
+            "PRIMARY_ALTERNATE_SWAP": "主备互换",
+            "CHANGED_PRIMARY": "主选已换",
+            "UNRESOLVED": "尚不能判断主备变化",
+        }[overnight.count_change]
+        why = {
+            "NO_PREFROZEN_SAME_SERIES_DECISION": "没有夜盘开场前可核的同口径判断",
+            "PRIOR_CLOCK_OR_POLICY_MISMATCH": "前次判断的时钟、周期或搜索政策不相同",
+            "PRIOR_SOURCE_UNVERIFIABLE": "不能读回前次原档",
+            "PRICE_BASIS_OR_PAST_RANGES_CHANGED": "旧栏或价格基准未通过复核",
+            "PREEXISTING_BAR_REVISED": "夜盘前行情有修订",
+            "OTHER_PHASE_BARS": "其间还有非夜盘新增栏，不能只归因于夜盘",
+            "WINDOW_OR_ANCHOR_CHANGED": "分析窗或锚点已变，不能只归因于夜盘",
+            "OVERNIGHT_EVIDENCE_GAP": "夜盘栏有缺证，不能确定首次先后",
+            "CURRENT_COUNT_UNRESOLVED": "当前数浪或搜索尚不能定案",
+            "NEW_BARS_IN_OVERNIGHT_ONLY": "新增证据只在夜盘",
+        }.get(overnight.reason, overnight.reason)
+        rows.append(f"夜盘改变 · {change} · {why}")
+        for hit in overnight.witnesses:
+            kind = {"INVALIDATION": "失效", "CONFIRMATION": "推进", "STAGE_EXIT": "阶段退出"}[
+                hit.condition
+            ]
+            side = {"HIGH": "高点", "LOW": "低点", "CLOSE": "收盘"}[hit.side]
+            rows.append(
+                f"夜盘见证 · {kind} {side} {hit.operator} {price_text(hit.level)} · "
+                f"见 {price_text(hit.value)} · {market_time_text(hit.available_at, brief)}"
+                + (" · 缺证后首次见到，先后未定" if hit.after_gap else "")
+                + (f" · 原栏 {hit.raw_bar_id}" if details else "")
+            )
+    return tuple(rows)
+
+
+def equity_intraday_watch_text(brief: Brief, *, details: bool = False) -> tuple[str, ...]:
+    watch = brief.equity_intraday_watch
+    if watch is None:
+        return ()
+    tracking = tuple(
+        f"独立预案跟踪 · {'下行' if read.direction == 'DOWN' else '上行'} · "
+        f"{'短线' if read.horizon == 'SHORT' else '波段'} · "
+        f"{EQUITY_PLAN_STATE_TEXT.get(read.status, CONTEXT_STATUS_TEXT.get(read.status, read.status))}"
+        + (f" · 原发行 {read.origin_brief_digest}" if details else "")
+        for read in brief.equity_independent_tracks
+    )
+    parent = "已有日线父预案，另列本周期观察" if watch.daily_parent_present else "不依赖日线父预案"
+    if watch.terms is None:
+        why = {
+            "NO_USABLE_INTRADAY_COUNT": "没有证据齐备的盘中数法",
+            "NO_VERIFIED_INTRADAY_PIVOT": "没有可核的已确认拐点",
+            "INTRADAY_WINDOW_UNVERIFIED": "无法冻结后续五个已核交易槽",
+        }.get(watch.reason, watch.reason)
+        return (f"盘中独立观察 · {parent} · {why}", *tracking)
+    terms = watch.terms
+    frame = timeframe_text(terms.background_timeframe)
+    background = (
+        f"{frame}背景已读" if watch.background_status == "AVAILABLE" else f"{frame}背景不足"
+    )
+    rows = [
+        f"盘中独立观察 · {parent} · {direction_text(terms.direction)} · {background} · "
+        f"仅观察，不代表已触发或成交 · 5 栏至 {market_time_text(terms.periods[-1].end_at, brief)}"
+    ]
+    kinds = {"INVALIDATION": "失效", "CONFIRMATION": "推进", "STAGE_EXIT": "阶段退出"}
+    rows.extend(
+        f"{kinds[condition.kind]} · {condition_price_text(condition)}"
+        for condition in terms.conditions
+    )
+    if terms.targets:
+        target = terms.targets[0]
+        rows.append(f"条件目标 · {price_text(target.low)}–{price_text(target.high)}")
+    if details:
+        rows.append(
+            f"观察 {terms.watch_id} · 确认原栏 {terms.confirmation.confirmation_bar_id} · 信号原栏 {terms.source_raw_bar_id}"
+        )
+    if watch.plans:
+        for plan in watch.plans:
+            below = plan.direction == "DOWN"
+            chase = plan.min_entry_index_price if below else plan.max_entry_index_price
+            rows.append(
+                f"正式独立{'下行' if below else '上行'}预案 · 持有 {plan.holding_sessions} 日 · "
+                f"{condition_price_text(plan.trigger)} · {'追价下限' if below else '追价上限'} "
+                f"{price_text(chase)} · 只核销价格路径，不推定委托或成交"
+            )
+    elif watch.formal_reason:
+        formal = {
+            "UNVERIFIED_INTRADAY_STRUCTURE": "盘中结构未完成验证",
+            "DIRECTION_NOT_ENABLED": "未启用当前方向的正式预案",
+            "ADVANCE_BOUNDARY_MISSING": "没有可冻结的推进条件",
+            "INVALIDATION_BOUNDARY_MISSING": "没有可冻结的失效条件",
+            "PREVIOUS_FORMAL_TERMS_PRESERVED": "保留原已发行条件，不重置时钟",
+        }.get(
+            watch.formal_reason, CONTEXT_STATUS_TEXT.get(watch.formal_reason, watch.formal_reason)
+        )
+        rows.append(f"独立正式预案 · {formal}")
+    return (*rows, *tracking)
 
 
 def adjustment_text(value: str) -> str:
@@ -2476,6 +2715,7 @@ CONTEXT_STATUS_TEXT = {
     "PARENT_RECEIPT_UNAVAILABLE": "日线发行回执待核",
     "PARENT_NOT_VISIBLE": "日线预案当时尚未发行",
     "POLICY_NOT_FROZEN": "旧预案缺少冻结的盘中规则",
+    "TRACKING_TIMEFRAME_MISMATCH": "本图周期与预案确认周期不同，不登记触发",
     "RECEIPT_NOT_VISIBLE": "盘中行情尚未收到",
     "BACKGROUND_60M_NOT_READY": "等待可用的 60 分钟背景",
     "PRICE_BASIS_UNVERIFIED": "待核对日线与盘中指数点位",
@@ -2499,8 +2739,20 @@ def intraday_track_text(track: IntradayTrack) -> str:
     methods = {"TOUCH": "触价", "CLOSE": "收盘确认", "RETEST": "突破回踩"}
     horizon = "短线" if track.horizon == "SHORT" else "波段"
     threshold = f" · 门槛 {price_text(track.threshold)}" if track.threshold is not None else ""
-    mode = f"15 分钟{methods[track.selected_method]} · " if track.selected_method else ""
+    period = timeframe_text(track.confirmation_timeframe).removesuffix("线")
+    mode = f"{period}{methods[track.selected_method]} · " if track.selected_method else ""
     status = CONTEXT_STATUS_TEXT.get(track.status, PLAN_STATE_TEXT.get(track.status, track.status))
+    if track.status.startswith("MISSING_") and track.status.endswith("_SLOT"):
+        status = f"{period}行情有缺口"
+    if track.status == f"STALE_{track.confirmation_timeframe.upper()}":
+        status = f"{period}行情过期"
+    if track.status.startswith("BACKGROUND_") and track.status.endswith("_NOT_READY"):
+        from elliottwaver.timeframes import BACKGROUND_TIMEFRAMES
+
+        background = timeframe_text(
+            BACKGROUND_TIMEFRAMES[track.confirmation_timeframe]
+        ).removesuffix("线")
+        status = f"等待可用的{background}背景"
     equity = track.lifecycle is not None or track.prior_lifecycle is not None
     if equity:
         status = EQUITY_PLAN_STATE_TEXT.get(track.status, status)

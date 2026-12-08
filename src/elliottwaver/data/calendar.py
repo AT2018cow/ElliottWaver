@@ -1,6 +1,6 @@
 """Explicit exchange sessions; no weekday approximation on the live path."""
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from importlib.metadata import version
@@ -23,7 +23,14 @@ from elliottwaver.data.us_index_calendar import (
     VIX_VERIFIED_THROUGH,
 )
 from elliottwaver.errors import DataError, InputError
-from elliottwaver.schemas.market import AnalysisRequest, ContinuousCalendar, Instrument
+from elliottwaver.schemas.market import (
+    AnalysisRequest,
+    ContinuousCalendar,
+    Instrument,
+    MarketDataBundle,
+    USArchiveCalendar,
+    USArchivePhase,
+)
 from elliottwaver.util import digest
 
 XSHG_MIN_DATE = date(1991, 1, 2)
@@ -33,7 +40,7 @@ SessionPhase = Literal["OVERNIGHT", "PRE_MARKET", "REGULAR", "POST_MARKET"]
 
 @dataclass(frozen=True)
 class PhaseWindow:
-    phase: SessionPhase
+    phase: USArchivePhase
     open_at: datetime
     close_at: datetime
 
@@ -80,6 +87,8 @@ class TradingCalendar:
 
     def session(self, day: date) -> Session:
         if day in self.unverified_sessions:
+            if self.version.startswith("us-archive-v1:"):
+                raise DataError(f"US_ARCHIVE_WINDOW_UNVERIFIED: {day} has no verified schedule")
             raise DataError(f"NATIVE_INDEX_WINDOW_UNVERIFIED: {day} has no verified spot schedule")
         result = next((s for s in self.sessions if s.date == day), None)
         if result is None:
@@ -105,6 +114,8 @@ def load_calendar(
         return _arca_23h_calendar(start, end, clip_to_coverage=clip_to_coverage)
     if instrument.us_native_index_calendar:
         return _vix_spot_calendar(start, end, clip_to_coverage=clip_to_coverage)
+    if archive := instrument.us_archive_calendar:
+        return _archive_us_calendar(archive, start, end, clip_to_coverage=clip_to_coverage)
     if policy := instrument.continuous_calendar:
         first, last = start - timedelta(days=40), end + timedelta(days=14)
         closed = set(policy.closed_dates)
@@ -175,6 +186,39 @@ def load_calendar(
         raise DataError(
             "CALENDAR_UNAVAILABLE: install exchange-calendars and verify its date coverage"
         ) from exc
+
+
+def _archive_us_calendar(
+    policy: USArchiveCalendar,
+    start: date,
+    end: date,
+    *,
+    clip_to_coverage: bool,
+) -> TradingCalendar:
+    if (
+        start > end
+        or end < policy.first_day
+        or start > policy.last_day
+        or (end > policy.last_day and not clip_to_coverage)
+    ):
+        raise DataError("CALENDAR_UNAVAILABLE: date is outside the supplied U.S. archive schedule")
+    first = max(policy.first_day, start - timedelta(days=40))
+    last = min(policy.last_day, end + timedelta(days=14))
+    return TradingCalendar(
+        tuple(
+            Session(
+                row.day,
+                row.windows[0].start_at,
+                row.windows[-1].end_at,
+                phases=tuple(PhaseWindow(w.phase, w.start_at, w.end_at) for w in row.windows),
+            )
+            for row in policy.sessions
+            if first <= row.day <= last
+        ),
+        f"{policy.profile}/{digest(policy)[:16]}",
+        last,
+        tuple(day for day in policy.unverified_days if first <= day <= last),
+    )
 
 
 def sessions_payload(sessions):
@@ -309,6 +353,12 @@ def session_date_at(instrument: Instrument, at: datetime) -> date:
         return (at.astimezone(UTC) - timedelta(hours=policy.day_start_utc_hour)).date()
     local = at.astimezone(ZoneInfo(instrument.timezone))
     day = local.date()
+    if archive := instrument.us_archive_calendar:
+        index = bisect_left(archive.sessions, day, key=lambda row: row.day)
+        for row in archive.sessions[index : index + 2]:
+            if row.windows[0].start_at <= at < row.windows[-1].end_at:
+                return row.day
+        return day
     if instrument.us_equity_calendar is not None and local.hour >= 21:
         tomorrow = day + timedelta(days=1)
         if arca_23h_is_session(tomorrow):
@@ -340,10 +390,22 @@ def intraday_delay(instrument: Instrument, buffer_minutes: int) -> timedelta:
     return timedelta(minutes=buffer_minutes if instrument.market == "US" else 0)
 
 
+def scoped_snapshot_delay(bundle: MarketDataBundle | None) -> int | None:
+    """Read the frozen nominal delay of a versioned U.S. session, including zero."""
+    if bundle is None or bundle.instrument.us_session_profile is None:
+        return None
+    return bundle.provenance.nominal_session_delay_minutes
+
+
+def snapshot_buffer_minutes(bundle: MarketDataBundle | None, configured_minutes: int) -> int:
+    delay = scoped_snapshot_delay(bundle)
+    return configured_minutes if delay is None else delay
+
+
 def instrument_bar_window(
     session: Session, instrument: Instrument, buffer_minutes: int
 ) -> tuple[datetime, datetime, datetime]:
-    if instrument.continuous_calendar is not None or instrument.scoped_us_calendar is not None:
+    if instrument.continuous_calendar is not None or instrument.us_session_profile is not None:
         delay = intraday_delay(instrument, buffer_minutes)
         return session.open_at, session.close_at, session.close_at + delay
     return bar_window(session, instrument.market, buffer_minutes)
@@ -354,7 +416,7 @@ def session_label_cutoff(instrument: Instrument, day: date, buffer_minutes: int 
         return continuous_session_open(instrument, day + timedelta(days=1)) + intraday_delay(
             instrument, 0
         )
-    if instrument.scoped_us_calendar is not None:
+    if instrument.us_session_profile is not None:
         session = load_calendar(instrument, day, day).session(day)
         return instrument_bar_window(session, instrument, buffer_minutes)[2]
     return datetime.combine(day, time.max, ZoneInfo(instrument.timezone))
@@ -411,7 +473,7 @@ def parse_as_of(
                 ):
                     raise ValueError("the continuous session is declared closed")
                 result = session_label_cutoff(instrument, day)
-            elif instrument.scoped_us_calendar is not None:
+            elif instrument.us_session_profile is not None:
                 result = session_label_cutoff(instrument, day, buffer_minutes)
             elif instrument.market == "US":
                 result = datetime.combine(

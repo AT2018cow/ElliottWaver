@@ -1,6 +1,7 @@
 from typing import Literal
 
-Timeframe = Literal["1m", "5m", "15m", "30m", "60m", "1d", "1w"]
+IntradayTimeframe = Literal["1m", "5m", "15m", "30m", "60m"]
+Timeframe = Literal[IntradayTimeframe, "1d", "1w"]
 TIMEFRAMES = ("1m", "5m", "15m", "30m", "60m", "1d", "1w")
 BACKGROUND_TIMEFRAMES = {
     "1m": "5m",

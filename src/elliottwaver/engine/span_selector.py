@@ -136,14 +136,16 @@ def select_anchor_details(
                 key=lambda anchor: (anchor.date, anchor.origin, anchor.confirmed_at),
             )
         ), ()
-    fallback = max(earliest, len(bars) - 252)
+    date_window = request.window_policy == "us-trading-dates-v1"
+    fallback = earliest if date_window else max(earliest, len(bars) - 252)
+    description = "指定交易日窗口" if date_window else "明确标记的252根K线窗口"
     return (
         BriefAnchor(
             date=bars[fallback].session_date,
             at=bars[fallback].start_at,
             origin="FALLBACK",
         ),
-    ), ("ANCHOR_FALLBACK: 未找到已确认的合格背景周期锚点，使用明确标记的252根K线窗口",)
+    ), (f"ANCHOR_FALLBACK: 未找到已确认的合格背景周期锚点，使用{description}",)
 
 
 def require_history(bars: Sequence[Bar], minimum: int = 60) -> None:

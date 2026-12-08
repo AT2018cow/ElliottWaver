@@ -16,7 +16,14 @@ from pydantic import AwareDatetime, Field, SecretStr, StrictInt, model_validator
 
 from elliottwaver.data.router import route_symbol, with_us_session
 from elliottwaver.errors import DataError, InputError
-from elliottwaver.schemas.market import Contract, Instrument, MarketDataBundle, USSessionMode
+from elliottwaver.schemas.market import (
+    Contract,
+    Instrument,
+    MarketDataBundle,
+    USSessionMode,
+    USSIPAccess,
+    USSIPClock,
+)
 from elliottwaver.util import atomic_write, canonical_json, digest, package_source_digest
 
 if TYPE_CHECKING:
@@ -56,7 +63,7 @@ class USSessionQualification(Contract):
     adjustment: Literal["provider_all"] = "provider_all"
     account_binding: str = Field(pattern=_HASH)
     nominal_delay_minutes: StrictInt = Field(ge=0, le=120)
-    access: Literal["REALTIME_SIP", "DELAYED_SIP"]
+    access: USSIPAccess
     verified_day: date
     day_close_at: AwareDatetime
     sealed_at: AwareDatetime
@@ -84,6 +91,10 @@ class USSessionQualification(Contract):
                 "source qualification does not identify its symbol and original snapshots"
             )
         return self
+
+    @property
+    def clock(self) -> USSIPClock:
+        return USSIPClock(access=self.access, nominal_delay_minutes=self.nominal_delay_minutes)
 
 
 class AccessChange(Contract):
@@ -232,7 +243,7 @@ def _proof_applies(
         and proof.audited_at <= now
         and settings.data.us_equity_feed == "alpaca"
         and (feed or settings.data.us_feed) == proof.feed
-        and settings.data.delayed_access_buffer_minutes == proof.nominal_delay_minutes
+        and settings.data.sip_clock(proof.access) == proof.clock
         and current_alpaca_account() == proof.account_binding
         and package_source_digest() == proof.package_sha256
     )
@@ -282,6 +293,7 @@ class USSessionSelection:
     instrument: Instrument
     automatic: bool = False
     first_adoption: bool = False
+    qualification: USSessionQualification | None = None
 
 
 def select_us_session(
@@ -299,18 +311,27 @@ def select_us_session(
         return USSessionSelection(with_us_session(instrument, settings.data, mode, feed))
     root = settings.cache.directory
     canonical = instrument.canonical_symbol
-    # Explicit reads of the original lineage remain available after withdrawal.
-    if effective == "exchange-23h" and purpose in {"capture", "history"}:
+    if effective == "exchange-23h" and purpose == "history":
         return USSessionSelection(with_us_session(instrument, settings.data, effective, feed))
     ledger = access_ledger(root, canonical)
     if ledger and ledger.withdrawn:
+        # Explicit reads of original or newly received delayed data remain available.
+        if effective == "exchange-23h" and purpose == "capture":
+            return USSessionSelection(with_us_session(instrument, settings.data, effective, feed))
         if purpose == "history" and ledger.adopted:
             return USSessionSelection(instrument.model_copy(update={"us_equity_calendar": PROFILE}))
         if effective == "exchange-23h" or ledger.adopted:
             raise DataError("US_23H_SOURCE_WITHDRAWN: 已暂停全时段新发行，既有观察窗保留")
         return USSessionSelection(instrument)
     if effective == "exchange-23h":
-        return USSessionSelection(with_us_session(instrument, settings.data, effective, feed))
+        scoped = with_us_session(instrument, settings.data, effective, feed)
+        proof = ledger.qualification if ledger else None
+        if proof and proof.access == "REALTIME_SIP" and _proof_applies(proof, settings, now, feed):
+            scoped = scoped.model_copy(
+                update={"instrument_id": proof.instrument_id, "identity_verified": True}
+            )
+            return USSessionSelection(scoped, qualification=proof)
+        return USSessionSelection(scoped)
     if purpose == "history":
         return USSessionSelection(
             instrument.model_copy(update={"us_equity_calendar": PROFILE})
@@ -335,6 +356,7 @@ def select_us_session(
         ),
         automatic=True,
         first_adoption=not ledger.adopted,
+        qualification=proof,
     )
 
 
@@ -352,7 +374,8 @@ def protect_us_publication(
         ledger = access_ledger(root, symbol)
         if ledger and ledger.withdrawn:
             raise DataError("US_23H_SOURCE_WITHDRAWN: 已暂停全时段新发行，既有观察窗保留")
-        if automatic:
+        clock = source.provenance.us_sip_clock
+        if automatic or (clock is not None and clock.access == "REALTIME_SIP"):
             proof = ledger.qualification if ledger else None
             if (
                 not _proof_applies(proof, settings, now, source.provenance.feed)
@@ -361,6 +384,7 @@ def protect_us_publication(
                 or source.provenance.alpaca_account_binding != proof.account_binding
                 or source.provenance.adjustment != proof.adjustment
                 or source.provenance.nominal_session_delay_minutes != proof.nominal_delay_minutes
+                or (clock is not None and clock != proof.clock)
             ):
                 raise DataError("US_23H_SERIES_PAUSED: 发行时的行情、账户或资产证据不再匹配")
         yield

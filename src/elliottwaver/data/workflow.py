@@ -41,17 +41,23 @@ from elliottwaver.util import digest
 def fetch_bundle(
     request: AnalysisRequest, settings: Settings, *, refresh=False, provider=None
 ) -> MarketDataBundle:
-    instrument = select_us_session(
+    selection = select_us_session(
         configured_instrument(request.symbol, settings.continuous_instruments),
         settings,
         request.session,
         request.feed,
         now=datetime.now(UTC),
         purpose="capture" if request.mode == "LIVE" else "replay",
-    ).instrument
+    )
+    instrument = selection.instrument
     if instrument.us_equity_calendar is not None:
         return fetch_extended_equity(
-            request, settings, instrument, refresh=refresh, provider=provider
+            request,
+            settings,
+            instrument,
+            refresh=refresh,
+            provider=provider,
+            qualification=selection.qualification,
         )
     if instrument.us_native_index_calendar is not None:
         return fetch_native_index(request, settings, instrument, provider=provider)

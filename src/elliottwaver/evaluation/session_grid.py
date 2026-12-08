@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta
 from elliottwaver.data.calendar import TradingCalendar, week_key
 from elliottwaver.data.periods import intraday_windows
 from elliottwaver.data.scoped_forecast_calendar import signal_phase
+from elliottwaver.errors import DataError
 from elliottwaver.schemas.market import Bar, MarketDataBundle, NoTradeInterval
 from elliottwaver.timeframes import minutes
 
@@ -105,6 +106,22 @@ class SessionEvidence:
             (row.session_date, row.start_at, row.end_at): row for row in bundle.no_trade_intervals
         }
         self.archived_starts = frozenset(bundle.expected_bar_starts)
+        self.halts = {row.evidence_id: row for row in bundle.us_halts if row.halt.sip_wide_stop}
+
+    def fully_halted(self, empty, slot):
+        intervals = sorted(
+            (halt.halt.effective_at, halt.resume.effective_at)
+            for identity in empty.halt_evidence_ids
+            if (halt := self.halts.get(identity)) is not None
+        )
+        covered = slot.start
+        for start, end in intervals:
+            if start > covered:
+                break
+            covered = max(covered, end)
+            if covered >= slot.end:
+                return True
+        return False
 
     def observe(
         self,
@@ -116,6 +133,13 @@ class SessionEvidence:
         if not slot.verified:
             return SlotEvidence("CALENDAR_UNVERIFIED")
         cutoff = min(market_by or self.bundle.as_of, self.bundle.as_of)
+        origin = self.bundle.provenance.us_history
+        if (
+            origin
+            and origin.revision_floor is not None
+            and (origin.receipts_at(self.bundle.as_of, cutoff, received_by) < origin.revision_floor)
+        ):
+            raise DataError("US_HISTORY_REVISION_REWIND_UNAVAILABLE: use the original versions")
         key = (slot.day, slot.start, slot.end)
         pair = self.pairs.get(key)
         empty = self.empty.get(key)

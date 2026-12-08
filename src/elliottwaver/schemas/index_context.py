@@ -8,7 +8,7 @@ from pydantic import AwareDatetime, Field, model_validator
 
 from elliottwaver.schemas.index_plan import EquityIntradayLifecycle, PublishedEquityLifecycle
 from elliottwaver.schemas.market import Contract, USHaltInterval
-from elliottwaver.timeframes import Timeframe
+from elliottwaver.timeframes import IntradayTimeframe, Timeframe
 from elliottwaver.util import digest
 
 
@@ -409,7 +409,7 @@ class SessionGap(Contract):
 
 
 class IntradayInput(Contract):
-    timeframe: Literal["1d", "60m", "15m"]
+    timeframe: Timeframe
     snapshot_id: str
     feed: str
     adjustment: str
@@ -440,6 +440,9 @@ class IntradayTrack(Contract):
     )
     selected_method: Literal["TOUCH", "CLOSE", "RETEST"] | None = Field(
         None, exclude_if=lambda value: value is None
+    )
+    confirmation_timeframe: IntradayTimeframe = Field(
+        "15m", exclude_if=lambda value: value == "15m"
     )
     parent_visible_at: AwareDatetime | None = None
     deadline: AwareDatetime | None = None

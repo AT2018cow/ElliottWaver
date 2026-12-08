@@ -80,7 +80,7 @@ def with_us_session(
 def validate_snapshot_session(instrument: Instrument, mode: USSessionMode | None) -> None:
     if mode is None or mode == "auto":
         return
-    if mode != instrument_us_session(instrument):
+    if instrument.us_archive_calendar is not None or mode != instrument_us_session(instrument):
         raise InputError("SNAPSHOT_SESSION_MISMATCH: 显式时段口径与冻结快照不一致")
 
 

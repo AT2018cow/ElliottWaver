@@ -49,7 +49,7 @@ def settle_equity_intraday_track(
     if (
         plan.intraday_binding is None
         or recorded is None
-        or source.timeframe != "15m"
+        or source.timeframe != plan.confirmation_timeframe
         or (track.plan_id, track.revision, track.plan_digest, track.parent_brief_digest)
         != (plan.plan_id, plan.revision, digest(plan), origin.digest)
     ):
@@ -58,7 +58,7 @@ def settle_equity_intraday_track(
     if basis == "PRICE_BASIS_UNVERIFIED" or proof_at is None:
         raise DataError("EQUITY_PLAN_INTRADAY_BASIS_UNVERIFIED")
     try:
-        hourly = background_bundle(source, "60m", as_of=source.as_of)
+        hourly = background_bundle(source, plan.intraday_background_timeframe, as_of=source.as_of)
     except DataError:
         hourly = None
     cancelled_at = cancellation.observable_at if cancellation else None
@@ -97,7 +97,15 @@ def settle_equity_intraday_track(
         "source_snapshot_id": source.snapshot_id,
         "issuance_snapshot_id": plan.input_snapshot_id,
         "parent_brief_digest": origin.digest,
-        "source_timeframe": "15m",
+        "source_timeframe": source.timeframe,
+        **(
+            {
+                "direction": plan.direction,
+                "formation": plan.independent_equity.model_dump(mode="json"),
+            }
+            if plan.independent_equity
+            else {}
+        ),
         **(
             {"native_index_calendar": plan.native_index_calendar}
             if plan.native_index_calendar

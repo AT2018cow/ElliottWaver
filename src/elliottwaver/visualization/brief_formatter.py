@@ -47,6 +47,7 @@ from elliottwaver.visualization.brief_text import (
     diagonal_geometry_line,
     diagonal_overlap_line,
     diagonal_unplaced_line,
+    equity_intraday_watch_text,
     extension_evidence_lines,
     fifth_ending_line,
     flat_endpoint_line,
@@ -76,6 +77,9 @@ from elliottwaver.visualization.brief_text import (
     triangle_geometry_line,
     triangle_thrust_lines,
     us_core_close_text,
+    us_coverage_text,
+    us_equity_desk_text,
+    us_index_desk_text,
     us_scoped_phase_text,
     wave_multiple_lines,
     wave_timing_lines,
@@ -94,7 +98,7 @@ from elliottwaver.visualization.report_index import (
     catalog_metadata,
 )
 
-BRIEF_TEXT_RENDER_VERSION = "brief-render-v20"
+BRIEF_TEXT_RENDER_VERSION = "brief-render-v23"
 BRIEF_FORMATS = frozenset({"html", "md"})
 _PATTERN_CODE = re.compile(r"\b(?:" + "|".join(map(re.escape, PATTERN)) + r")\b", re.ASCII)
 
@@ -146,6 +150,15 @@ def _check_publication_time(brief: Brief, readable_at: datetime) -> None:
         )
         < readable_at
         for track in brief.index_guidance.tracks
+    ):
+        raise PublicationWindowElapsed(readable_at)
+    if (
+        (watch := brief.equity_intraday_watch) is not None
+        and watch.terms is not None
+        and (
+            watch.terms.periods[0].start_at < readable_at
+            or any(plan.equity.intraday_start_at < readable_at for plan in watch.plans)
+        )
     ):
         raise PublicationWindowElapsed(readable_at)
 
@@ -680,8 +693,16 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
     ]
     if phase := us_scoped_phase_text(brief):
         lines += [phase, ""]
+    if coverage := us_coverage_text(brief, details=True):
+        lines += [*_md_items(coverage), ""]
     if close := us_core_close_text(brief):
         lines += [close, ""]
+    if desk := us_equity_desk_text(brief, details=True):
+        lines += ["## 常规背景与全时段", "", *_md_items(desk), ""]
+    if desk := us_index_desk_text(brief, details=True):
+        lines += ["## 原生指数与独立夜盘工具", "", *_md_items(desk), ""]
+    if watch := equity_intraday_watch_text(brief, details=True):
+        lines += [*_md_items(watch), ""]
     opening = decision_reading(brief)
     if opening:
         lines += [*_md_items(opening), ""]
@@ -799,8 +820,17 @@ def brief_html(brief: Brief, result: AnalysisResult | None = None) -> str:
     scenarios = {item.scenario_id: item for item in result.scenarios} if result else {}
     phase = us_scoped_phase_text(brief)
     phase_clock = f"<p>{html.escape(phase)}</p>" if phase else ""
+    coverage = us_coverage_text(brief, details=True)
+    if coverage:
+        phase_clock += _item_list(coverage)
     close = us_core_close_text(brief)
     core_close = f"<p>{html.escape(close)}</p>" if close else ""
+    desk = us_equity_desk_text(brief, details=True)
+    desk_section = ("<h2>常规背景与全时段</h2>" + _item_list(desk)) if desk else ""
+    if index_desk := us_index_desk_text(brief, details=True):
+        desk_section += "<h2>原生指数与独立夜盘工具</h2>" + _item_list(index_desk)
+    if watch := equity_intraday_watch_text(brief, details=True):
+        desk_section += _item_list(watch)
     sections = guidance_sections(brief)
     guidance = (
         ("<h2>单标的预案</h2>" if brief.us_equity_calendar else "<h2>单指数预案</h2>")
@@ -924,7 +954,7 @@ th,td{{border:1px solid #d8e2ea;padding:8px;text-align:left}}
 {html.escape(status_text(brief.status))}</p>
 <p>{html.escape(mode_text(brief.mode))} · {html.escape(brief_feed_text(brief))} ·
 {html.escape(adjustment_text(brief.adjustment))}</p>
-<p>分析价格 {price_text(brief.latest_price)}</p>{phase_clock}{core_close}
+<p>分析价格 {price_text(brief.latest_price)}</p>{phase_clock}{core_close}{desk_section}
 {_item_list(opening) if opening else ""}</header>
 {guidance}{context}{outlook}{cards}<section id="history"><h2>与上次相比</h2>
 {_item_list(watch_history(brief))}{comparisons}</section>{retrospective}
@@ -1018,6 +1048,12 @@ def read_brief_report_components(
                 or result.instrument.canonical_symbol != brief.symbol
                 or result.instrument.us_equity_calendar != brief.us_equity_calendar
                 or result.instrument.us_native_index_calendar != brief.us_native_index_calendar
+                or (
+                    result.instrument.us_session_profile
+                    if result.instrument.us_archive_calendar
+                    else None
+                )
+                != brief.us_archive_profile
                 or result.mode != brief.mode
                 or result.as_of != brief.as_of
                 or result.evidence_as_of != brief.evidence_as_of
@@ -1180,6 +1216,7 @@ def publish_brief(
                         continuous=run.brief.continuous_instrument_id is not None,
                         us_equity_calendar=run.brief.us_equity_calendar,
                         us_native_index_calendar=run.brief.us_native_index_calendar,
+                        us_archive_profile=run.brief.us_archive_profile,
                     ),
                     "files": files,
                 }

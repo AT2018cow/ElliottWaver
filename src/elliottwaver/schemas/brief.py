@@ -6,16 +6,20 @@ from typing import Literal
 from pydantic import AwareDatetime, Field, model_validator
 
 from elliottwaver.schemas.classical_guidance import ClassicalGuidance
+from elliottwaver.schemas.equity_watch import EquityIntradayWatch, IndependentPlanRead
 from elliottwaver.schemas.index_context import IndexContext
 from elliottwaver.schemas.index_plan import IndexCompetition, IndexGuidance, PlanStructureEvidence
 from elliottwaver.schemas.market import (
     Contract,
     DailyFallbackAudit,
+    USCoverage,
     USEquityCalendar,
     USNativeIndexCalendar,
     USOfficialClose,
 )
 from elliottwaver.schemas.outlook import BriefOutlook, OutlookPeriod
+from elliottwaver.schemas.us_desk import USEquityDesk
+from elliottwaver.schemas.us_index_desk import USIndexDesk
 from elliottwaver.schemas.wave import (
     Degree,
     DegreeEstimate,
@@ -637,6 +641,10 @@ class Brief(Contract):
     us_native_index_calendar: USNativeIndexCalendar | None = Field(
         None, exclude_if=lambda value: value is None
     )
+    us_archive_profile: str | None = Field(
+        None, pattern=r"^us-archive-v1:[^/]+$", exclude_if=lambda value: value is None
+    )
+    us_archive_series: str | None = Field(None, exclude_if=lambda value: value is None)
     as_of: AwareDatetime
     evidence_as_of: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     mode: str
@@ -655,6 +663,18 @@ class Brief(Contract):
     adjustment: str
     daily_fallback: DailyFallbackAudit | None = Field(None, exclude_if=lambda value: value is None)
     us_core_close: USCoreCloseView | None = Field(None, exclude_if=lambda value: value is None)
+    us_coverage: tuple[USCoverage, ...] = Field((), exclude_if=lambda value: not value)
+    us_equity_desk: USEquityDesk | None = Field(None, exclude_if=lambda value: value is None)
+    us_index_desk: USIndexDesk | None = Field(None, exclude_if=lambda value: value is None)
+    us_index_archive_receipt_cutoff: AwareDatetime | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    equity_intraday_watch: EquityIntradayWatch | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    equity_independent_tracks: tuple[IndependentPlanRead, ...] = Field(
+        (), exclude_if=lambda value: not value
+    )
     latest_price: float = Field(gt=0)
     last_bar_end_at: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     last_bar_id: str | None = Field(None, exclude_if=lambda value: value is None)
@@ -702,6 +722,87 @@ class Brief(Contract):
     @model_validator(mode="after")
     def scoped_reading(self):
         as_known = self.evidence_as_of or self.as_of
+        archive_receipt = self.us_index_archive_receipt_cutoff
+        if archive_receipt is not None and (
+            self.mode != "FROZEN_DATA_REPLAY"
+            or self.us_index_desk is None
+            or self.us_index_desk.receipt_cutoff != archive_receipt
+        ):
+            raise ValueError("historical receipt cutoff requires its frozen native series reading")
+        if (desk := self.us_index_desk) is not None and (
+            desk.native.symbol != self.symbol
+            or desk.native.feed != self.feed
+            or desk.native.snapshot_id != self.input_snapshot_id
+            or desk.native.timeframe != self.timeframe
+            or desk.market_cutoff != self.as_of
+            or (desk.receipt_cutoff or self.as_of) > (archive_receipt or as_known)
+            or (
+                desk.next_native_condition
+                and desk.next_native_condition.coordinate_id != self.price_coordinate_id
+            )
+            or self.us_equity_calendar is not None
+            or self.continuous_instrument_id is not None
+        ):
+            raise ValueError("index reading must bind to the report's native series and cutoff")
+        if self.us_equity_desk is not None:
+            if (
+                self.us_native_index_calendar
+                or self.us_archive_profile
+                or self.continuous_instrument_id
+            ):
+                raise ValueError("the U.S. equity desk requires the listed security's own series")
+            self.us_equity_desk.validate_cutoffs(self.as_of, as_known)
+        if watch := self.equity_intraday_watch:
+            if not self.us_equity_calendar or not self.timeframe.endswith("m"):
+                raise ValueError("an independent equity watch requires a scoped intraday brief")
+            if (terms := watch.terms) is not None and (
+                (
+                    terms.scope,
+                    terms.feed,
+                    terms.adjustment,
+                    terms.timeframe,
+                    terms.price_coordinate_id,
+                    terms.input_snapshot_id,
+                    terms.source_snapshot_id,
+                )
+                != (
+                    self.us_equity_calendar,
+                    self.feed,
+                    self.adjustment,
+                    self.timeframe,
+                    self.price_coordinate_id,
+                    self.input_snapshot_id,
+                    self.source_snapshot_id,
+                )
+                or terms.confirmation.confirmed_at > as_known
+                or not any(
+                    (card.scenario_id, card.structure_key)
+                    == (terms.scenario_id, terms.structure_key)
+                    for card in self.cards
+                )
+            ):
+                raise ValueError("an independent watch must use the brief's own evidence and scope")
+        if self.equity_independent_tracks and (
+            not self.us_equity_calendar
+            or not self.timeframe.endswith("m")
+            or len({track.plan_digest for track in self.equity_independent_tracks})
+            != len(self.equity_independent_tracks)
+            or any(
+                track.timeframe != self.timeframe
+                or track.origin_readable_at > as_known
+                or (
+                    track.lifecycle is not None
+                    and (
+                        track.lifecycle.snapshot_id != self.input_snapshot_id
+                        or any(t.observable_at > as_known for t in track.lifecycle.transitions)
+                    )
+                )
+                for track in self.equity_independent_tracks
+            )
+        ):
+            raise ValueError(
+                "independent tracking exceeds its market series, timeframe or receipt cutoff"
+            )
         if self.index_context is not None:
             context = self.index_context
             if context.session_gaps or context.known_us_halts or context.event_evidence_as_of:
@@ -752,14 +853,16 @@ class Brief(Contract):
                 lifecycle is not None
                 and (
                     not (self.us_equity_calendar or self.us_native_index_calendar)
-                    or self.timeframe != "15m"
+                    or self.timeframe != track.confirmation_timeframe
+                    or (self.us_native_index_calendar and self.timeframe != "15m")
                     or lifecycle.snapshot_id != self.input_snapshot_id
                     or any(
                         event.observable_at > (self.evidence_as_of or self.as_of)
                         for event in lifecycle.transitions
                     )
                 )
-                for lifecycle in (track.lifecycle for track in self.index_context.intraday.tracks)
+                for track in self.index_context.intraday.tracks
+                if (lifecycle := track.lifecycle) is not None
             )
         ):
             raise ValueError("scoped intraday lifecycle is outside the report evidence")
@@ -768,8 +871,14 @@ class Brief(Contract):
             and (
                 (plan.equity.session_profile if plan.equity else None) != self.us_equity_calendar
                 or plan.native_index_calendar != self.us_native_index_calendar
+                or (plan.archive_index.session_profile if plan.archive_index else None)
+                != self.us_archive_profile
                 or (
-                    plan.intraday_binding is not None
+                    plan.archive_index is not None
+                    and plan.archive_index.publisher_series_id != self.us_archive_series
+                )
+                or (
+                    (plan.intraday_binding is not None or plan.archive_index is not None)
                     and (plan.symbol, plan.feed, plan.adjustment)
                     != (self.symbol, self.feed, self.adjustment)
                 )
@@ -786,6 +895,18 @@ class Brief(Contract):
         ):
             raise ValueError("native index brief has non-native evidence")
         profile = self.us_equity_calendar or self.us_native_index_calendar
+        if (self.us_archive_profile is None) != (self.us_archive_series is None) or (
+            self.us_archive_profile is not None
+            and (
+                profile
+                or self.mode != "FROZEN_DATA_REPLAY"
+                or (
+                    self.index_guidance is not None
+                    and not self.us_archive_profile.startswith("us-archive-v1:INDEX_PUBLICATION:")
+                )
+            )
+        ):
+            raise ValueError("archive reports must retain their own frozen observational scope")
         forecast_market = self.forecast_market
         if forecast_market is not None:
             from elliottwaver.data.scoped_forecast_calendar import forecast_signal_phase

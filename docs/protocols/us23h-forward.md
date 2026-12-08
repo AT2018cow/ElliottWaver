@@ -71,6 +71,17 @@ elliottwaver support-matrix --us23h-seal evidence/forward-seal.json \
 
 当同一标的至少有一个完整正常交易日通过四段原始／复权同栏实收和日栏对账时，用 `qualify` 重算原快照和回执。每段都要有实际价格栏，整段不得以没有合格成交的证明代替。重算结果单独输出，只有绑定账户、资产 ID、来源、版本和时钟一致的结果能登记。资格针对行情选择，不依赖 5／20 日的模型或交易研究是否成熟，不表示交易所、期货工具或别的标的也获证。
 
+首次登记实时 SIP 时，在绑定账户的新封存中登记 `REALTIME_SIP`，延迟值须与同一份配置的 `data.us_realtime_sip_delay_minutes` 一致。分钟取证在已登记的分钟收讫窗口执行。完整日栏与周栏分别在自己的收讫窗口取证。以下文件名应按每次采集的标的和时点区分，便于汇总。
+
+```bash
+elliottwaver us23h capture SPY --seal evidence/forward-seal.json \
+  --config "$SEALED_CONFIG" --timeframe 1m > evidence/spy-minute-example.json
+elliottwaver us23h capture SPY --seal evidence/forward-seal.json \
+  --config "$SEALED_CONFIG" --timeframe 1d > evidence/spy-daily-example.json
+```
+
+每次输出一个包含快照 ID 的 JSON 数组。把成功采集的数组合成一个字符串数组，保存为下面的 `evidence/snapshot-ids.json`，也可以交给 `audit --captures` 对账。`qualify` 核准后，账户才获得该封存标的的实时档位发行资格。
+
 ```bash
 elliottwaver us23h qualify SPY --seal evidence/forward-seal.json --reports reports \
   --captures evidence/snapshot-ids.json --config "$SEALED_CONFIG" \

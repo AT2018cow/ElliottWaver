@@ -27,6 +27,7 @@ from elliottwaver.schemas.market import (
     Provenance,
     USMinuteCoverage,
     USOfficialClose,
+    USSIPClock,
 )
 from elliottwaver.util import digest
 
@@ -71,6 +72,21 @@ class AlpacaProvider:
         self.http = http
         self._status_store: USStatusStore | None = None
         self._status_cutoff: datetime | None = None
+        self._extended_clock = config.sip_clock()
+        assert self._extended_clock is not None
+
+    def with_extended_clock(
+        self, clock: USSIPClock, *, proof_account: str | None
+    ) -> "AlpacaProvider":
+        if clock.access == "REALTIME_SIP" and (
+            not proof_account or self.account_binding != proof_account
+        ):
+            raise DataError(
+                "US_23H_SERIES_PAUSED: SIP clock authorization belongs to another account"
+            )
+        adapted = copy(self)
+        adapted._extended_clock = clock
+        return adapted
 
     def with_status_evidence(self, store: USStatusStore, knowledge_cutoff: datetime):
         """Use the caller's evidence clock without retiming captured status updates."""
@@ -227,7 +243,7 @@ class AlpacaProvider:
             raise DataError("US_OFFICIAL_CLOSE_REQUIRES_SIP_AND_EXCHANGE_SESSION")
         session = load_calendar(instrument, day, day).session(day)
         core_close = next(row.close_at for row in session.phases if row.phase == "REGULAR")
-        delay = timedelta(minutes=self.config.delayed_access_buffer_minutes)
+        delay = timedelta(minutes=self._extended_clock.nominal_delay_minutes)
         visible = min(as_of, datetime.now(UTC)) - delay
         begin = start_at or core_close
         end = end_at or min(core_close + timedelta(minutes=2), visible)
@@ -311,7 +327,7 @@ class AlpacaProvider:
         if self.feed != "sip":
             raise DataError("US_23H_FEED_UNAVAILABLE: this adapter requires Alpaca SIP")
         calendar = load_calendar(instrument, start, end)
-        delay = timedelta(minutes=self.config.delayed_access_buffer_minutes)
+        delay = timedelta(minutes=self._extended_clock.nominal_delay_minutes)
         cutoff = min(as_of, datetime.now(UTC)) - delay
         grid = {
             opened: (session.date, closed)
@@ -423,6 +439,8 @@ class AlpacaProvider:
                 coverage_end=bars[-1].session_date if bars else empty[-1].session_date,
                 asset_id=instrument.instrument_id,
                 alpaca_account_binding=self.account_binding,
+                nominal_session_delay_minutes=self._extended_clock.nominal_delay_minutes,
+                us_sip_clock=self._extended_clock,
                 fetched_at=datetime.now(UTC),
                 requested_start=start,
                 requested_end=end,

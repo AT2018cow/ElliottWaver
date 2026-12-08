@@ -17,6 +17,7 @@ from elliottwaver.data.periods import as_weekly
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.engine.indicators import calculate
+from elliottwaver.equity_intraday_watch import evaluate_watch_window
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import EVENT_SPECS, INTRADAY_EVENTS
 from elliottwaver.evaluation.index_plans import (
@@ -41,7 +42,8 @@ from elliottwaver.history import HistoryStore
 from elliottwaver.index_guidance import transition_plan_digest
 from elliottwaver.index_intraday import ParentIssuance
 from elliottwaver.schemas.brief import Brief
-from elliottwaver.schemas.index_plan import PlanTransition
+from elliottwaver.schemas.index_context import IntradayTrack
+from elliottwaver.schemas.index_plan import EquityIntradayLifecycle, PlanObservation, PlanTransition
 from elliottwaver.schemas.market import AnalysisRequest, Contract, MarketDataBundle
 from elliottwaver.service import prepare_bundle
 from elliottwaver.util import (
@@ -158,14 +160,46 @@ class SettlementStore:
         *,
         receipt_cutoff: datetime | None = None,
     ) -> list[dict]:
-        if brief.index_context is None or brief.index_context.intraday is None:
-            return []
-        tracks = tuple(track for track in brief.index_context.intraday.tracks if track.lifecycle)
-        if not tracks:
+        def tracks_for(report):
+            intraday = report.index_context.intraday if report.index_context else None
+            tracks = [track for track in intraday.tracks if track.lifecycle] if intraday else []
+            for read in report.equity_independent_tracks:
+                if read.lifecycle is not None:
+                    tracks.append(
+                        IntradayTrack(
+                            horizon=read.horizon,
+                            status=read.status,
+                            plan_id=read.plan_id,
+                            revision=read.revision,
+                            plan_digest=read.plan_digest,
+                            parent_brief_digest=read.origin_brief_digest,
+                            parent_visible_at=read.origin_readable_at,
+                            confirmation_timeframe=read.timeframe,
+                            lifecycle=read.lifecycle,
+                        )
+                    )
+            if watch := report.equity_intraday_watch:
+                for plan in watch.plans:
+                    tracks.append(
+                        IntradayTrack(
+                            horizon=plan.horizon,
+                            status="WAITING",
+                            plan_id=plan.plan_id,
+                            revision=plan.revision,
+                            plan_digest=digest(plan),
+                            parent_brief_digest=report.brief_digest,
+                            confirmation_timeframe=plan.confirmation_timeframe,
+                            lifecycle=EquityIntradayLifecycle(
+                                snapshot_id=report.input_snapshot_id, observation=PlanObservation()
+                            ),
+                        )
+                    )
+            return tracks
+
+        if not tracks_for(brief):
             return []
         brief, _ = read_brief_report(report_path, expected_digest=brief.brief_digest)
-        intraday = brief.index_context.intraday if brief.index_context else None
-        tracks = tuple(track for track in intraday.tracks if track.lifecycle) if intraday else ()
+        tracks = tracks_for(brief)
         if not tracks:
             return []
         if brief.mode == "LIVE" and source.provenance.frozen_source:
@@ -197,20 +231,27 @@ class SettlementStore:
                 if parent.outlook
                 else parent.as_of
             )
+            self_issued = parent.brief_digest == brief.brief_digest and any(
+                digest(plan) == track.plan_digest
+                for plan in (
+                    brief.equity_intraday_watch.plans if brief.equity_intraday_watch else ()
+                )
+            )
+            origin_deadline = cutoff if self_issued else brief.evidence_as_of or brief.as_of
             if (
                 origin_at is None
-                or origin_at > brief.as_of
+                or origin_at > origin_deadline
                 or (parent.mode, parent.symbol, parent.retrospective)
                 != (brief.mode, brief.symbol, brief.retrospective)
                 or parent.us_equity_calendar != brief.us_equity_calendar
                 or parent.us_native_index_calendar != brief.us_native_index_calendar
-                or parent.index_guidance is None
             ):
                 raise DataError("EQUITY_PLAN_INTRADAY_ORIGIN_MISMATCH")
+            daily_tracks = parent.index_guidance.tracks if parent.index_guidance else ()
             plan = next(
                 (
                     candidate.plan
-                    for candidate in parent.index_guidance.tracks
+                    for candidate in daily_tracks
                     if candidate.plan is not None
                     and digest(candidate.plan) == track.plan_digest
                     and any(
@@ -221,6 +262,15 @@ class SettlementStore:
                 ),
                 None,
             )
+            if plan is None and parent.equity_intraday_watch is not None:
+                plan = next(
+                    (
+                        plan
+                        for plan in parent.equity_intraday_watch.plans
+                        if digest(plan) == track.plan_digest
+                    ),
+                    None,
+                )
             if plan is None:
                 raise DataError("EQUITY_PLAN_INTRADAY_ORIGIN_MISMATCH")
             origin = ParentIssuance(
@@ -241,6 +291,21 @@ class SettlementStore:
             )
         self._record_plan_rows(brief, rows)
         return rows
+
+    def settle_equity_watch(
+        self, brief: Brief, path: Path, source: MarketDataBundle
+    ) -> dict | None:
+        if brief.equity_intraday_watch is None or brief.equity_intraday_watch.terms is None:
+            return None
+        brief, _ = read_brief_report(path, expected_digest=brief.brief_digest)
+        terms = brief.equity_intraday_watch.terms
+        if source.as_of < brief.as_of:
+            raise DataError("EQUITY_WATCH_OBSERVATION_UNCOVERED")
+        if brief.mode == "LIVE" and source.provenance.frozen_source:
+            raise DataError("SETTLEMENT_SOURCE_RETROSPECTIVE: live outcomes require live evidence")
+        origin = SnapshotStore(self.root).load(terms.input_snapshot_id)
+        clock = max(source.as_of, source.provenance.fetched_at) if brief.mode == "LIVE" else None
+        return evaluate_watch_window(terms, origin, source, received_by=clock)
 
     def _initialize(self) -> None:
         with closing(sqlite3.connect(self.path)) as db:
@@ -576,14 +641,19 @@ class SettlementStore:
         if brief.mode == "LIVE" and source_bundle.provenance.frozen_source:
             raise DataError("SETTLEMENT_SOURCE_RETROSPECTIVE: live outcomes require live evidence")
         readable_at = read_issuance(Path(report_path), brief) if brief.mode == "LIVE" else None
+        archive = source_bundle.instrument.us_archive_calendar
+        origin = source_bundle.provenance.us_history
+        archive_series = origin.series_id if origin else source_bundle.instrument.instrument_id
         if (
             source_bundle.instrument.canonical_symbol != brief.symbol
             or source_bundle.provenance.feed != brief.feed
             or source_bundle.provenance.adjustment != brief.adjustment
             or source_bundle.instrument.us_equity_calendar != brief.us_equity_calendar
             or source_bundle.instrument.us_native_index_calendar != brief.us_native_index_calendar
+            or (archive.profile if archive else None) != brief.us_archive_profile
+            or (archive is not None and archive_series != brief.us_archive_series)
             or (
-                result.instrument.scoped_us_calendar is not None
+                result.instrument.us_session_profile is not None
                 and (
                     not source_bundle.instrument.identity_verified
                     or source_bundle.instrument.instrument_id != result.instrument.instrument_id
@@ -712,7 +782,7 @@ class SettlementStore:
                             require_actual_receipt=require_receipt,
                             audit_conditions=typed,
                         )
-                elif brief.mode == "LIVE" or source_bundle.instrument.scoped_us_calendar:
+                elif brief.mode == "LIVE" or source_bundle.instrument.us_session_profile:
                     if horizon not in legacy_windows:
                         live = brief.mode == "LIVE"
                         legacy_windows[horizon] = live_legacy_window(
@@ -894,6 +964,7 @@ def support_matrix(
     us23h_shadow_result: Path | None = None,
     us23h_shadow_seal: Path | None = None,
     us23h_recognition_result: Path | None = None,
+    us23h_historical_result: Path | None = None,
 ) -> dict:
     """Describe event support, research reports and verified operational applicability."""
     summary = model_summary or {}
@@ -1097,5 +1168,6 @@ def support_matrix(
             shadow_result=us23h_shadow_result,
             shadow_seal=us23h_shadow_seal,
             recognition_result=us23h_recognition_result,
+            historical_result=us23h_historical_result,
         ),
     }

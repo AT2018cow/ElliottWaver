@@ -19,13 +19,13 @@ ACCOUNT_A = "a" * 64
 ACCOUNT_B = "b" * 64
 
 
-def qualification(*, account=ACCOUNT_A, package=None, audited=NOW, sealed=None):
+def qualification(*, account=ACCOUNT_A, package=None, audited=NOW, sealed=None, delay=20):
     return access.USSessionQualification(
         symbol="SPY",
         instrument_id="alpaca:spy-listing",
         account_binding=account,
-        nominal_delay_minutes=20,
-        access="DELAYED_SIP",
+        nominal_delay_minutes=delay,
+        access="DELAYED_SIP" if delay >= 15 else "REALTIME_SIP",
         verified_day=date(2026, 12, 21),
         day_close_at=audited - timedelta(minutes=25),
         sealed_at=sealed or audited - timedelta(days=5),
@@ -49,6 +49,32 @@ def select(settings, *, symbol="SPY", mode=None, feed=None, at=NOW, purpose="iss
     return access.select_us_session(
         route_symbol(symbol), settings, mode, feed, now=at, purpose=purpose
     )
+
+
+def test_real_time_clock_is_matched_by_asset_account_package_and_config(settings, monkeypatch):
+    settings = settings.model_copy(
+        update={"data": settings.data.model_copy(update={"us_realtime_sip_delay_minutes": 0})}
+    )
+    before = select(settings, mode="exchange-23h", purpose="capture")
+    assert before.qualification is None
+    assert settings.data.sip_clock().nominal_delay_minutes == 20
+
+    proof = qualification(delay=0)
+    access.install_qualification(settings.cache.directory, proof, now=NOW)
+    manual = select(settings, mode="exchange-23h", purpose="capture")
+    automatic = select(settings)
+    assert manual.qualification == automatic.qualification == proof
+    assert automatic.qualification.clock.nominal_delay_minutes == 0
+    assert manual.instrument.instrument_id == proof.instrument_id
+    assert select(settings, mode="exchange-23h", purpose="replay").qualification is None
+    assert select(settings, symbol="QQQ", mode="exchange-23h").qualification is None
+
+    changed = settings.model_copy(
+        update={"data": settings.data.model_copy(update={"us_realtime_sip_delay_minutes": 1})}
+    )
+    assert select(changed, mode="exchange-23h").qualification is None
+    monkeypatch.setattr(access, "current_alpaca_account", lambda: ACCOUNT_B)
+    assert select(settings, mode="exchange-23h").qualification is None
 
 
 def test_fresh_auto_admits_only_the_qualified_listing_account_feed_and_version(

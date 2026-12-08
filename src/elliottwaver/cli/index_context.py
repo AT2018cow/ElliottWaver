@@ -8,6 +8,7 @@ from pathlib import Path
 from elliottwaver.brief import BriefRun
 from elliottwaver.config import Settings
 from elliottwaver.context_rosters import context_dataset_matches
+from elliottwaver.data.calendar import snapshot_buffer_minutes
 from elliottwaver.data.periods import available_pairs, background_bundle, bar_available
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
@@ -21,6 +22,7 @@ from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_context import IndexContextDataset
 from elliottwaver.schemas.index_plan import PublishedEquityLifecycle
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
+from elliottwaver.timeframes import BACKGROUND_TIMEFRAMES
 from elliottwaver.util import atomic_write, digest
 from elliottwaver.visualization.brief_formatter import read_issuance
 from elliottwaver.wave_constituents import describe_wave_constituents
@@ -163,23 +165,24 @@ def resolve_index_context(
 ) -> ResolvedIndexContext | None:
     policy = settings.index_guidance
     brief = run.brief
+    intraday = brief.timeframe == "15m" or (
+        bool(brief.us_equity_calendar) and brief.timeframe.endswith("m")
+    )
     if (
         not policy.enabled
         or (
             run.prepared.instrument.asset_type != "INDEX"
             and run.prepared.instrument.us_equity_calendar is None
         )
-        or brief.timeframe not in {"1d", "15m"}
+        or (brief.timeframe != "1d" and not intraday)
         or not (
-            policy.market_context
-            or policy.event_context
-            or (brief.timeframe == "15m" and policy.intraday_tracking)
+            policy.market_context or policy.event_context or (intraday and policy.intraday_tracking)
         )
     ):
         return None
 
     daily = None
-    if brief.timeframe == "15m" and policy.market_context:
+    if intraday and policy.market_context:
         try:
             daily = background_bundle(run.source, "1d", as_of=brief.as_of)
             store.save(daily)
@@ -265,9 +268,9 @@ def resolve_index_context(
     parent, origins = (None, ())
     hourly = None
     prior_lifecycles = []
-    if brief.timeframe == "15m" and (policy.event_context or policy.intraday_tracking):
+    if intraday and (policy.event_context or policy.intraday_tracking):
         parent, origins = _parents(brief, history, store)
-    if brief.timeframe == "15m" and policy.intraday_tracking:
+    if intraday and policy.intraday_tracking:
         if (
             (brief.us_equity_calendar or brief.us_native_index_calendar)
             and parent
@@ -287,7 +290,9 @@ def resolve_index_context(
                 ):
                     prior_lifecycles.append((digest(track.plan), witness))
         try:
-            hourly = background_bundle(run.prepared, "60m", as_of=brief.as_of)
+            hourly = background_bundle(
+                run.prepared, BACKGROUND_TIMEFRAMES[brief.timeframe], as_of=brief.as_of
+            )
             store.save(hourly)
         except (ElliottWaverError, OSError):
             hourly = None
@@ -339,7 +344,9 @@ def attach_index_context(
         dataset=resolved.dataset,
         dataset_sha256=resolved.dataset_sha256,
         dataset_status=resolved.dataset_status,
-        buffer_minutes=settings.data.delayed_access_buffer_minutes,
+        buffer_minutes=snapshot_buffer_minutes(
+            run.prepared, settings.data.delayed_access_buffer_minutes
+        ),
     )
     if policy.market_context and resolved.dataset is not None:
         wave_constituents = describe_wave_constituents(
@@ -351,7 +358,9 @@ def attach_index_context(
             policy.breadth_min_coverage,
         )
         context = context.model_copy(update={"wave_constituents": wave_constituents})
-    if brief.timeframe == "15m" and policy.intraday_tracking:
+    if policy.intraday_tracking and (
+        brief.timeframe == "15m" or (brief.us_equity_calendar and brief.timeframe.endswith("m"))
+    ):
         intraday = build_intraday_tracking(
             brief,
             run.prepared,

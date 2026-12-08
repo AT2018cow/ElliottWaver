@@ -218,18 +218,34 @@ def _provider_receipt_version(bundle: MarketDataBundle) -> str | None:
     return None
 
 
-def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> MarketDataBundle:
+def prepare_bundle(
+    request: AnalysisRequest,
+    bundle: MarketDataBundle,
+    *,
+    historical_receipt_cutoff: datetime | None = None,
+) -> MarketDataBundle:
+    if historical_receipt_cutoff is not None and request.mode != "FROZEN_DATA_REPLAY":
+        raise InputError("Historical receipt filtering requires a frozen replay")
     validate_snapshot_session(bundle.instrument, request.session)
     if request.timeframe != bundle.timeframe:
         if request.timeframe == "1w" and bundle.timeframe == "1d":
-            daily = prepare_bundle(request.model_copy(update={"timeframe": "1d"}), bundle)
-            return prepare_bundle(request, as_weekly(daily))
+            daily = prepare_bundle(
+                request.model_copy(update={"timeframe": "1d"}),
+                bundle,
+                historical_receipt_cutoff=historical_receipt_cutoff,
+            )
+            return prepare_bundle(
+                request, as_weekly(daily), historical_receipt_cutoff=historical_receipt_cutoff
+            )
         raise InputError(
             f"Snapshot timeframe {bundle.timeframe} does not match {request.timeframe}"
         )
     instrument = (
         bundle.instrument
-        if bundle.instrument.continuous_calendar is not None
+        if (
+            bundle.instrument.continuous_calendar is not None
+            or bundle.instrument.us_archive_calendar is not None
+        )
         and request.symbol.strip().upper() == bundle.instrument.canonical_symbol
         else route_symbol(request.symbol)
     )
@@ -247,7 +263,11 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
     if request.mode == "LIVE" and provenance.frozen_source:
         raise InputError("Continuous historical files require FROZEN_DATA_REPLAY")
     tushare_factors = provenance.provider == "tushare" and provenance.adjustment == "basis_date_qfq"
-    observed_by = request.evidence_as_of
+    observed_by = request.evidence_as_of or historical_receipt_cutoff
+    if origin := provenance.us_history:
+        observed_by = origin.receipts_at(bundle.as_of, request.as_of, observed_by)
+        if origin.revision_floor is not None and observed_by < origin.revision_floor:
+            raise DataError("US_HISTORY_REVISION_REWIND_UNAVAILABLE: use the original versions")
     if request.mode == "LIVE" and (version := _provider_receipt_version(bundle)) is not None:
         if provenance.parser_version != version or (
             tushare_factors
@@ -387,7 +407,7 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
         if row.available_at <= request.as_of
         and (request.end is None or row.session_date <= request.end)
         and (request.bar_end_at is None or row.end_at <= request.bar_end_at)
-        and (observed_by is None or row.observed_at <= observed_by)
+        and (observed_by is None or row.usable_at <= observed_by)
         and set(row.halt_evidence_ids) <= halt_ids
     )
     last_expected = max(bars[-1].start_at, empty[-1].start_at) if empty else bars[-1].start_at
@@ -424,7 +444,7 @@ def prepare_bundle(request: AnalysisRequest, bundle: MarketDataBundle) -> Market
             row
             for row in bundle.native_index_boundary_points
             if row.nominal_at <= request.as_of
-            and (observed_by is None or row.observed_at <= observed_by)
+            and (observed_by is None or max(row.nominal_at, row.observed_at) <= observed_by)
             and (request.end is None or row.session_date <= request.end)
             and (request.bar_end_at is None or row.source_at <= request.bar_end_at)
         ),
@@ -527,6 +547,7 @@ class AnalysisService:
         bundle: MarketDataBundle,
         *,
         shared_budget: SearchBudget | None = None,
+        summarize_short_history: bool = False,
     ) -> AnalysisContext:
         bars = bundle.bars
         config = self.settings
@@ -549,11 +570,15 @@ class AnalysisService:
                 )
             elif shared_budget.live_evidence != live_evidence:
                 raise ValueError("search budget and evidence clocks disagree")
-        require_history(bars)
+        short = len(bars) < 60 and summarize_short_history
+        if not short:
+            require_history(bars)
         anchor_details, warnings = select_anchor_details(bundle, request, config.analysis)
         anchors = tuple(sorted({item.date for item in anchor_details}))
         anchor_values = tuple(item.at or item.date for item in anchor_details)
         warnings = list(bundle.provenance.warnings + warnings)
+        if short:
+            warnings.append(f"SHORT_HISTORY: {len(bars)} of 60 completed bars; search not run")
         if len(bars) > config.analysis.max_analysis_bars:
             warnings.append(
                 f"ANALYSIS_WINDOW_TRUNCATED: {len(bars)} bars available; "
@@ -603,7 +628,7 @@ class AnalysisService:
                 receipt_bars=bundle.raw_bars if live_evidence else None,
                 record_conflicts=classical,
             )
-            for scale in (config.analysis.scales if bad_range is None else ())
+            for scale in (config.analysis.scales if bad_range is None and not short else ())
         ]
         ambiguity_rows = ambiguity_evidence(zigzags, bundle.raw_bars, proof_at) if classical else ()
         if ambiguity_rows:
@@ -671,7 +696,7 @@ class AnalysisService:
                 gaps=evidence_gaps,
                 on_proof_frontier=frontier,
             )
-            if bad_range is None and (not gaps or request.allow_gaps)
+            if not short and bad_range is None and (not gaps or request.allow_gaps)
             else ([], None)
         )
         at_geometry_end = budget.expansions if budget else initial_expansions
@@ -1227,8 +1252,10 @@ class AnalysisService:
             status = "SEARCH_LIMITED"
         if bad_range is not None or (gaps and not request.allow_gaps):
             status = "INSUFFICIENT_DATA"
-        if stale:
+        if stale and not short:
             status = "STALE_DATA"
+        if short:
+            status = "INSUFFICIENT_DATA"
         ambiguity = "HIGH"
         if len(displayed) == 1 and displayed[0].score.quality_score >= 70:
             ambiguity = "MEDIUM"
@@ -1295,7 +1322,7 @@ class AnalysisService:
                 str(scale): len(zz.confirmed)
                 for scale, zz in zip(config.analysis.scales, zigzags, strict=True)
             }
-            if bad_range is None
+            if bad_range is None and not short
             else {},
             zigzag_ambiguities=ambiguity_rows,
         )

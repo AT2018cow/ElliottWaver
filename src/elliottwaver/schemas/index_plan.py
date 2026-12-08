@@ -9,6 +9,7 @@ from pydantic import AwareDatetime, Field, model_validator
 from elliottwaver.schemas.market import Contract, USEquityCalendar, USNativeIndexCalendar
 from elliottwaver.schemas.outlook import OutlookPeriod
 from elliottwaver.schemas.wave import LevelCondition, PriceZone
+from elliottwaver.timeframes import IntradayTimeframe, Timeframe
 from elliottwaver.util import digest
 
 PLAN_BINDING_ID = "exact-index-plan-binding-v1"
@@ -110,6 +111,27 @@ class IntradayPlanPolicy(Contract):
     retest_tolerance_points: float = Field(ge=0)
     max_age_minutes: int = Field(ge=15)
     background_max_age_minutes: int = Field(ge=60)
+    confirmation_timeframe: IntradayTimeframe = Field(
+        "15m", exclude_if=lambda value: value == "15m"
+    )
+    required_background_timeframe: Timeframe | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def frozen_frame_pair(self):
+        if self.confirmation_timeframe != "15m" and self.required_background_timeframe is None:
+            raise ValueError("non-default confirmation timeframes must freeze their background")
+        if (
+            self.required_background_timeframe is not None
+            and self.required_background_timeframe not in {"5m", "60m", "1d"}
+        ):
+            raise ValueError("unsupported background for a scoped intraday plan")
+        return self
+
+    @property
+    def background_timeframe(self) -> Timeframe:
+        return self.required_background_timeframe or "60m"
 
 
 class EquityPlanBinding(Contract):
@@ -119,7 +141,7 @@ class EquityPlanBinding(Contract):
     session_profile: USEquityCalendar
     price_generation: str = Field(pattern=r"^[0-9a-f]{64}$")
     signal_analysis_bar_id: str = Field(pattern=r"^[0-9a-f]{24}$")
-    close_rule: Literal["FULL_SESSION_CLOSE"] = "FULL_SESSION_CLOSE"
+    close_rule: Literal["FULL_SESSION_CLOSE", "INTRADAY_CLOSES"] = "FULL_SESSION_CLOSE"
     intraday_start_at: AwareDatetime
     opening_partial_session: OutlookPeriod | None = Field(
         None, exclude_if=lambda value: value is None
@@ -135,6 +157,29 @@ class NativeIndexPlanBinding(Contract):
     opening_partial_session: OutlookPeriod | None = Field(
         None, exclude_if=lambda value: value is None
     )
+
+
+class IndependentEquityPlanTerms(Contract):
+    version: Literal["equity-independent-plan-v1"] = "equity-independent-plan-v1"
+    watch_id: str
+    formation_timeframe: IntradayTimeframe
+    signal_end_at: AwareDatetime
+
+
+class ArchiveIndexPlanBinding(Contract):
+    version: Literal["archived-index-daily-v1"] = "archived-index-daily-v1"
+    asset_id: str
+    publisher_series_id: str
+    session_profile: str = Field(pattern=r"^us-archive-v1:INDEX_PUBLICATION:")
+    calendar_evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    close_rule: Literal["LAST_COMPLETE_IN_WINDOW_MINUTE"]
+    signal_analysis_bar_id: str = Field(pattern=r"^[0-9a-f]{24}$")
+
+    @model_validator(mode="after")
+    def identity(self):
+        if self.asset_id != f"US_INDEX_ARCHIVE:{self.publisher_series_id}":
+            raise ValueError("archived index plan requires the registered asset lineage")
+        return self
 
 
 class IndexPlan(Contract):
@@ -178,20 +223,41 @@ class IndexPlan(Contract):
     atr_window: Literal[14] = 14
     max_chase_atr: float = Field(ge=0)
     near_atr: float = Field(ge=0)
-    max_entry_index_price: float = Field(gt=0)
+    max_entry_index_price: float | None = Field(None, gt=0, exclude_if=lambda value: value is None)
+    min_entry_index_price: float | None = Field(None, gt=0, exclude_if=lambda value: value is None)
+    direction: Literal["UP", "DOWN"] = Field("UP", exclude_if=lambda value: value == "UP")
     confirmation: ConfirmationEvidence
     intraday_policy: IntradayPlanPolicy | None = Field(None, exclude_if=lambda value: value is None)
     equity: EquityPlanBinding | None = Field(None, exclude_if=lambda value: value is None)
+    independent_equity: IndependentEquityPlanTerms | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     native_index_calendar: USNativeIndexCalendar | None = Field(
         None, exclude_if=lambda value: value is None
     )
     native_index_binding: NativeIndexPlanBinding | None = Field(
         None, exclude_if=lambda value: value is None
     )
+    archive_index: ArchiveIndexPlanBinding | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def verify_policy(self):
         nominal, receipt = self.activation_nominal_available_at, self.activation_receipt_deadline
+        independent = self.independent_equity
+        if independent is not None and (
+            self.equity is None
+            or self.intraday_policy is None
+            or self.equity.opening_partial_session is not None
+            or self.equity.close_rule != "INTRADAY_CLOSES"
+            or independent.signal_end_at > self.decision_at
+        ):
+            raise ValueError(
+                "independent equity formation requires scoped proof and a frozen policy"
+            )
+        if self.equity and independent is None and self.equity.close_rule != "FULL_SESSION_CLOSE":
+            raise ValueError("a daily parent keeps its full-session close policy")
         if (nominal is None) != (receipt is None) or (
             nominal is not None and not self.activation_deadline <= nominal <= receipt
         ):
@@ -202,7 +268,7 @@ class IndexPlan(Contract):
             self.feed != "sip"
             or self.adjustment != "provider_all"
             or not self.calendar_version.startswith(f"{self.equity.session_profile}/")
-            or not self.issued_at <= self.equity.intraday_start_at <= self.periods[0].start_at
+            or self.issued_at > self.equity.intraday_start_at
             or nominal is None
         ):
             raise ValueError("the equity plan is not bound to its full-session market and clocks")
@@ -222,8 +288,25 @@ class IndexPlan(Contract):
             and self.native_index_binding.session_profile != self.native_index_calendar
         ):
             raise ValueError("the native-index intraday terms do not match the daily series")
+        if self.archive_index and (
+            self.native_index_calendar
+            or self.equity
+            or self.mode != "FROZEN_DATA_REPLAY"
+            or self.symbol != self.archive_index.publisher_series_id
+            or self.adjustment != "none"
+            or nominal is None
+            or not self.calendar_version.startswith(f"{self.archive_index.session_profile}/")
+        ):
+            raise ValueError("archived native plan must preserve its registered close policy")
         terms = self.intraday_binding
-        if terms and not self.issued_at <= terms.intraday_start_at <= self.periods[0].start_at:
+        if terms and not (
+            self.issued_at <= terms.intraday_start_at
+            and (
+                self.periods[0].start_at <= terms.intraday_start_at < self.periods[0].end_at
+                if independent
+                else terms.intraday_start_at <= self.periods[0].start_at
+            )
+        ):
             raise ValueError("the first intraday slot must follow issuance")
         if terms and (first := terms.opening_partial_session):
             if (
@@ -236,11 +319,10 @@ class IndexPlan(Contract):
         if (
             len(self.periods) < self.activation_sessions + self.holding_sessions - 1
             or self.activation_deadline != self.periods[self.activation_sessions - 1].end_at
-            or self.issued_at > self.periods[0].start_at
+            or (not independent and self.issued_at > self.periods[0].start_at)
             or self.decision_at > self.issued_at
             or self.trigger.side != "CLOSE"
-            or self.trigger.op not in {">", ">="}
-            or not self.trigger.price <= self.max_entry_index_price < self.targets[0].low
+            or not self.valid_entry_bounds
             or any(
                 condition.coordinate_id != self.index_coordinate_id
                 for condition in (self.trigger, *self.invalidations, *self.stage_exits)
@@ -250,9 +332,13 @@ class IndexPlan(Contract):
         if any(
             len(period.sessions) != 1
             or period.sessions[0] != period.end_session
-            or period.end_session <= self.decision_session
-            or period.start_at < self.issued_at
-            for period in self.periods
+            or (
+                period.end_session < self.decision_session
+                if independent
+                else period.end_session <= self.decision_session
+            )
+            or (period.start_at < self.issued_at and (not independent or pos != 0))
+            for pos, period in enumerate(self.periods)
         ) or any(
             a.end_at >= b.start_at for a, b in zip(self.periods, self.periods[1:], strict=False)
         ):
@@ -276,6 +362,39 @@ class IndexPlan(Contract):
         terms = self.intraday_binding
         first = terms.opening_partial_session if terms else None
         return (first, *self.periods) if first else self.periods
+
+    @property
+    def confirmation_timeframe(self) -> IntradayTimeframe:
+        return self.intraday_policy.confirmation_timeframe if self.intraday_policy else "15m"
+
+    @property
+    def intraday_background_timeframe(self) -> Timeframe:
+        return self.intraday_policy.background_timeframe if self.intraday_policy else "60m"
+
+    @property
+    def valid_entry_bounds(self) -> bool:
+        if self.direction == "DOWN":
+            return (
+                self.independent_equity is not None
+                and self.trigger.op in {"<", "<="}
+                and self.max_entry_index_price is None
+                and self.min_entry_index_price is not None
+                and self.targets[0].high < self.min_entry_index_price <= self.trigger.price
+            )
+        return (
+            self.trigger.op in {">", ">="}
+            and self.min_entry_index_price is None
+            and self.max_entry_index_price is not None
+            and self.trigger.price <= self.max_entry_index_price < self.targets[0].low
+        )
+
+    def beyond_chase_limit(self, price: float) -> bool:
+        limit = (
+            self.min_entry_index_price if self.direction == "DOWN" else self.max_entry_index_price
+        )
+        if limit is None:
+            raise ValueError("unverified chase boundary")
+        return price < limit if self.direction == "DOWN" else price > limit
 
 
 class PlanObservation(Contract):

@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 from elliottwaver.brief import build_brief
 from elliottwaver.cli.main import app
 from elliottwaver.config import Settings
+from elliottwaver.data import us_extended
 from elliottwaver.data import us_session_access as access
 from elliottwaver.data.alpaca_provider import EXTENDED_MINUTE_PARSER_VERSION
 from elliottwaver.data.calendar import load_calendar
@@ -772,3 +773,120 @@ def test_qualification_recomputes_bound_source_then_publication_pin_and_withdraw
             pytest.fail("explicit live mode cannot bypass a withdrawal")
     with access.protect_us_publication(settings, daily, live=False, automatic=False, now=revoked):
         assert store.load(daily_id) == daily
+
+
+def test_first_realtime_capture_is_seal_bound_before_qualification(
+    registered, tmp_path, monkeypatch
+):
+    original, _, wheel, _ = registered
+    account = "c" * 64
+    monkeypatch.setattr(acceptance, "current_alpaca_account", lambda: account)
+    monkeypatch.setattr(access, "current_alpaca_account", lambda: account)
+    settings = Settings(
+        cache={"directory": tmp_path / "cache"}, data={"us_realtime_sip_delay_minutes": 0}
+    )
+    scope = ForwardSubject.model_validate(
+        original.plan.subjects[0].model_dump()
+        | {"access": "REALTIME_SIP", "nominal_delay_minutes": 0}
+    )
+    seal_path = tmp_path / "realtime.json"
+    seal = seal_us23h_acceptance(
+        original.plan.model_copy(update={"subjects": (scope,)}),
+        settings,
+        wheel,
+        seal_path,
+        now=original.sealed_at,
+        account_binding=account,
+    )
+    slots, frames = _grid(seal.plan, scope)
+    close = frames["1d"][0]
+    bars = [_bar(slot, i) for i, slot in enumerate(slots) if slot.day == close.day]
+    aggregate = _bar(close, 0).model_copy(
+        update={
+            "open": bars[0].open,
+            "high": max(b.high for b in bars),
+            "low": min(b.low for b in bars),
+            "close": bars[-1].close,
+            "volume": 13800,
+        }
+    )
+
+    class Provider:
+        account_binding = account
+
+        def with_extended_clock(self, clock, *, proof_account):
+            assert proof_account == account and clock.access == "REALTIME_SIP"
+            self.clock = clock
+            return self
+
+        def verify_instrument(self, instrument):
+            assert instrument.instrument_id == "alpaca:spy" and instrument.identity_verified
+            return instrument
+
+    def fake_fetch(
+        request, instrument, cache, key, calendar, sessions, final, provider, *, clock, refresh
+    ):
+        assert provider.clock == clock
+        assert sessions[0].date == seal.plan.week_start
+        assert sessions[-1].date == close.day and final == close.end
+        source = _bundle(
+            scope,
+            request.timeframe,
+            bars if request.timeframe == "1m" else [aggregate],
+            request.as_of,
+            account=account,
+        )
+        return source.model_copy(
+            update={
+                "provenance": source.provenance.model_copy(
+                    update={"nominal_session_delay_minutes": 0, "us_sip_clock": clock}
+                )
+            }
+        )
+
+    monkeypatch.setattr(us_extended, "AlpacaProvider", lambda *args, **kwargs: Provider())
+    monkeypatch.setattr(us_extended, "_fetch_windows", fake_fetch)
+    when = close.nominal_at
+    with pytest.raises(InputError, match="outside the registered"):
+        acceptance.capture_us23h_source(seal, settings, "SPY", "1m", now=original.sealed_at)
+    monkeypatch.setattr(acceptance, "current_alpaca_account", lambda: "d" * 64)
+    with pytest.raises(InputError, match="registered environment"):
+        acceptance.capture_us23h_source(seal, settings, "SPY", "1m", now=when)
+    monkeypatch.setattr(acceptance, "current_alpaca_account", lambda: account)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return when.astimezone(tz)
+
+    monkeypatch.setattr(acceptance, "datetime", Clock)
+    config = tmp_path / "capture.yaml"
+    config.write_text(
+        f"cache:\n  directory: {settings.cache.directory}\ndata:\n  us_realtime_sip_delay_minutes: 0\n"
+    )
+    captured = CliRunner().invoke(
+        app, ["us23h", "capture", "SPY", "--seal", str(seal_path), "--config", str(config)]
+    )
+    assert captured.exit_code == 0, (captured.output, captured.exception)
+    (minute_id,) = json.loads(captured.output)
+    daily_id = acceptance.capture_us23h_source(seal, settings, "SPY", "1d", now=when)
+    assert access.access_ledger(settings.cache.directory, "SPY") is None
+    store = SnapshotStore(settings.cache.directory)
+    with pytest.raises(DataError, match="SERIES_PAUSED"):
+        with access.protect_us_publication(
+            settings, store.load(daily_id), live=True, automatic=False, now=when
+        ):
+            pytest.fail("capture privileges entered publication")
+    reports = tmp_path / "published"
+    reports.mkdir()
+    qualification = acceptance.qualify_us23h_source(
+        seal,
+        settings,
+        "SPY",
+        report_directory=reports,
+        snapshots=store,
+        capture_ids=(minute_id, daily_id),
+        output=tmp_path / "audit.json",
+        now=when + timedelta(minutes=seal.plan.issue_grace_minutes),
+    )
+    assert qualification.access == "REALTIME_SIP" and qualification.nominal_delay_minutes == 0

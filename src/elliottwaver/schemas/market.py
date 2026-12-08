@@ -14,7 +14,18 @@ AssetType = Literal["EQUITY", "INDEX", "CONTINUOUS"]
 USEquityCalendar = Literal["nyse-arca-23h-v1"]
 USNativeIndexCalendar = Literal["cboe-vix-spot-v6"]
 USSessionMode = Literal["regular", "exchange-23h", "native", "auto"]
+USHistorySessionMode = Literal["regular", "exchange-23h", "native", "auto", "archive"]
+USArchivePhase = Literal[
+    "VENUE",
+    "OVERNIGHT",
+    "PRE_MARKET",
+    "REGULAR",
+    "POST_MARKET",
+    "INDEX_GTH",
+    "INDEX_RTH",
+]
 USStatusFeed = Literal["sip", "delayed_sip"]
+USSIPAccess = Literal["DELAYED_SIP", "REALTIME_SIP"]
 US_SIP_STATUS_ACTIONS = {
     "A": {"2": "HALT", "3": "RESUME"},
     "B": {"2": "HALT", "3": "RESUME"},
@@ -118,6 +129,87 @@ class ContinuousCalendar(Contract):
         return tuple(sorted(set(value), key=lambda rule: rule.model_dump_json()))
 
 
+class USArchiveWindow(Contract):
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+    phase: USArchivePhase = "VENUE"
+
+    @field_validator("start_at", "end_at")
+    @classmethod
+    def utc(cls, value: datetime) -> datetime:
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.start_at >= self.end_at:
+            raise ValueError("archive window end must follow its start")
+        return self
+
+
+class USArchiveSession(Contract):
+    day: date
+    windows: tuple[USArchiveWindow, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def nonoverlapping(self):
+        zone = ZoneInfo("America/New_York")
+        if self.windows[-1].end_at.astimezone(zone).date() != self.day or any(
+            a.end_at > b.start_at for a, b in zip(self.windows, self.windows[1:], strict=False)
+        ):
+            raise ValueError("archive windows must be ordered and end on their labelled trade date")
+        if any(
+            (self.day - row.start_at.astimezone(zone).date()).days not in (0, 1)
+            or row.end_at.astimezone(zone).date() > self.day
+            for row in self.windows
+        ):
+            raise ValueError("archive windows must belong to one New York trade date")
+        return self
+
+
+class USArchivedIndexDefinition(Contract):
+    publisher_series_id: str = Field(pattern=r"^[A-Z0-9][A-Z0-9._-]{0,31}$")
+    provider_symbol: str = Field(min_length=1, max_length=40)
+    price_unit: Literal["INDEX_POINTS"] = "INDEX_POINTS"
+    close_rule: Literal["LAST_COMPLETE_IN_WINDOW_MINUTE", "POINTS_ONLY"]
+    calendar_evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class USArchiveCalendar(Contract):
+    venue: str = Field(pattern=r"^[A-Z0-9][A-Z0-9._-]{0,31}$")
+    regime: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+    kind: Literal["TRADE_VENUE", "INDEX_PUBLICATION"]
+    first_day: date
+    last_day: date
+    sessions: tuple[USArchiveSession, ...] = Field(min_length=1)
+    unverified_days: tuple[date, ...] = ()
+    index_definition: USArchivedIndexDefinition | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def frozen_calendar(self):
+        days = tuple(row.day for row in self.sessions)
+        if (
+            (self.index_definition is not None and self.kind != "INDEX_PUBLICATION")
+            or days != tuple(sorted(set(days)))
+            or self.unverified_days != tuple(sorted(set(self.unverified_days)))
+            or set(days) & set(self.unverified_days)
+            or any(
+                not self.first_day <= day <= self.last_day for day in (*days, *self.unverified_days)
+            )
+            or any(
+                a.windows[-1].end_at > b.windows[0].start_at
+                for a, b in zip(self.sessions, self.sessions[1:], strict=False)
+            )
+        ):
+            raise ValueError("archive calendar dates or windows overlap or exceed their coverage")
+        return self
+
+    @property
+    def profile(self) -> str:
+        return f"us-archive-v1:{self.kind}:{self.venue}:{self.regime}"
+
+
 class Instrument(Contract):
     instrument_id: str
     input_symbol: str
@@ -137,6 +229,9 @@ class Instrument(Contract):
         None, exclude_if=lambda value: value is None
     )
     us_native_index_calendar: USNativeIndexCalendar | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
+    us_archive_calendar: USArchiveCalendar | None = Field(
         None, exclude_if=lambda value: value is None
     )
 
@@ -159,6 +254,23 @@ class Instrument(Contract):
             or self.timezone != "America/New_York"
         ):
             raise ValueError("the VIX spot calendar requires the native New York series")
+        if (archive := self.us_archive_calendar) is not None and (
+            self.market != "US"
+            or not self.identity_verified
+            or self.timezone != "America/New_York"
+            or self.scoped_us_calendar is not None
+            or (archive.kind == "INDEX_PUBLICATION") != (self.asset_type == "INDEX")
+            or (
+                archive.index_definition is not None
+                and (
+                    self.instrument_id
+                    != f"US_INDEX_ARCHIVE:{archive.index_definition.publisher_series_id}"
+                    or self.canonical_symbol != archive.index_definition.publisher_series_id
+                    or self.provider_symbol != archive.index_definition.provider_symbol
+                )
+            )
+        ):
+            raise ValueError("an archive calendar belongs to a separate verified U.S. series")
         return self
 
     @property
@@ -166,7 +278,14 @@ class Instrument(Contract):
         return self.us_equity_calendar or self.us_native_index_calendar
 
     @property
+    def us_session_profile(self) -> str | None:
+        archive = self.us_archive_calendar
+        return archive.profile if archive is not None else self.scoped_us_calendar
+
+    @property
     def asset_type(self) -> AssetType:
+        if self.us_archive_calendar and self.us_archive_calendar.kind == "INDEX_PUBLICATION":
+            return "INDEX"
         return asset_type_for(self.market, self.canonical_symbol)
 
     @property
@@ -282,6 +401,76 @@ class DailyFallbackAudit(Contract):
         return self
 
 
+class USSIPClock(Contract):
+    version: Literal["us-equity-sip-clock-v1"] = "us-equity-sip-clock-v1"
+    access: USSIPAccess
+    nominal_delay_minutes: int = Field(strict=True, ge=0, le=120)
+
+    @model_validator(mode="after")
+    def valid_access_delay(self):
+        if (self.access == "DELAYED_SIP") != (self.nominal_delay_minutes >= 15):
+            raise ValueError("SIP nominal delay does not match the source access tier")
+        return self
+
+
+class USHistoricalOrigin(Contract):
+    series_id: str = Field(min_length=1, max_length=128)
+    input_sha256: tuple[str, ...] = Field(min_length=1)
+    receipt_cutoff: AwareDatetime | None = None
+    revision_floor: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def validate_digests(self):
+        if self.revision_floor is not None and (
+            self.receipt_cutoff is None or self.revision_floor > self.receipt_cutoff
+        ):
+            raise ValueError("historic revision clock must be within the registered receipts")
+        if self.input_sha256 != tuple(sorted(set(self.input_sha256))) or any(
+            len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value)
+            for value in self.input_sha256
+        ):
+            raise ValueError("historic source requires distinct original checksums")
+        return self
+
+    def receipts_at(self, snapshot_at: datetime, market_at: datetime, received_by=None):
+        if self.receipt_cutoff is None:
+            return received_by
+        bound = (
+            self.receipt_cutoff if market_at == snapshot_at else min(self.receipt_cutoff, market_at)
+        )
+        return min(received_by, bound) if received_by is not None else bound
+
+
+class USPhaseCoverage(Contract):
+    phase: str
+    slots: int = Field(ge=0)
+    priced: int = Field(ge=0)
+    no_eligible_price: int = Field(ge=0)
+    halted: int = Field(ge=0)
+    unknown: int = Field(ge=0)
+    not_due: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def counted_grid(self):
+        if (
+            self.slots
+            != self.priced + self.no_eligible_price + self.halted + self.unknown + self.not_due
+        ):
+            raise ValueError("coverage totals do not account for every slot")
+        return self
+
+
+class USCoverage(Contract):
+    timeframe: Timeframe
+    clock: Literal["NOMINAL", "RECORDED_RECEIPTS"]
+    nominal_delay_minutes: int = Field(ge=0, le=120)
+    last_price_end_at: AwareDatetime | None
+    latest_evidence_at: AwareDatetime | None
+    contiguous_start_at: AwareDatetime | None
+    contiguous_end_at: AwareDatetime | None
+    phases: tuple[USPhaseCoverage, ...]
+
+
 class Provenance(Contract):
     provider: str
     feed: str
@@ -314,12 +503,23 @@ class Provenance(Contract):
     nominal_session_delay_minutes: int | None = Field(
         None, ge=0, le=120, exclude_if=lambda value: value is None
     )
+    us_sip_clock: USSIPClock | None = Field(None, exclude_if=lambda value: value is None)
+    us_history: USHistoricalOrigin | None = Field(None, exclude_if=lambda value: value is None)
     alpaca_account_binding: str | None = Field(
         None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda value: value is None
     )
 
     @model_validator(mode="after")
     def fallback_source(self):
+        if self.us_history is not None and (not self.frozen_source or self.alpaca_account_binding):
+            raise ValueError("historic imports cannot carry live source authorization")
+        if self.us_sip_clock is not None and (
+            self.provider != "alpaca"
+            or self.feed != "sip"
+            or self.session_profile != "nyse-arca-23h-v1"
+            or self.nominal_session_delay_minutes != self.us_sip_clock.nominal_delay_minutes
+        ):
+            raise ValueError("SIP source clock is inconsistent with snapshot provenance")
         if self.alpaca_account_binding and (
             self.provider != "alpaca"
             or self.feed != "sip"
@@ -525,7 +725,11 @@ class USMinuteCoverage(Contract):
 
     @model_validator(mode="after")
     def valid_coverage(self):
-        policy = self.instrument.us_equity_calendar
+        policy = self.instrument.us_equity_calendar or (
+            self.instrument.us_archive_calendar.profile
+            if self.instrument.us_archive_calendar
+            else None
+        )
         starts = tuple(row.start_at for row in self.no_trade_intervals)
         sessions = set(self.sessions)
         if (
@@ -615,7 +819,7 @@ class MarketDataBundle(Contract):
     def valid_bundle(self):
         if not self.bars or len(self.bars) != len(self.raw_bars):
             raise ValueError("nonempty raw and analysis bars must have equal length")
-        if policy := self.instrument.scoped_us_calendar:
+        if policy := self.instrument.us_session_profile:
             if (
                 self.provenance.session_profile != policy
                 or not self.provenance.calendar_version.startswith(f"{policy}/")
@@ -626,6 +830,8 @@ class MarketDataBundle(Contract):
                 for bar, raw in zip(self.bars, self.raw_bars, strict=True)
             ):
                 raise ValueError("raw and analysis bars disagree on US trading session dates")
+        if self.instrument.us_archive_calendar and not self.provenance.frozen_source:
+            raise ValueError("archive venue schedules are for frozen replay only")
         if self.instrument.us_native_index_calendar and (
             not self.instrument.identity_verified
             or self.provenance.feed != "yahoo-index"
@@ -659,13 +865,23 @@ class MarketDataBundle(Contract):
                     raise ValueError("native VIX bar does not match its publication window")
         if self.native_index_boundary_points:
             stamps = tuple(row.source_at for row in self.native_index_boundary_points)
+            archive = self.instrument.us_archive_calendar
+            archive_ends = (
+                {(s.day, w.end_at) for s in archive.sessions for w in s.windows}
+                if archive and archive.index_definition
+                else None
+            )
             if (
-                not self.instrument.us_native_index_calendar
+                (not self.instrument.us_native_index_calendar and archive_ends is None)
                 or stamps != tuple(sorted(set(stamps)))
                 or any(
                     row.nominal_at > self.as_of
                     or row.observed_at > self.provenance.fetched_at
                     or row.session_date not in self.sessions
+                    or (
+                        archive_ends is not None
+                        and (row.session_date, row.source_at) not in archive_ends
+                    )
                     for row in self.native_index_boundary_points
                 )
             ):
@@ -707,7 +923,10 @@ class MarketDataBundle(Contract):
             raise ValueError("intraday data requires explicit expected bar intervals")
         empty_starts = {row.start_at for row in self.no_trade_intervals}
         if self.no_trade_intervals:
-            if self.instrument.us_equity_calendar is None:
+            if (
+                self.instrument.us_equity_calendar is None
+                and self.instrument.us_archive_calendar is None
+            ):
                 raise ValueError("no-trade interval receipts require an exchange-hours US series")
             expected = set(self.expected_bar_starts)
             occupied = {bar.start_at for bar in self.bars}
@@ -792,6 +1011,9 @@ class AnalysisRequest(Contract):
     mode: Literal["LIVE", "FROZEN_DATA_REPLAY", "POINT_IN_TIME_REPLAY"] = "LIVE"
     start: date | None = None
     end: date | None = None
+    window_policy: Literal["us-trading-dates-v1"] | None = Field(
+        None, exclude_if=lambda value: value is None
+    )
     bar_end_at: AwareDatetime | None = Field(None, exclude_if=lambda value: value is None)
     anchor: date | None = None
     anchor_at: AwareDatetime | None = None
@@ -823,6 +1045,10 @@ class AnalysisRequest(Contract):
 
     @model_validator(mode="after")
     def valid_range(self):
+        if self.window_policy and (
+            self.mode != "FROZEN_DATA_REPLAY" or self.start is None or self.end is None
+        ):
+            raise ValueError("the trading-date window requires a frozen replay and date bounds")
         if self.evidence_as_of is not None and (
             self.mode != "LIVE" or self.evidence_as_of < self.as_of
         ):

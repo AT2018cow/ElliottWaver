@@ -28,6 +28,7 @@ from elliottwaver.visualization.brief_text import (
     diagnostic_text,
     diagonal_unplaced_line,
     direction_text,
+    equity_intraday_watch_text,
     feed_text,
     fifth_ending_line,
     flat_endpoint_line,
@@ -55,6 +56,9 @@ from elliottwaver.visualization.brief_text import (
     target_range_text,
     timeframe_text,
     us_core_close_text,
+    us_coverage_text,
+    us_equity_desk_text,
+    us_index_desk_text,
     us_scoped_phase_text,
     zigzag_ambiguity_lines,
     zigzag_c_evidence_line,
@@ -179,7 +183,10 @@ def _summary_lines(
     intraday = brief.index_context.intraday if brief.index_context else None
     if close := us_core_close_text(brief):
         yield close
-    if automatic and (is_index or brief.us_equity_calendar) and brief.timeframe == "15m":
+    yield from us_equity_desk_text(brief)
+    yield from us_index_desk_text(brief)
+    yield from equity_intraday_watch_text(brief)
+    if automatic and (is_index or brief.us_equity_calendar) and brief.timeframe.endswith("m"):
         yield from intraday_update(brief)
         return
     if brief.index_decision:
@@ -336,6 +343,8 @@ def render_brief_summary(
     )
     if phase := us_scoped_phase_text(brief):
         console.print(phase, markup=False)
+    for coverage in us_coverage_text(brief):
+        console.print(coverage, markup=False)
     if brief.retrospective:
         console.print("模型结果为回顾性重算。", style="yellow")
     for line in _summary_lines(
@@ -364,6 +373,14 @@ def render_brief(
     )
     if phase := us_scoped_phase_text(brief):
         console.print(phase, markup=False)
+    for coverage in us_coverage_text(brief, details=True):
+        console.print(coverage, markup=False)
+    for line in us_equity_desk_text(brief, details=True):
+        console.print(line, markup=False)
+    for line in us_index_desk_text(brief, details=True):
+        console.print(line, markup=False)
+    for line in equity_intraday_watch_text(brief, details=True):
+        console.print(line, markup=False)
     if brief.evidence_as_of is not None:
         console.print(f"实时证据截止 {brief.evidence_as_of.isoformat()}", markup=False)
     if intraday:

@@ -349,6 +349,28 @@ def test_halt_receipt_grounds_frozen_slot_without_backdating_or_replacing_a_conf
     assert unresolved.missing_index(0).status == "INCOMPLETE_DATA"
     assert not unresolved.halt_receipts
 
+    from elliottwaver.data.us_coverage import _stage_state
+    from elliottwaver.evaluation.session_grid import SessionEvidence, SessionSlot
+    from elliottwaver.schemas.market import NoTradeInterval
+
+    def coverage(start):
+        end = start + 15
+        empty = NoTradeInterval(
+            start_at=at(start),
+            end_at=at(end),
+            session_date=DAY,
+            available_at=at(end + 15),
+            observed_at=observed,
+            receipt_sha256="a" * 64,
+            halt_evidence_ids=(halt.evidence_id,),
+        )
+        source = bundle.model_copy(update={"no_trade_intervals": (empty,)})
+        slot = SessionSlot(DAY, at(start), at(end), at(end + 15))
+        return _stage_state(SessionEvidence(source), slot, at(80), observed)[0]
+
+    assert coverage(15) == "NO_ELIGIBLE_PRICE"  # halt at minute 25 covers only five of 15
+    assert coverage(30) == "HALTED"
+
 
 @pytest.mark.parametrize("account", [None, "a" * 64])
 def test_halt_covers_cached_missing_minutes_without_a_retroactive_aggregate(

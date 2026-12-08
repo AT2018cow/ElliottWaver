@@ -152,6 +152,37 @@ def _clock(value):
     return parsed
 
 
+def historical_effects_receipt(path, at):
+    if path is None:
+        return {"status": "NOT_LINKED"}
+    try:
+        payload = json.loads(Path(path).read_bytes())
+        recorded = payload.pop("result_sha256")
+        if (
+            payload["schema_version"] != "us23h-historical-effects-v1"
+            or payload["mode"] != "FROZEN_DATA_REPLAY"
+            or payload["forecast_status"] != "NOT_AN_APPROVAL"
+            or recorded != digest(payload)
+            or _clock(payload["market_through"]) > at
+        ):
+            raise ValueError("historical evidence identity, mode or cutoff differs")
+        return {
+            "status": "HISTORICAL_NOT_APPROVAL",
+            "result_sha256": recorded,
+            "source_matches_current": payload["package_sha256"] == package_source_digest(),
+            "market_through": payload["market_through"],
+            "manifest_sha256": payload["manifest_sha256"],
+            "coverage": payload["coverage"],
+            "accuracy": payload["accuracy"],
+            "accuracy_by_phase": payload["accuracy_by_phase"],
+            "groups": payload["groups"],
+            "opening_confirmation": payload["opening_confirmation"],
+            "execution": payload["execution"],
+        }
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise InputError(f"US23H_HISTORICAL_RECEIPT_INVALID: {exc}") from exc
+
+
 def _matches_slot(row, slot):
     return (
         row["session"] == str(slot.day)
@@ -381,6 +412,7 @@ def us23h_support(
     shadow_result=None,
     shadow_seal=None,
     recognition_result=None,
+    historical_result=None,
 ) -> dict:
     if bool(seal_path) != bool(audit_path):
         raise InputError("provide both --us23h-seal and --us23h-audit")
@@ -442,6 +474,7 @@ def us23h_support(
         "full_offline_and_package": validation,
         "offline_suite": offline,
         "installed_candidate": installed,
+        "historical_effects": historical_effects_receipt(historical_result, at),
         "account_and_forward": {
             "status": "AUDIT_SUMMARY_ONLY" if seal_id else "NOT_LINKED",
             "seal_id": seal_id,

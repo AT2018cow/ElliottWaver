@@ -11,6 +11,7 @@ from elliottwaver.data.calendar import (
     instrument_bar_window,
     intraday_delay,
     load_calendar,
+    scoped_snapshot_delay,
     session_date_at,
     week_key,
 )
@@ -63,7 +64,7 @@ def daily_window(
     market = bundle.instrument.market
     if (
         bundle.instrument.continuous_calendar is not None
-        or bundle.instrument.scoped_us_calendar is not None
+        or bundle.instrument.us_session_profile is not None
     ):
         return instrument_bar_window(session, bundle.instrument, buffer)
     if (
@@ -88,7 +89,7 @@ def covers_daily_session(
     windows = {(opened, closed)}
     if (
         bundle.instrument.market == "US"
-        and bundle.instrument.scoped_us_calendar is None
+        and bundle.instrument.us_session_profile is None
         and (
             bundle.provenance.provider in {"alpaca", "synthetic_demo", "synthetic_fixture"}
             or bundle.provenance.feed in {"yahoo", "yahoo-index", "massive-index"}
@@ -319,11 +320,19 @@ def aggregate_intraday(
 def as_weekly(bundle: MarketDataBundle) -> MarketDataBundle:
     if bundle.timeframe != "1d":
         raise DataError("Weekly aggregation requires daily input")
-    bars = weekly_bars(bundle.bars, bundle.sessions, week_start=bundle.instrument.week_start)
-    raw = weekly_bars(bundle.raw_bars, bundle.sessions, week_start=bundle.instrument.week_start)
+    days = bundle.sessions
+    if archive := bundle.instrument.us_archive_calendar:
+        days = tuple(
+            day
+            for day in days
+            if archive.first_day <= day - timedelta(days=day.weekday())
+            and day + timedelta(days=6 - day.weekday()) <= archive.last_day
+        )
+    bars = weekly_bars(bundle.bars, days, week_start=bundle.instrument.week_start)
+    raw = weekly_bars(bundle.raw_bars, days, week_start=bundle.instrument.week_start)
     if not bars:
         raise DataError("No complete weeks are available")
-    extended = bundle.instrument.scoped_us_calendar is not None
+    extended = bundle.instrument.us_session_profile is not None
     provenance = bundle.provenance.model_copy(
         update={
             "basis_date": bars[-1].session_date,
@@ -332,7 +341,7 @@ def as_weekly(bundle: MarketDataBundle) -> MarketDataBundle:
         }
     )
     groups = {}
-    for day in bundle.sessions:
+    for day in days:
         groups.setdefault(week_key(day, bundle.instrument.week_start), []).append(day)
     if extended:
         calendar = load_calendar(bundle.instrument, bundle.sessions[0], bundle.sessions[-1])
@@ -500,7 +509,7 @@ def resample_bundle(
     target_timeframe: str,
     *,
     as_of: datetime | None = None,
-    buffer_minutes: int = 0,
+    buffer_minutes: int | None = None,
     calendar: TradingCalendar | None = None,
 ) -> MarketDataBundle:
     """Derive a coarser intraday/daily background from the same source bundle."""
@@ -511,9 +520,43 @@ def resample_bundle(
     if source_timeframe == "1d" and target_timeframe == "1w":
         return as_weekly(bundle)
     cutoff = as_of or bundle.as_of
-    extended = bundle.instrument.scoped_us_calendar is not None
+    extended = bundle.instrument.us_session_profile is not None
+    if buffer_minutes is None:
+        buffer_minutes = scoped_snapshot_delay(bundle) or 0
     if extended:
         cutoff = min(cutoff, bundle.as_of)
+        if (origin := bundle.provenance.us_history) and origin.receipt_cutoff is not None:
+            received = origin.receipts_at(bundle.as_of, cutoff)
+            if origin.revision_floor is not None and received < origin.revision_floor:
+                raise DataError("US_HISTORY_REVISION_REWIND_UNAVAILABLE: use the original versions")
+            if received < origin.receipt_cutoff:
+                pairs = available_pairs(bundle.bars, bundle.raw_bars, cutoff, observed_by=received)
+                if not pairs:
+                    raise NoCompletePeriods(
+                        "Not enough historical receipts for background aggregation"
+                    )
+                prices, raw_prices = zip(*pairs, strict=True)
+                bundle = bundle.model_copy(
+                    update={
+                        "bars": prices,
+                        "raw_bars": raw_prices,
+                        "no_trade_intervals": tuple(
+                            row for row in bundle.no_trade_intervals if row.usable_at <= received
+                        ),
+                        "native_index_boundary_points": tuple(
+                            row
+                            for row in bundle.native_index_boundary_points
+                            if row.observed_at <= received
+                        ),
+                        "provenance": bundle.provenance.model_copy(
+                            update={
+                                "us_history": origin.model_copy(
+                                    update={"receipt_cutoff": received}
+                                ),
+                            }
+                        ),
+                    }
+                )
         if target_timeframe == "1w":
             return as_weekly(
                 resample_bundle(
@@ -687,7 +730,7 @@ def background_bundle(
     """Use the source's native daily bars for the hourly brief's background."""
     if target_timeframe != "1d":
         return resample_bundle(bundle, target_timeframe, as_of=as_of)
-    if bundle.instrument.scoped_us_calendar is not None:
+    if bundle.instrument.us_session_profile is not None:
         return resample_bundle(bundle, "1d", as_of=as_of)
     pairs = available_pairs(bundle.daily_context, bundle.raw_daily_context, as_of)
     if not pairs:

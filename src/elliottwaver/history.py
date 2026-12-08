@@ -30,6 +30,11 @@ def lineage_key(brief: Brief) -> str:
             brief.engine_version,
             *([brief.us_equity_calendar] if brief.us_equity_calendar else []),
             *([brief.us_native_index_calendar] if brief.us_native_index_calendar else []),
+            *(
+                [brief.us_archive_profile, brief.us_archive_series]
+                if brief.us_archive_profile
+                else []
+            ),
         ]
     )
 
@@ -39,14 +44,18 @@ def base_lineage_key(brief: Brief) -> str:
     return _symbol_lineage(
         brief.symbol,
         brief.retrospective,
-        brief.us_equity_calendar or brief.us_native_index_calendar,
+        (
+            digest([brief.us_archive_profile, brief.us_archive_series])
+            if brief.us_archive_profile
+            else brief.us_equity_calendar or brief.us_native_index_calendar
+        ),
     )
 
 
 def _symbol_lineage(
     symbol: str,
     retrospective: bool,
-    calendar: USEquityCalendar | USNativeIndexCalendar | None = None,
+    calendar: str | None = None,
 ) -> str:
     fields = [symbol]
     if retrospective:
@@ -177,6 +186,7 @@ class HistoryStore:
                     "last_bar_available_at",
                     "us_equity_calendar",
                     "us_native_index_calendar",
+                    "us_archive_profile",
                 ):
                     if column not in columns:
                         db.execute(f"ALTER TABLE briefs ADD COLUMN {column} TEXT")
@@ -389,10 +399,18 @@ class HistoryStore:
             except (OSError, ValueError, DataError):
                 continue
             intraday = brief.index_context.intraday if brief.index_context is not None else None
-            if at is None or at > visible_by or intraday is None:
+            if at is None or at > visible_by:
                 continue
             lifecycle = next(
-                (t.lifecycle for t in intraday.tracks if t.plan_digest == plan_key), None
+                (
+                    t.lifecycle
+                    for t in (
+                        *(intraday.tracks if intraday else ()),
+                        *brief.equity_independent_tracks,
+                    )
+                    if t.plan_digest == plan_key
+                ),
+                None,
             )
             if lifecycle is None or lifecycle.observation.state in WAIT_STATES:
                 continue
@@ -504,8 +522,8 @@ class HistoryStore:
                 (brief_digest, lineage_key, base_lineage_key, symbol, market_asof, as_of,
                  observed_at, source_snapshot_id, report_path, mode, timeframe, feed,
                  adjustment, last_bar_end_at, last_bar_id, last_bar_available_at, us_equity_calendar,
-                 us_native_index_calendar)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 us_native_index_calendar, us_archive_profile)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(brief_digest) DO NOTHING
                 """,
                 (
@@ -529,6 +547,7 @@ class HistoryStore:
                     else None,
                     brief.us_equity_calendar,
                     brief.us_native_index_calendar,
+                    brief.us_archive_profile,
                 ),
             )
             if request_key is not None:
@@ -591,11 +610,15 @@ class HistoryStore:
                     ),
                 )
             context = brief.index_context
-            if context is not None and context.intraday is not None:
-                first_seen = (visible_at or datetime.now(UTC)).isoformat()
+            intraday = context.intraday if context is not None else None
+            first_seen = (visible_at or datetime.now(UTC)).isoformat()
+            if intraday is not None or brief.equity_independent_tracks:
                 formal_tracks = tuple(
                     track
-                    for track in context.intraday.tracks
+                    for track in (
+                        *(intraday.tracks if intraday else ()),
+                        *brief.equity_independent_tracks,
+                    )
                     if track.lifecycle is not None
                     and track.plan_digest is not None
                     and (brief.mode != "LIVE" or visible_at is not None)
@@ -631,6 +654,7 @@ class HistoryStore:
                         for event in track.lifecycle.transitions
                     ),
                 )
+            if intraday is not None:
                 db.executemany(
                     """
                     INSERT INTO intraday_index_alerts
@@ -658,11 +682,10 @@ class HistoryStore:
                                 }
                             ),
                         )
-                        for track in context.intraday.tracks
+                        for track in intraday.tracks
                         if track.status == "TRIGGERED" and track.lifecycle is None
                         for item in track.variants
-                        if item.method
-                        == (track.selected_method or context.intraday.selected_method)
+                        if item.method == (track.selected_method or intraday.selected_method)
                         and item.status == "TRIGGERED"
                         and item.transition_id is not None
                     ),
@@ -834,14 +857,6 @@ class HistoryStore:
         if timeframe is not None:
             clauses.append("timeframe = ?")
             values.append(timeframe)
-        if session is not None:
-            clauses.append(
-                {
-                    "exchange-23h": "us_equity_calendar IS NOT NULL",
-                    "native": "us_native_index_calendar IS NOT NULL",
-                    "regular": "us_equity_calendar IS NULL AND us_native_index_calendar IS NULL",
-                }[session]
-            )
         if retrospective is not None:
             clauses.append("base_lineage_key = ?")
             values.append(_symbol_lineage(symbol, retrospective, _calendar_for_session(session)))
@@ -852,6 +867,20 @@ class HistoryStore:
         if visible_by is None:
             values.append(limit)
         with closing(self._connect()) as db:
+            if session is not None:
+                archive_column = not self._read_only or any(
+                    row[1] == "us_archive_profile"
+                    for row in db.execute("PRAGMA table_info(briefs)")
+                )
+                clauses.append(
+                    {
+                        "exchange-23h": "us_equity_calendar IS NOT NULL",
+                        "native": "us_native_index_calendar IS NOT NULL",
+                        "regular": "us_equity_calendar IS NULL AND us_native_index_calendar IS NULL"
+                        + (" AND us_archive_profile IS NULL" if archive_column else ""),
+                        "archive": "us_archive_profile IS NOT NULL" if archive_column else "0",
+                    }[session]
+                )
             db.row_factory = sqlite3.Row
             rows = db.execute(
                 "SELECT * FROM briefs WHERE "

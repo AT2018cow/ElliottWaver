@@ -32,7 +32,7 @@ from elliottwaver.schemas.index_context import (
 )
 from elliottwaver.schemas.index_plan import IndexPlan, PublishedEquityLifecycle
 from elliottwaver.schemas.market import WICK_UNVERIFIED, MarketDataBundle
-from elliottwaver.timeframes import minutes
+from elliottwaver.timeframes import BACKGROUND_TIMEFRAMES, minutes
 from elliottwaver.util import digest
 
 METHODS = ("TOUCH", "CLOSE", "RETEST")
@@ -175,10 +175,11 @@ def verify_price_basis(
 ) -> tuple[str, tuple[date, ...], datetime | None]:
     daily = origin.daily
     underlying = daily.instrument
+    formation = plan.independent_equity
     if (
         (origin.plan_digest is not None and origin.plan_digest != digest(plan))
         or daily.snapshot_id != plan.input_snapshot_id
-        or daily.timeframe != "1d"
+        or daily.timeframe != (formation.formation_timeframe if formation else "1d")
         or underlying.canonical_symbol != plan.symbol
         or child.instrument.canonical_symbol != plan.symbol
         or underlying.currency != child.instrument.currency
@@ -209,6 +210,26 @@ def verify_price_basis(
             or daily.provenance.price_coordinate_id != plan.index_coordinate_id
         ):
             return "PRICE_BASIS_UNVERIFIED", (), None
+        if formation:
+            signal = daily.raw_bars[-1]
+            witness = next(
+                (
+                    (bar, raw)
+                    for bar, raw in available_pairs(child.bars, child.raw_bars, child.as_of)
+                    if (raw.start_at, raw.end_at, raw.session_date)
+                    == (signal.start_at, formation.signal_end_at, signal.session_date)
+                ),
+                None,
+            )
+            if witness is None or any(
+                incoming.bar_id != frozen.bar_id or incoming.range_source != "OHLC"
+                for incoming, frozen in zip(witness, (daily.bars[-1], signal), strict=True)
+            ):
+                return "PRICE_BASIS_UNVERIFIED", (), None
+            proof_at = max(origin.visible_at, bar_available(*witness, plan.mode == "LIVE"))
+            if proof_at > upper:
+                return "PRICE_BASIS_UNVERIFIED", (), None
+            return "SAME_FEED", (signal.session_date,), proof_at
         try:
             derived = background_bundle(child, "1d", as_of=child.as_of)
         except DataError:
@@ -330,6 +351,13 @@ def _check_track(
     if policy is None:
         return IntradayTrack(status="POLICY_NOT_FROZEN", **base)
     base["selected_method"] = policy.method
+    base["confirmation_timeframe"] = policy.confirmation_timeframe
+    if child.timeframe != policy.confirmation_timeframe:
+        return IntradayTrack(status="TRACKING_TIMEFRAME_MISMATCH", **base)
+    duration = int(policy.confirmation_timeframe[:-1])
+    stale = f"STALE_{policy.confirmation_timeframe.upper()}"
+    missing = f"MISSING_{policy.confirmation_timeframe.upper()}_SLOT"
+    background_pending = f"BACKGROUND_{policy.background_timeframe.upper()}_NOT_READY"
     basis, basis_days, proof_at = verify_price_basis(plan, origin, child, observed_cutoff=ready)
     if basis == "PRICE_BASIS_UNVERIFIED":
         return IntradayTrack(status=basis, **base)
@@ -386,7 +414,7 @@ def _check_track(
     idle_quality = (
         "RECEIPT_NOT_VISIBLE"
         if child.bars[-1].start_at not in paired
-        else "STALE_15M"
+        else stale
         if ready - child.bars[-1].end_at > timedelta(minutes=policy.max_age_minutes)
         else None
     )
@@ -400,7 +428,7 @@ def _check_track(
         if (row.usable_at if live or row.halt_evidence_ids else row.available_at) <= ready
     }
     results = {}
-    quality = idle_quality or ("BACKGROUND_60M_NOT_READY" if not hours else None)
+    quality = idle_quality or (background_pending if not hours else None)
     prefix_at = max(issue, proof_at or issue)
     stopped = False
     breakout_at = None
@@ -408,7 +436,7 @@ def _check_track(
     for session in calendar.sessions:
         if session.date not in scheduled:
             continue
-        for opened, closed in intraday_windows(session, 15):
+        for opened, closed in intraday_windows(session, duration):
             if (
                 opened < scan_from
                 or closed > plan.activation_deadline
@@ -424,7 +452,7 @@ def _check_track(
                     )
                     if prefix_at <= plan.activation_deadline:
                         continue
-                quality = "MISSING_15M_SLOT"
+                quality = missing
                 stopped = True
                 break
             bar, raw = item
@@ -490,7 +518,7 @@ def _check_track(
                         else "STALE_CROSSING"
                         if prefix_at - closed > timedelta(minutes=policy.max_age_minutes)
                         else "CHASE_LIMIT"
-                        if bar.close > plan.max_entry_index_price
+                        if plan.beyond_chase_limit(bar.close)
                         else "TRIGGERED"
                     )
                     results[method] = IntradayVariant(
@@ -505,7 +533,7 @@ def _check_track(
                         ),
                     )
             elif touches:
-                quality = "BACKGROUND_60M_NOT_READY"
+                quality = background_pending
             if closes and not stops and breakout_at is None:
                 breakout_at, breakout_end = prefix_at, closed
             if stops:
@@ -523,11 +551,11 @@ def _check_track(
         "AMBIGUOUS"
         if match is not None and match.status == "AMBIGUOUS"
         else quality
-        if quality in {"PARENT_INVALIDATED", "MISSING_15M_SLOT", WICK_UNVERIFIED}
+        if quality in {"PARENT_INVALIDATED", missing, WICK_UNVERIFIED}
         else "PARENT_EXPIRED"
         if ready > plan.activation_deadline
         else idle_quality
-        if idle_quality in {"STALE_15M", "RECEIPT_NOT_VISIBLE"}
+        if idle_quality in {stale, "RECEIPT_NOT_VISIBLE"}
         else match.status
         if match
         else quality or "WAITING"
@@ -538,7 +566,7 @@ def _check_track(
             status = observation.state
         elif observation.quality != "OK":
             status = observation.reason
-        elif status not in {"BACKGROUND_60M_NOT_READY", "STALE_15M", "RECEIPT_NOT_VISIBLE"}:
+        elif status not in {background_pending, stale, "RECEIPT_NOT_VISIBLE"}:
             status = "WAITING"
     return IntradayTrack(status=status, variants=states, **base)
 
@@ -555,7 +583,9 @@ def build_intraday_tracking(
 ) -> IndexIntraday:
     if hourly is None:
         try:
-            hourly = background_bundle(prepared, "60m", as_of=brief.as_of)
+            hourly = background_bundle(
+                prepared, BACKGROUND_TIMEFRAMES[prepared.timeframe], as_of=brief.as_of
+            )
         except DataError:
             hourly = None
     live = brief.mode == "LIVE"
@@ -566,9 +596,9 @@ def build_intraday_tracking(
         if live
         else brief.as_of
     )
-    evidence = {("15m", prepared.snapshot_id): _input(prepared, live=live)}
+    evidence = {(prepared.timeframe, prepared.snapshot_id): _input(prepared, live=live)}
     if hourly is not None:
-        evidence[("60m", hourly.snapshot_id)] = _input(hourly, live=live)
+        evidence[(hourly.timeframe, hourly.snapshot_id)] = _input(hourly, live=live)
     latest = (
         {track.horizon: track for track in parent.index_guidance.tracks}
         if parent and parent.index_guidance
@@ -595,7 +625,9 @@ def build_intraday_tracking(
         elif origin is None or (origin.plan_digest is not None and origin.plan_digest != identity):
             status = "PARENT_RECEIPT_UNAVAILABLE"
         else:
-            evidence[("1d", origin.daily.snapshot_id)] = _input(origin.daily, live=live)
+            evidence[(origin.daily.timeframe, origin.daily.snapshot_id)] = _input(
+                origin.daily, live=live
+            )
             tracks.append(_check_track(plan, origin, prepared, hourly, ready, prior))
             continue
         tracks.append(

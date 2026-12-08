@@ -21,6 +21,7 @@ from elliottwaver.data.alpaca_provider import EXTENDED_MINUTE_PARSER_VERSION
 from elliottwaver.data.calendar import NEW_YORK, TradingCalendar, load_calendar
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
+from elliottwaver.data.us_extended import fetch_extended_equity
 from elliottwaver.data.us_market_evidence import select_official_close
 from elliottwaver.data.us_session_access import (
     USSessionQualification,
@@ -30,7 +31,7 @@ from elliottwaver.data.us_session_access import (
 from elliottwaver.errors import DataError, InputError
 from elliottwaver.evaluation.outcomes import live_legacy_window
 from elliottwaver.evaluation.session_grid import SessionSlot, calendar_slots
-from elliottwaver.schemas.market import Contract, MarketDataBundle
+from elliottwaver.schemas.market import AnalysisRequest, Contract, MarketDataBundle
 from elliottwaver.service import engine_rules_version
 from elliottwaver.util import atomic_write, canonical_json, digest, package_source_digest
 from elliottwaver.visualization.brief_formatter import read_brief_report_components, read_issuance
@@ -289,7 +290,8 @@ def seal_us23h_acceptance(
     if any(when >= minute_slots[0].start for minute_slots, _ in grids):
         raise InputError("the forward acceptance must be sealed before the first overnight open")
     if any(
-        subject.nominal_delay_minutes != settings.data.delayed_access_buffer_minutes
+        (clock := settings.data.sip_clock(subject.access)) is None
+        or subject.nominal_delay_minutes != clock.nominal_delay_minutes
         for subject in plan.subjects
     ):
         raise InputError(
@@ -366,6 +368,69 @@ def capture_us23h_closure(seal, settings, symbol, directory, *, now=None):
     with path.open("x", encoding="utf-8") as output:
         output.write(canonical_json(result) + "\n")
     return result
+
+
+def capture_us23h_source(
+    seal: US23HForwardSeal,
+    settings: Settings,
+    symbol: str,
+    timeframe: Literal["1m", "1d", "1w"],
+    *,
+    now: datetime | None = None,
+) -> str:
+    """Save source evidence for a sealed account before it is qualified to issue briefs."""
+    if timeframe not in {"1m", "1d", "1w"}:
+        raise InputError("sealed capture timeframe must be 1m, 1d or 1w")
+    at = now or datetime.now(UTC)
+    scope = next((row for row in seal.plan.subjects if row.symbol == symbol), None)
+    account = current_alpaca_account()
+    if (
+        at.utcoffset() is None
+        or scope is None
+        or account is None
+        or account != seal.account_binding
+        or settings.data.us_equity_feed != "alpaca"
+        or settings.data.us_feed != scope.feed
+        or (clock := settings.data.sip_clock(scope.access)) is None
+        or clock.nominal_delay_minutes != scope.nominal_delay_minutes
+        or any(getattr(seal, key) != value for key, value in _runner(settings).items())
+    ):
+        raise InputError("capture requires the registered environment, symbol and SIP account")
+    grids = [_grid(seal.plan, subject) for subject in seal.plan.subjects]
+    minute_slots, frames = grids[seal.plan.subjects.index(scope)]
+    requested = minute_slots if timeframe == "1m" else frames[timeframe]
+    grace = (
+        seal.plan.bar_receipt_grace_minutes if timeframe == "1m" else seal.plan.issue_grace_minutes
+    )
+    if (
+        seal.grid_digest != _grid_hash(seal.plan, grids)
+        or any(seal.sealed_at >= slots[0].start for slots, _ in grids)
+        or not any(
+            slot.nominal_at <= at <= slot.nominal_at + timedelta(minutes=grace)
+            for slot in requested
+        )
+    ):
+        raise InputError("capture is outside the registered receipt window")
+    instrument = scope.instrument().model_copy(update={"identity_verified": True})
+    request = AnalysisRequest(
+        symbol=symbol,
+        timeframe=timeframe,
+        feed="sip",
+        mode="LIVE",
+        as_of=at,
+        session="exchange-23h",
+        start=seal.plan.week_start,
+    )
+    bundle = fetch_extended_equity(request, settings, instrument, sealed_capture=(clock, account))
+    if (
+        not scope.matches(bundle, account_binding=account)
+        or bundle.provenance.us_sip_clock != clock
+        or bundle.timeframe != timeframe
+        or bundle.as_of != at
+        or bundle.provenance.fetched_at <= seal.sealed_at
+    ):
+        raise DataError("US_23H_CAPTURE_SCOPE_MISMATCH: source does not match the sealed capture")
+    return SnapshotStore(settings.cache.directory).save(bundle)
 
 
 def _closed_rows(seal, scope, daily, directory, at):
@@ -981,7 +1046,8 @@ def qualify_us23h_source(
         or current_alpaca_account() != seal.account_binding
         or settings.data.us_equity_feed != "alpaca"
         or settings.data.us_feed != scope.feed
-        or settings.data.delayed_access_buffer_minutes != scope.nominal_delay_minutes
+        or (clock := settings.data.sip_clock(scope.access)) is None
+        or clock.nominal_delay_minutes != scope.nominal_delay_minutes
     ):
         raise InputError("全时段资格需要同一封存后的 SIP 账户、标的、行情源和配置")
     audit = reconcile_us23h_acceptance(

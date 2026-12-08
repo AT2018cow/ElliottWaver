@@ -1,4 +1,4 @@
-"""Causal 15-minute lifecycle for scoped stock, ETF and native spot-index plans."""
+"""Causal lifecycle using the cadence frozen on scoped stock, ETF and spot-index plans."""
 
 from datetime import datetime, timedelta
 
@@ -43,16 +43,22 @@ def observe_equity_intraday(
 ) -> EquityIntradayLifecycle:
     """Read the complete eligible prefix in market order, without manufacturing an entry or fill."""
     policy, binding = plan.intraday_policy, plan.intraday_binding
-    if binding is None or policy is None or child.timeframe != "15m":
+    if binding is None or policy is None or child.timeframe != plan.confirmation_timeframe:
         raise DataError("EQUITY_PLAN_INTRADAY_UNSUPPORTED")
     if not compatible_scoped_intraday_series(plan, child) or (
         hourly is not None
-        and (hourly.timeframe != "60m" or not compatible_scoped_intraday_series(plan, hourly))
+        and (
+            hourly.timeframe != plan.intraday_background_timeframe
+            or not compatible_scoped_intraday_series(plan, hourly)
+        )
     ):
         raise DataError("EQUITY_PLAN_SOURCE_MISMATCH")
     if parent_visible_at > receipt_cutoff or basis_visible_at > receipt_cutoff:
         raise DataError("EQUITY_PLAN_EVIDENCE_NOT_VISIBLE")
     live = plan.mode == "LIVE"
+    down = plan.direction == "DOWN"
+    independent = plan.independent_equity is not None
+    entry_deadline = plan.daily_activation_cutoff if independent else plan.activation_deadline
     scan_from = max(plan.issued_at, parent_visible_at, binding.intraday_start_at)
     periods = plan.intraday_periods
     delay = plan.activation_nominal_available_at - plan.activation_deadline
@@ -80,6 +86,7 @@ def observe_equity_intraday(
     through = None
     breakout_end = None
     pending = None
+    background_wait = False
 
     for period_index, period in enumerate(periods):
         session = session_by_date.get(period.end_session)
@@ -94,7 +101,7 @@ def observe_equity_intraday(
         if observation.state in WAIT_STATES and period.end_session > last_entry_day:
             break
         last_price: tuple[Bar, Bar] | None = None
-        for opened, closed in intraday_windows(session, 15):
+        for opened, closed in intraday_windows(session, int(plan.confirmation_timeframe[:-1])):
             if opened < scan_from:
                 continue
             if through_bar_end_at is not None and closed > through_bar_end_at:
@@ -113,7 +120,7 @@ def observe_equity_intraday(
                 raw_id = None
                 witness = ("NO_TRADE", proof.receipt_sha256)
             else:
-                pending = "MISSING_15M_SLOT"
+                pending = f"MISSING_{plan.confirmation_timeframe.upper()}_SLOT"
                 break
             ready = max(ready, nominal, prefix_at)
             # A published revision may supersede an unactivated plan. No later
@@ -162,12 +169,22 @@ def observe_equity_intraday(
                 )
                 else None
             )
+            if (
+                independent
+                and pair is not None
+                and (
+                    observation.activation_at is None or pair[0].end_at >= observation.activation_at
+                )
+            ):
+                close_bar = pair[0]
 
             hard = any(_hit(condition, price, close_bar, ready) for condition in plan.invalidations)
             stage = any(_hit(condition, price, close_bar, ready) for condition in plan.stage_exits)
             if state in WAIT_STATES and ready > plan.daily_activation_cutoff:
                 hard = stage = False
-            target = price is not None and price.high >= plan.targets[0].low
+            target = price is not None and (
+                price.low <= plan.targets[0].high if down else price.high >= plan.targets[0].low
+            )
             if state == "TRIGGERED":
                 if target and (hard or stage):
                     state = "AMBIGUOUS"
@@ -183,22 +200,20 @@ def observe_equity_intraday(
                 elif target:
                     state, reason = "TARGET_REACHED", "INDEX_TARGET_REACHED"
             else:
-                above = price is not None and condition_hit(plan.trigger, price)
+                closes = price is not None and condition_hit(plan.trigger, price)
                 touches = price is not None and condition_hit(
-                    plan.trigger.model_copy(update={"side": "HIGH"}), price
+                    plan.trigger.model_copy(update={"side": "LOW" if down else "HIGH"}), price
                 )
                 retests = (
-                    above
+                    closes
                     and breakout_end is not None
                     and breakout_end <= opened
-                    and abs(price.low - plan.trigger.price) <= policy.retest_tolerance_points
+                    and abs((price.high if down else price.low) - plan.trigger.price)
+                    <= policy.retest_tolerance_points
                 )
-                crossing = {"TOUCH": touches, "CLOSE": above, "RETEST": retests}[policy.method]
-                intraday_hit = (
-                    crossing
-                    and plan.trigger.active_from <= ready <= plan.activation_deadline
-                    and ready - closed <= max_trigger_age
-                    and any(
+                crossing = {"TOUCH": touches, "CLOSE": closes, "RETEST": retests}[policy.method]
+                background_ready = (
+                    any(
                         bar.end_at <= closed
                         and ready - bar.end_at <= max_background_age
                         and bar.range_source == raw.range_source == "OHLC"
@@ -206,9 +221,20 @@ def observe_equity_intraday(
                         and bar_available(bar, raw, live) <= ready
                         for bar, raw in reversed(hourly_bars)
                     )
+                    if crossing
+                    else False
                 )
+                intraday_hit = (
+                    crossing
+                    and plan.trigger.active_from <= ready <= entry_deadline
+                    and ready - closed <= max_trigger_age
+                    and background_ready
+                )
+                if crossing and ready <= entry_deadline and independent:
+                    background_wait = not background_ready
                 full_close_hit = (
-                    at_close
+                    not independent
+                    and at_close
                     and session.date in full_entry_days
                     and ready <= plan.daily_activation_cutoff
                     and _hit(plan.trigger, price, close_bar, ready)
@@ -229,14 +255,19 @@ def observe_equity_intraday(
                     trade, raw = candidate
                     raw_id = raw.bar_id
                     # A gap opening beyond the cap is not a threshold-price entry.
-                    chase_price = max(trade.open, trade.close) if entry_at_touch else trade.close
-                    if chase_price > plan.max_entry_index_price:
+                    extreme = min if down else max
+                    chase_price = (
+                        extreme(trade.open, trade.close) if entry_at_touch else trade.close
+                    )
+                    if plan.beyond_chase_limit(chase_price):
                         state, reason = "CANCELLED", "INDEX_CHASE_LIMIT"
                     elif entry_at_touch and target:
                         state, reason = "AMBIGUOUS", "SAME_BAR_TRIGGER_AND_TARGET"
                     else:
                         entry_reference = (
-                            max(plan.trigger.price, trade.open) if entry_at_touch else trade.close
+                            extreme(plan.trigger.price, trade.open)
+                            if entry_at_touch
+                            else trade.close
                         )
                         due = periods[period_index + plan.holding_sessions - 1]
                         state = "TRIGGERED"
@@ -253,10 +284,10 @@ def observe_equity_intraday(
                             due_session=due.end_session,
                             due_at=due.end_at,
                             activation_target_distance=target_distance(
-                                plan.targets[0], entry_reference, plan.atr, "UP"
+                                plan.targets[0], entry_reference, plan.atr, plan.direction
                             ),
                         )
-                if above and ready <= plan.activation_deadline and breakout_end is None:
+                if closes and ready <= entry_deadline and breakout_end is None:
                     breakout_end = closed
 
             if at_close and state in WAIT_STATES and session.date == last_entry_day:
@@ -290,6 +321,8 @@ def observe_equity_intraday(
 
     if prefix:
         observation = observation.model_copy(update={"through_evidence": digest(prefix)})
+    if not pending and background_wait and observation.state in WAIT_STATES:
+        pending = f"BACKGROUND_{plan.intraday_background_timeframe.upper()}_NOT_READY"
     if pending:
         observation = observation.model_copy(update={"quality": "DATA_PENDING", "reason": pending})
     return EquityIntradayLifecycle(

@@ -18,6 +18,7 @@ from elliottwaver.data.periods import (
     covers_daily_session,
     intraday_windows,
 )
+from elliottwaver.data.us_index_series import qualified_archived_index
 from elliottwaver.engine.rules import (
     COMPOUND_PROOF,
     RUNNING_FLAT_PROOF,
@@ -30,6 +31,7 @@ from elliottwaver.evaluation.events import condition_hit
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.index_plan import (
     PLAN_BINDING_ID,
+    ArchiveIndexPlanBinding,
     ConfirmationEvidence,
     DevelopingEvidence,
     EquityPlanBinding,
@@ -52,6 +54,7 @@ from elliottwaver.schemas.index_plan import (
 from elliottwaver.schemas.market import WICK_UNVERIFIED, Bar, MarketDataBundle
 from elliottwaver.schemas.outlook import OutlookPeriod
 from elliottwaver.schemas.wave import PriceZone, WaveScenario
+from elliottwaver.timeframes import BACKGROUND_TIMEFRAMES
 from elliottwaver.util import digest
 
 if TYPE_CHECKING:
@@ -199,7 +202,12 @@ def index_observation_periods(
     start = max(signal_day, local_day)
     for extension in (75, 50, 30, 15):
         try:
-            calendar = load_calendar(bundle.instrument, start, start + timedelta(days=extension))
+            calendar = load_calendar(
+                bundle.instrument,
+                start,
+                start + timedelta(days=extension),
+                clip_to_coverage=bundle.instrument.us_archive_calendar is not None,
+            )
         except DataError:
             continue
         next_unknown = min(
@@ -215,13 +223,20 @@ def index_observation_periods(
             for session in calendar.sessions
             if signal_day < session.date < next_unknown and session.open_at >= issued_at
         )[:horizon]
-        if len(periods) >= horizon or (allow_partial and next_unknown != date.max):
+        if len(periods) >= horizon or (
+            allow_partial
+            and (next_unknown != date.max or bundle.instrument.us_archive_calendar is not None)
+        ):
             return periods, calendar.version
     return (), bundle.provenance.calendar_version
 
 
 def equity_plan_binding(
-    bundle: MarketDataBundle, issue: datetime, first_full_period: OutlookPeriod
+    bundle: MarketDataBundle,
+    issue: datetime,
+    first_full_period: OutlookPeriod,
+    *,
+    confirmation_minutes: int = 15,
 ) -> EquityPlanBinding | None:
     """Bind the full daily close and the first not-yet-open intraday slot separately."""
     profile = bundle.instrument.us_equity_calendar
@@ -237,7 +252,9 @@ def equity_plan_binding(
         or max(signal.usable_at, raw.usable_at) > issue
     ):
         return None
-    opening = _intraday_window(bundle, issue, first_full_period)
+    opening = _intraday_window(
+        bundle, issue, first_full_period, confirmation_minutes=confirmation_minutes
+    )
     if opening is None:
         return None
     start, partial = opening
@@ -279,7 +296,11 @@ def native_index_plan_binding(
 
 
 def _intraday_window(
-    bundle: MarketDataBundle, issue: datetime, first_full_period: OutlookPeriod
+    bundle: MarketDataBundle,
+    issue: datetime,
+    first_full_period: OutlookPeriod,
+    *,
+    confirmation_minutes: int = 15,
 ) -> tuple[datetime, OutlookPeriod | None] | None:
     signal, raw = bundle.bars[-1], bundle.raw_bars[-1]
     if bar_available(signal, raw, False) > issue:
@@ -295,7 +316,7 @@ def _intraday_window(
             (candidate, opened)
             for candidate in calendar.sessions
             if signal.session_date < candidate.date <= first_full_period.end_session
-            for opened, _ in intraday_windows(candidate, 15)
+            for opened, _ in intraday_windows(candidate, confirmation_minutes)
             if issue <= opened <= first_full_period.start_at
         ),
         None,
@@ -449,10 +470,15 @@ def build_index_guidance(
     policy_hash = policy.policy_hash_for(daily_buffer_minutes)
     is_full_session_equity = prepared.instrument.us_equity_calendar is not None
     native_calendar = prepared.instrument.us_native_index_calendar
+    archive_definition = qualified_archived_index(prepared)
     if is_full_session_equity:
         policy_hash = digest(["us-equity-full-session-plan-v1", policy_hash])
     elif native_calendar:
         policy_hash = digest([native_calendar, "last-complete-minute-close-v1", policy_hash])
+    elif archive_definition:
+        policy_hash = digest(
+            [prepared.instrument.us_session_profile, archive_definition, policy_hash]
+        )
     primary = brief.cards[0] if brief.cards else None
     case = (
         next((item for item in brief.outlook.cases if item.slot == "PRIMARY"), None)
@@ -545,16 +571,22 @@ def build_index_guidance(
     periods, calendar_id = (), prepared.provenance.calendar_version
     equity = None
     native_binding = None
+    archive_binding = None
     if not reason:
         periods, calendar_id = index_observation_periods(
             prepared,
             issue,
             policy.activation_sessions + policy.swing_sessions - 1,
-            allow_partial=bool(native_calendar),
+            allow_partial=bool(native_calendar or archive_definition),
         )
         if periods and is_full_session_equity:
             try:
-                equity = equity_plan_binding(prepared, issue, periods[0])
+                equity = equity_plan_binding(
+                    prepared,
+                    issue,
+                    periods[0],
+                    confirmation_minutes=int(policy.intraday_trigger_timeframe[:-1]),
+                )
             except DataError:
                 reason = "CALENDAR_UNAVAILABLE"
             if not equity and not reason:
@@ -566,6 +598,33 @@ def build_index_guidance(
                 reason = "CALENDAR_UNAVAILABLE"
             if not native_binding and not reason:
                 reason = "PRICE_BASIS_UNVERIFIED"
+        elif periods and archive_definition:
+            signal, raw = prepared.bars[-1], prepared.raw_bars[-1]
+            try:
+                session = load_calendar(
+                    prepared.instrument, signal.session_date, signal.session_date
+                ).session(signal.session_date)
+            except DataError:
+                reason = "CALENDAR_UNAVAILABLE"
+            else:
+                if (
+                    signal.range_source != "OHLC"
+                    or raw.range_source != "OHLC"
+                    or not covers_daily_session(
+                        signal, raw, prepared, session.date, session.open_at, session.close_at
+                    )
+                    or bar_available(signal, raw, False) > issue
+                ):
+                    reason = "PRICE_BASIS_UNVERIFIED"
+                else:
+                    archive_binding = ArchiveIndexPlanBinding(
+                        asset_id=prepared.instrument.instrument_id,
+                        publisher_series_id=archive_definition.publisher_series_id,
+                        session_profile=prepared.instrument.us_session_profile,
+                        calendar_evidence_sha256=archive_definition.calendar_evidence_sha256,
+                        close_rule=archive_definition.close_rule,
+                        signal_analysis_bar_id=signal.bar_id,
+                    )
     sizing = policy.sizing.get(brief.symbol)
     sizing_ready = sizing is not None and sizing.as_of <= brief.as_of <= sizing.valid_until
     count_evidence = (
@@ -598,10 +657,16 @@ def build_index_guidance(
             retest_tolerance_points=policy.retest_tolerance_points,
             max_age_minutes=policy.intraday_max_age_minutes,
             background_max_age_minutes=policy.background_max_age_minutes,
+            confirmation_timeframe=policy.intraday_trigger_timeframe if equity else "15m",
+            required_background_timeframe=(
+                BACKGROUND_TIMEFRAMES[policy.intraday_trigger_timeframe]
+                if equity and policy.intraday_trigger_timeframe != "15m"
+                else None
+            ),
         )
         last_activation = periods[policy.activation_sessions - 1]
         nominal = receipt_deadline = None
-        if equity is not None or native_calendar:
+        if equity is not None or native_calendar or archive_binding:
             nominal = last_activation.end_at + timedelta(minutes=daily_buffer_minutes)
             receipt_deadline = nominal + timedelta(minutes=policy.daily_receipt_grace_minutes)
         elif brief.feed in {"sina-index", "eastmoney-index", "yahoo-index", "massive-index"}:
@@ -631,6 +696,7 @@ def build_index_guidance(
                     *([equity] if equity else []),
                     *([native_calendar] if native_calendar else []),
                     *([native_binding] if native_binding else []),
+                    *([archive_binding] if archive_binding else []),
                     *(["daily-close-receipt-v1", nominal, receipt_deadline] if nominal else []),
                     *(
                         (PLAN_BINDING_ID, brief.engine_version, brief.config_hash)
@@ -678,6 +744,7 @@ def build_index_guidance(
             equity=equity,
             native_index_calendar=native_calendar,
             native_index_binding=native_binding,
+            archive_index=archive_binding,
         )
         state = _wait_state(plan, brief.latest_price)
         tracks.append(
@@ -744,13 +811,13 @@ def _with_distances(track: IndexTrack, price: float) -> IndexTrack:
     if track.plan is None:
         return track
     plan = track.plan
-    gap = plan.trigger.price - price
+    gap = (plan.trigger.price - price) * (1 if plan.direction == "UP" else -1)
     return track.model_copy(
         update={
             "trigger_distance_points": gap,
             "trigger_distance_atr": gap / plan.atr,
             "current_targets": tuple(
-                target_distance(z, price, plan.atr, "UP") for z in plan.targets
+                target_distance(z, price, plan.atr, plan.direction) for z in plan.targets
             ),
         }
     )
@@ -842,6 +909,25 @@ def transition_plan_digest(
 
 
 def compatible_plan_input(plan: IndexPlan, bundle: MarketDataBundle) -> bool:
+    if (binding := plan.archive_index) is not None:
+        definition = qualified_archived_index(bundle)
+        return bool(
+            definition
+            and bundle.timeframe == "1d"
+            and bundle.instrument.canonical_symbol == plan.symbol
+            and bundle.instrument.instrument_id == binding.asset_id
+            and bundle.instrument.us_session_profile == binding.session_profile
+            and bundle.provenance.calendar_version == plan.calendar_version
+            and bundle.provenance.feed == plan.feed
+            and (
+                definition.publisher_series_id,
+                definition.calendar_evidence_sha256,
+                definition.close_rule,
+            )
+            == (binding.publisher_series_id, binding.calendar_evidence_sha256, binding.close_rule)
+        )
+    if bundle.instrument.us_archive_calendar is not None:
+        return False
     if plan.intraday_binding is not None:
         return bundle.timeframe == "1d" and compatible_scoped_intraday_series(plan, bundle)
     if bundle.instrument.us_equity_calendar is not None:
@@ -947,6 +1033,10 @@ def observe_plan(
             plan.intraday_binding is not None
             and signal[0].bar_id != plan.intraday_binding.signal_analysis_bar_id
         )
+        or (
+            plan.archive_index is not None
+            and signal[0].bar_id != plan.archive_index.signal_analysis_bar_id
+        )
     ):
         quality = "NOT_COMPARABLE" if signal is None else "DATA_REVISED"
         return obs.model_copy(update={"quality": quality, "reason": quality}), ()
@@ -977,7 +1067,7 @@ def observe_plan(
             break
         nominal = (
             period.end_at + (plan.activation_nominal_available_at - plan.activation_deadline)
-            if plan.equity is not None or plan.native_index_calendar
+            if plan.equity is not None or plan.native_index_calendar or plan.archive_index
             else None
         )
         if nominal is not None and nominal > bundle.as_of:
@@ -1056,7 +1146,7 @@ def observe_plan(
                     status, reason = "INVALIDATED", "HARD_INVALIDATION"
                 elif stage:
                     status, reason = "STAGE_EXIT", "STAGE_EXIT"
-                elif triggered and bar.close > plan.max_entry_index_price:
+                elif triggered and plan.beyond_chase_limit(bar.close):
                     status, reason = "CANCELLED", "INDEX_CHASE_LIMIT"
                 elif triggered:
                     status, reason = "TRIGGERED", "CLOSE_TRIGGER"

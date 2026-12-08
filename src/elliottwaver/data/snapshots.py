@@ -122,9 +122,21 @@ class SnapshotStore:
         return identity
 
     def load(self, snapshot_id: str) -> MarketDataBundle:
-        directory = self._directory(snapshot_id)
+        return self.read_archive(self._directory(snapshot_id), snapshot_id)
+
+    @staticmethod
+    def read_archive(
+        directory: Path, snapshot_id: str, *, manifest_sha256: str | None = None
+    ) -> MarketDataBundle:
+        """Validate an archive without opening or creating a cache index beside it."""
         try:
-            manifest = json.loads((directory / "manifest.json").read_text())
+            contents = (directory / "manifest.json").read_bytes()
+            if (
+                manifest_sha256 is not None
+                and hashlib.sha256(contents).hexdigest() != manifest_sha256
+            ):
+                raise ValueError("archive manifest checksum mismatch")
+            manifest = json.loads(contents)
             expected_files = {"metadata.json", *(f"{field}.parquet" for field in SERIES_FIELDS)}
             if (
                 set(manifest) != {"schema_version", "snapshot_id", "files"}

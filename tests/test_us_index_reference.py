@@ -114,15 +114,17 @@ def test_one_symbol_runs_distinct_briefs_at_night_without_sharing_state(
             raise DataError("fixture index unavailable")
         if symbol == "SPY" and not native_failure:
             raise SourceError("fixture SIP unavailable")
-        return SimpleNamespace(brief=SimpleNamespace(status="OK"), source=None), None
+        return SimpleNamespace(
+            brief=SimpleNamespace(status="OK", us_equity_calendar=None), source=None
+        ), None
 
     monkeypatch.setattr(cli, "_run_brief_core", run)
     result = CliRunner().invoke(cli.app, ["SPX"])
     assert result.exit_code == (3 if native_failure else 0), result.output
     assert calls == [
-        ("SPX", "1d", "yahoo-index", None, None),
         ("SPY", "1d", "yahoo-index", "exchange-23h", "sip"),
         ("SPY", "15m", "yahoo-index", "exchange-23h", "sip"),
+        ("SPX", "1d", "yahoo-index", None, None),
     ]
     assert "等待下一条同系列行情" in result.stdout
     assert "不替代 SPX 点位" in result.stdout

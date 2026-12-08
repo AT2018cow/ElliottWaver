@@ -110,7 +110,7 @@ def missing_intervals(bundle: MarketDataBundle, start=None) -> tuple:
         bundle.bars[0].start_at,
         (bundle.expected_bar_starts[-1] if bundle.no_trade_intervals else bundle.bars[-1].start_at),
     )
-    return tuple(
+    gaps = tuple(
         stamp
         for stamp in bundle.expected_bar_starts
         if first <= stamp <= last
@@ -119,6 +119,18 @@ def missing_intervals(bundle: MarketDataBundle, start=None) -> tuple:
         and session_date_at(bundle.instrument, stamp) not in suspended
         and not (auction_sparse and sina_auction_empty(stamp))
     )
+    archive = bundle.instrument.us_archive_calendar
+    if archive is None or minutes(bundle.timeframe) is None:
+        return gaps
+    first_day = max(bundle.bars[0].session_date, start or bundle.bars[0].session_date)
+    last_day = bundle.bars[-1].session_date
+    zone = ZoneInfo(bundle.instrument.timezone)
+    unknown_days = (
+        datetime.combine(day, time.min, zone)
+        for day in archive.unverified_days
+        if first_day <= day < last_day
+    )
+    return tuple(sorted((*gaps, *unknown_days)))
 
 
 def proof_gap_times(bundle: MarketDataBundle, start=None) -> tuple[datetime, ...]:

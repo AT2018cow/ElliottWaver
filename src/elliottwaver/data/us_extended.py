@@ -35,7 +35,7 @@ from elliottwaver.data.source_cache import (
 from elliottwaver.data.us_equity_calendar import ARCA_23H_FIRST_SESSION
 from elliottwaver.data.us_market_evidence import USMarketEvidenceStore
 from elliottwaver.data.us_market_status import USStatusStore, halt_minute_coverage
-from elliottwaver.data.us_session_access import account_evidence_root
+from elliottwaver.data.us_session_access import USSessionQualification, account_evidence_root
 from elliottwaver.errors import DataError, InputError, SourceError
 from elliottwaver.schemas.market import (
     AnalysisRequest,
@@ -43,6 +43,7 @@ from elliottwaver.schemas.market import (
     MarketDataBundle,
     USHaltInterval,
     USMinuteCoverage,
+    USSIPClock,
 )
 from elliottwaver.timeframes import minutes
 from elliottwaver.util import atomic_write, canonical_json, digest
@@ -105,7 +106,6 @@ def _covers_session(
 
 
 def _acquire_window(
-    settings: Settings,
     instrument: Instrument,
     source: SourceBlockStore,
     key: str,
@@ -114,13 +114,13 @@ def _acquire_window(
     first: date,
     last: date,
     cutoff: datetime,
-    provider,
+    client,
     *,
+    clock: USSIPClock,
     renew_proofs: bool,
     knowledge_cutoff: datetime,
 ) -> set[tuple[date, date]]:
     blocks = source.latest_blocks(key, start=first, end=last)
-    client = provider or AlpacaProvider(settings.data, feed="sip")
     if configure_status := getattr(client, "with_status_evidence", None):
         client = configure_status(
             USStatusStore(
@@ -161,6 +161,10 @@ def _acquire_window(
             or updated.provenance.parser_version != EXTENDED_MINUTE_PARSER_VERSION
             or updated.provenance.adjustment != "provider_all"
             or updated.provenance.alpaca_account_binding != getattr(client, "account_binding", None)
+            or (
+                updated.provenance.us_sip_clock != clock
+                and (updated.provenance.us_sip_clock is not None or clock.access == "REALTIME_SIP")
+            )
             or updated.timeframe != "1m"
             or updated.as_of != cutoff
             or any(
@@ -208,7 +212,6 @@ def _acquire_window(
 
 def _fetch_windows(
     request: AnalysisRequest,
-    settings: Settings,
     instrument: Instrument,
     source: SourceBlockStore,
     key: str,
@@ -217,9 +220,10 @@ def _fetch_windows(
     final: datetime,
     provider,
     *,
+    clock: USSIPClock,
     refresh: bool,
 ) -> MarketDataBundle:
-    buffer = settings.data.delayed_access_buffer_minutes
+    buffer = clock.nominal_delay_minutes
     delay = timedelta(minutes=buffer)
     requested_period = "1d" if request.timeframe == "1w" else request.timeframe
     bars, raw, no_trades = [], [], []
@@ -277,7 +281,6 @@ def _fetch_windows(
                     right = following
             boundary = close if right == last else calendar.session(right).close_at
             verified_seams |= _acquire_window(
-                settings,
                 instrument,
                 source,
                 key,
@@ -287,6 +290,7 @@ def _fetch_windows(
                 right,
                 boundary + delay,
                 provider,
+                clock=clock,
                 renew_proofs=refresh,
                 knowledge_cutoff=request.knowledge_cutoff,
             )
@@ -371,6 +375,7 @@ def _fetch_windows(
             "fetched_at": latest_receipt,
             "calendar_version": calendar.version,
             "nominal_session_delay_minutes": buffer,
+            "us_sip_clock": clock,
             "requested_start": start,
             "requested_end": end,
             "coverage_start": bars[0].session_date,
@@ -417,8 +422,16 @@ def fetch_extended_equity(
     *,
     refresh: bool = False,
     provider=None,
+    qualification: USSessionQualification | None = None,
+    sealed_capture: tuple[USSIPClock, str] | None = None,
 ) -> MarketDataBundle:
     """Use one native minute series for all periods and keep the regular cache separate."""
+    if sealed_capture is not None and (
+        qualification or request.mode != "LIVE" or request.start is None
+    ):
+        raise InputError(
+            "sealed SIP capture requires a live request bounded by its registered week"
+        )
     end = request.end or session_date_at(instrument, request.as_of)
     history = (
         DEFAULT_INTRADAY_DAYS
@@ -430,9 +443,17 @@ def fetch_extended_equity(
     for day in (request.start, anchor):
         if day is not None:
             start = min(start, day - timedelta(days=settings.analysis.warmup_bars * 2))
+    if sealed_capture is not None:
+        start = request.start
     start = max(start, ARCA_23H_FIRST_SESSION)
     calendar = load_calendar(instrument, start, end)
-    buffer = settings.data.delayed_access_buffer_minutes
+    clock = (
+        sealed_capture[0]
+        if sealed_capture
+        else (qualification.clock if qualification else settings.data.sip_clock())
+    )
+    assert clock is not None
+    buffer = clock.nominal_delay_minutes
     delay = timedelta(minutes=buffer)
     cutoff = request.as_of
     if request.bar_end_at is not None:
@@ -455,6 +476,27 @@ def fetch_extended_equity(
     )
     provider = provider or AlpacaProvider(settings.data, feed="sip")
     binding = getattr(provider, "account_binding", None)
+    if sealed_capture is not None or clock.access == "REALTIME_SIP":
+        proof_account = (
+            sealed_capture[1]
+            if sealed_capture
+            else (qualification.account_binding if qualification else None)
+        )
+        if (
+            not proof_account
+            or proof_account != binding
+            or not instrument.identity_verified
+            or (
+                qualification is not None
+                and (
+                    qualification.instrument_id != instrument.instrument_id
+                    or qualification.symbol != instrument.canonical_symbol
+                )
+            )
+            or not (configure_clock := getattr(provider, "with_extended_clock", None))
+        ):
+            raise DataError("US_23H_SERIES_PAUSED: the selected real-time SIP scope is unverified")
+        provider = configure_clock(clock, proof_account=proof_account)
     if instrument.identity_verified:
         # A qualified ticker must still resolve to the same listing before using cached prices.
         verified = provider.verify_instrument(instrument)
@@ -470,6 +512,7 @@ def fetch_extended_equity(
             "1m",
             "provider_all",
             buffer,
+            *([clock.version, clock.access] if clock.access == "REALTIME_SIP" else []),
             *([binding] if binding is not None else []),
         ]
     )
@@ -481,7 +524,6 @@ def fetch_extended_equity(
         try:
             result = _fetch_windows(
                 request,
-                settings,
                 instrument,
                 source,
                 key,
@@ -489,6 +531,7 @@ def fetch_extended_equity(
                 sessions,
                 final,
                 provider,
+                clock=clock,
                 refresh=refresh,
             )
         except _AdjustedBasisChanged:
@@ -497,7 +540,6 @@ def fetch_extended_equity(
             atomic_write(state, canonical_json({"active": active, "pending": pending}))
             result = _fetch_windows(
                 request,
-                settings,
                 instrument,
                 source,
                 pending,
@@ -505,6 +547,7 @@ def fetch_extended_equity(
                 sessions,
                 final,
                 provider,
+                clock=clock,
                 refresh=False,
             )
         SnapshotStore(settings.cache.directory).save(result)

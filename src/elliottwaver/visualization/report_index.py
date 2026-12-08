@@ -51,6 +51,7 @@ def catalog_metadata(
     continuous: bool = False,
     us_equity_calendar: str | None = None,
     us_native_index_calendar: str | None = None,
+    us_archive_profile: str | None = None,
 ) -> dict:
     return {
         "timeframe": timeframe,
@@ -63,6 +64,7 @@ def catalog_metadata(
         "retrospective": retrospective,
         **({"continuous": True} if continuous else {}),
         **({"us_equity_calendar": us_equity_calendar} if us_equity_calendar else {}),
+        **({"us_archive_profile": us_archive_profile} if us_archive_profile else {}),
         **(
             {"us_native_index_calendar": us_native_index_calendar}
             if us_native_index_calendar
@@ -88,13 +90,17 @@ class ReportLink:
     continuous: bool = False
     us_equity_calendar: str | None = None
     us_native_index_calendar: str | None = None
+    us_archive_profile: str | None = None
 
     @property
     def scope(self) -> str | None:
-        return self.us_equity_calendar or self.us_native_index_calendar
+        return self.us_equity_calendar or self.us_native_index_calendar or self.us_archive_profile
 
     @property
     def scope_label(self) -> str:
+        if self.us_archive_profile:
+            fields = self.us_archive_profile.split(":")
+            return f"历史场所 {fields[2]}" if len(fields) == 4 else "历史场所"
         if self.us_native_index_calendar:
             return "原生 VIX 发布时段"
         return "23 小时" if self.us_equity_calendar else ""
@@ -164,13 +170,20 @@ def _read_link(directory: Path, kind: str) -> ReportLink | None:
             info.get("continuous", False),
             info.get("us_equity_calendar"),
             info.get("us_native_index_calendar"),
+            info.get("us_archive_profile"),
         )
     except (OSError, ValueError, TypeError, KeyError):
         return None
 
 
 def _daily_entry(entry: ReportLink, brief: "Brief", symbol_dir: Path) -> str:
-    from elliottwaver.visualization.brief_text import history_reading, price_text
+    from elliottwaver.visualization.brief_text import (
+        equity_intraday_watch_text,
+        history_reading,
+        price_text,
+        us_equity_desk_text,
+        us_index_desk_text,
+    )
     from elliottwaver.visualization.decision_text import (
         decision_reading,
         intraday_update,
@@ -179,6 +192,9 @@ def _daily_entry(entry: ReportLink, brief: "Brief", symbol_dir: Path) -> str:
 
     daily = brief.timeframe == "1d"
     lines = list(decision_reading(brief) if daily else intraday_update(brief))
+    lines[:0] = (
+        us_equity_desk_text(brief) + us_index_desk_text(brief) + equity_intraday_watch_text(brief)
+    )
     if daily:
         if previous := history_reading(brief):
             lines.append("与上次相比 · " + previous)
@@ -192,6 +208,11 @@ def _daily_entry(entry: ReportLink, brief: "Brief", symbol_dir: Path) -> str:
     rows = "".join(f"<li>{html.escape(line)}</li>" for line in lines)
     href = quote(entry.file.relative_to(symbol_dir).as_posix())
     links = [f'<a href="{href}">阅读原报告</a>']
+    if desk := brief.us_equity_desk:
+        for report_link in dict.fromkeys(p.report_link for p in desk.periods if p.report_link):
+            path = symbol_dir / report_link
+            if path.is_file():
+                links.append(f'<a href="{quote(report_link)}">引用的独立原报告</a>')
     if (entry.file.parent / "daily.html").is_file():
         chart = quote((entry.file.parent / "daily.html").relative_to(symbol_dir).as_posix())
         links.append(f'<a href="{chart}">看波浪图</a>')
@@ -241,6 +262,7 @@ def _verified_link(
             and (result.instrument.continuous_calendar is not None) == entry.continuous
             and brief.us_equity_calendar == entry.us_equity_calendar
             and brief.us_native_index_calendar == entry.us_native_index_calendar
+            and brief.us_archive_profile == entry.us_archive_profile
             and (
                 not independent_tool
                 or (
@@ -276,6 +298,12 @@ def _verified_link(
             and (result.instrument.continuous_calendar is not None) == entry.continuous
             and result.instrument.us_equity_calendar == entry.us_equity_calendar
             and result.instrument.us_native_index_calendar == entry.us_native_index_calendar
+            and (
+                result.instrument.us_session_profile
+                if result.instrument.us_archive_calendar
+                else None
+            )
+            == entry.us_archive_profile
         )
     except DataError:
         return False

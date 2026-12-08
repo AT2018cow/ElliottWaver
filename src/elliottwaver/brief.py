@@ -6,13 +6,18 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from elliottwaver.brief_grouping import grouping_followups
 from elliottwaver.brief_reading import make_reading, observation_references
 from elliottwaver.data.adjustment import adjust_from_issuance, provider_price_scale
-from elliottwaver.data.calendar import load_calendar, session_date_at, week_key
+from elliottwaver.data.calendar import (
+    load_calendar,
+    session_date_at,
+    snapshot_buffer_minutes,
+    week_key,
+)
 from elliottwaver.data.periods import (
     as_weekly,
     available_pairs,
@@ -22,6 +27,8 @@ from elliottwaver.data.periods import (
     intraday_gap_bounds,
 )
 from elliottwaver.data.quality import missing_intervals
+from elliottwaver.data.us_coverage import us_coverage
+from elliottwaver.data.us_index_series import qualified_archived_index
 from elliottwaver.data.us_market_evidence import select_official_close
 from elliottwaver.engine.classical_guidance import (
     attach_period_b_triangle_ratios,
@@ -108,6 +115,7 @@ class BriefRun:
     qualified: tuple[WaveScenario, ...] = ()
     ranked_before_display: tuple[WaveScenario, ...] = ()
     prior_pool_config_hashes: frozenset[str] = frozenset()
+    background_prepared: MarketDataBundle | None = None
 
 
 def _difference(primary: WaveScenario, alternate: WaveScenario) -> str:
@@ -740,9 +748,11 @@ def build_brief(
     model_issue: str | None = None,
     intraday_issued_at: datetime | None = None,
     outlook_issued_at: datetime | None = None,
+    summarize_short_history: bool = False,
 ) -> BriefRun:
     service = AnalysisService(settings)
     scoped = source.instrument.scoped_us_calendar is not None
+    archived = source.instrument.us_archive_calendar is not None
     request = service.with_receipt_cutoff(request, bundle=source if scoped else None)
     advanced = settings.analysis.engine_profile != "classic_v4"
     classical = settings.analysis.engine_profile == "classical_v1"
@@ -750,7 +760,7 @@ def build_brief(
         source.instrument.asset_type in {"INDEX", "CONTINUOUS"}
         or source.instrument.us_equity_calendar is not None
     )
-    buffer = settings.data.delayed_access_buffer_minutes
+    buffer = snapshot_buffer_minutes(source, settings.data.delayed_access_buffer_minutes)
     live_evidence = (classical or scoped) and request.mode == "LIVE"
     proof_at = request.knowledge_cutoff if live_evidence else request.as_of
     day_budget = (
@@ -793,7 +803,13 @@ def build_brief(
                 background_prepared = None
                 background_state_message = str(exc)
     prepared = prepare_bundle(request, analysis_source)
-    context = service.analyze_with_context(request, prepared, shared_budget=day_budget)
+    context = service.analyze_with_context(
+        request,
+        prepared,
+        shared_budget=day_budget,
+        summarize_short_history=summarize_short_history
+        and source.instrument.us_equity_calendar is not None,
+    )
     result = context.result
     issues = list(_issues(result))
     if model_issue:
@@ -946,6 +962,8 @@ def build_brief(
             )
     forecast_weekly = weekly_result
     active_models = tuple(models) if models is not None else ((model,) if model is not None else ())
+    if archived:
+        active_models = ()
     if active_models and not include_weekly and source.timeframe == request.timeframe == "1d":
         try:
             forecast_weekly = service.weekly_background(request, source)[0].result
@@ -1093,6 +1111,14 @@ def build_brief(
         ),
         us_equity_calendar=result.instrument.us_equity_calendar,
         us_native_index_calendar=result.instrument.us_native_index_calendar,
+        us_archive_profile=result.instrument.us_session_profile if archived else None,
+        us_archive_series=(
+            source.provenance.us_history.series_id
+            if source.provenance.us_history is not None
+            else result.instrument.instrument_id
+        )
+        if archived
+        else None,
         as_of=request.as_of,
         evidence_as_of=result.evidence_as_of,
         mode=request.mode,
@@ -1111,6 +1137,17 @@ def build_brief(
         adjustment=result.adjustment,
         daily_fallback=source.provenance.daily_fallback if result.timeframe == "1d" else None,
         us_core_close=close_view,
+        us_coverage=us_coverage(
+            prepared,
+            market=(
+                min(request.as_of, request.bar_end_at + timedelta(minutes=buffer))
+                if request.bar_end_at is not None
+                else request.as_of
+            ),
+            received=request.evidence_as_of,
+            through=request.end,
+            buffer_minutes=buffer,
+        ),
         latest_price=result.latest_price,
         last_bar_end_at=prepared.bars[-1].end_at,
         last_bar_id=prepared.bars[-1].bar_id,
@@ -1155,9 +1192,13 @@ def build_brief(
         decision_atr=float(indicators.atr[-1]) if math.isfinite(indicators.atr[-1]) else None,
         outcome_dates=outcome_dates,
     )
-    daily_subject = brief.timeframe == "1d" and (
-        prepared.instrument.asset_type == "INDEX"
-        or prepared.instrument.us_equity_calendar is not None
+    daily_subject = (
+        (not archived or qualified_archived_index(prepared) is not None)
+        and brief.timeframe == "1d"
+        and (
+            prepared.instrument.asset_type == "INDEX"
+            or prepared.instrument.us_equity_calendar is not None
+        )
     )
     competition = (
         compare_qualified_counts(context.qualified, prepared, settings.index_guidance)
@@ -1174,7 +1215,7 @@ def build_brief(
             settings.index_guidance,
             competition,
             counts,
-            settings.index_guidance_policy_hash,
+            settings.index_guidance.policy_hash_for(buffer),
             buffer,
         )
         brief = brief.model_copy(update={"index_decision": decision})
@@ -1204,6 +1245,7 @@ def build_brief(
         alternate_prepared=alternate_prepared,
         qualified=context.qualified,
         ranked_before_display=context.ranked_before_display,
+        background_prepared=background_prepared,
         prior_pool_config_hashes=frozenset(
             settings.computation_hash_at_display_limit(k) for k in range(1, 21)
         )

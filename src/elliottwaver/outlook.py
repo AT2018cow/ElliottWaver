@@ -37,6 +37,7 @@ def _intraday_periods(
                 prepared.instrument,
                 market_asof,
                 market_asof + timedelta(days=days),
+                clip_to_coverage=prepared.instrument.us_archive_calendar is not None,
             )
         except Exception as exc:  # calendar coverage can end before the requested window
             last_error = exc
@@ -93,6 +94,7 @@ def _schedule(
                 prepared.instrument,
                 market_asof,
                 market_asof + timedelta(days=days),
+                clip_to_coverage=prepared.instrument.us_archive_calendar is not None,
             )
         except Exception as exc:  # calendar coverage can end before the requested window
             last_error = exc

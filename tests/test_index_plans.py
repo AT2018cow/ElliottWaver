@@ -614,7 +614,7 @@ def equity_lifecycle_origin():
     return run, brief, tuple(track.plan for track in brief.index_guidance.tracks)
 
 
-def lifecycle_snapshot(run, plan, market_until, *, overrides=None, missing=(), late=None):
+def lifecycle_snapshot(run, plan, market_until, *, overrides=None, missing=(), late=None, frame=15):
     signal = run.prepared.bars[-1]
     instrument = run.prepared.instrument
     periods = plan.intraday_periods
@@ -631,7 +631,7 @@ def lifecycle_snapshot(run, plan, market_until, *, overrides=None, missing=(), l
             }
         )
         for daily in daily_signals
-        for start, end in intraday_windows(calendar.session(daily.session_date), 15)
+        for start, end in intraday_windows(calendar.session(daily.session_date), frame)
     ]
     first = plan.intraday_binding.intraday_start_at
     selected_days = {period.end_session for period in periods}
@@ -639,7 +639,7 @@ def lifecycle_snapshot(run, plan, market_until, *, overrides=None, missing=(), l
     for session in calendar.sessions:
         if session.date not in selected_days:
             continue
-        for start, end in intraday_windows(session, 15):
+        for start, end in intraday_windows(session, frame):
             if start < first or end + delay > market_until or start in missing:
                 continue
             low, high, price = (overrides or {}).get(
@@ -662,7 +662,7 @@ def lifecycle_snapshot(run, plan, market_until, *, overrides=None, missing=(), l
     return MarketDataBundle.model_validate(
         run.prepared.model_copy(
             update={
-                "timeframe": "15m",
+                "timeframe": f"{frame}m",
                 "as_of": market_until,
                 "bars": bars,
                 "raw_bars": bars,
@@ -692,6 +692,58 @@ def observe_equity_for_test(plan, source, *, cutoff=None):
         parent_visible_at=plan.issued_at,
         basis_visible_at=plan.issued_at,
     )
+
+
+@pytest.mark.parametrize(
+    ("frame", "background"), [(1, "5m"), (5, "60m"), (15, "60m"), (30, "60m"), (60, "1d")]
+)
+def test_equity_plan_uses_the_frozen_cadence_and_does_not_skip_missing_slots(
+    equity_lifecycle_origin,
+    frame,
+    background,
+):
+    run, _, (original, _) = equity_lifecycle_origin
+    first_period = original.periods[0]
+    first = first_period.start_at
+    plan = type(original).model_validate(
+        original.model_dump()
+        | {
+            "equity": original.equity.model_dump()
+            | {"intraday_start_at": first, "opening_partial_session": None},
+            "intraday_policy": original.intraday_policy.model_dump()
+            | {
+                "confirmation_timeframe": f"{frame}m",
+                "required_background_timeframe": background,
+            },
+        }
+    )
+    assert (
+        plan.confirmation_timeframe == f"{frame}m"
+        and plan.intraday_background_timeframe == background
+    )
+    cutoff = first + timedelta(minutes=2 * frame + 20)
+    source = lifecycle_snapshot(run, plan, cutoff, missing=(first,), frame=frame)
+    result = observe_equity_intraday(
+        plan,
+        source,
+        None,
+        receipt_cutoff=cutoff,
+        parent_visible_at=plan.issued_at,
+        basis_visible_at=plan.issued_at,
+    )
+    assert result.observation.quality == "DATA_PENDING"
+    assert result.observation.reason == f"MISSING_{frame}M_SLOT"
+    assert result.observation.activation_at is None and not result.transitions
+    wrong = source.model_copy(update={"timeframe": "1m" if frame != 1 else "15m"})
+    with pytest.raises(DataError, match="INTRADAY_UNSUPPORTED"):
+        observe_equity_intraday(
+            plan,
+            wrong,
+            None,
+            receipt_cutoff=cutoff,
+            parent_visible_at=plan.issued_at,
+            basis_visible_at=plan.issued_at,
+        )
 
 
 @pytest.mark.parametrize("relationship", ("SELF", "INDEX_TO_ETF"))
@@ -1128,6 +1180,107 @@ def test_late_equity_signal_uses_actual_prefix_receipt_clock(equity_lifecycle_or
     assert [event.to_state for event in after.transitions] == ["TRIGGERED"]
     assert after.observation.activation_at == first + timedelta(minutes=60)
     assert after.transitions[0].effective_at == first + timedelta(minutes=15)
+
+
+def test_live_independent_self_track_can_settle_after_its_publication(
+    equity_lifecycle_origin, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from elliottwaver import settlement
+    from elliottwaver.schemas.index_plan import EquityIntradayLifecycle, PlanObservation
+
+    run, _, (frozen, _) = equity_lifecycle_origin
+    plan = frozen.model_copy(update={"mode": "LIVE"})
+    known = plan.issued_at
+    readable = known + timedelta(seconds=1)
+    receipt_cutoff = readable + timedelta(minutes=2)
+    source = run.prepared.model_copy(
+        update={
+            "as_of": receipt_cutoff,
+            "provenance": run.prepared.provenance.model_copy(update={"frozen_source": False}),
+        }
+    )
+    origin = SimpleNamespace(
+        brief_digest="a" * 64,
+        mode="LIVE",
+        as_of=plan.decision_at,
+        evidence_as_of=known,
+        symbol=plan.symbol,
+        retrospective=False,
+        us_equity_calendar=plan.equity.session_profile,
+        us_native_index_calendar=None,
+        equity_independent_tracks=(),
+        index_context=None,
+        index_guidance=None,
+        input_snapshot_id=plan.input_snapshot_id,
+        equity_intraday_watch=SimpleNamespace(plans=(plan,)),
+    )
+    path = tmp_path / "brief.json"
+    path.touch()
+
+    class History:
+        def __init__(self, root, *, read_only):
+            self.path = path
+
+        def by_digest(self, identity):
+            return {"report_path": str(path)} if identity == origin.brief_digest else None
+
+        def load(self, row):
+            return origin
+
+        def equity_cancellation(self, *a, **k):
+            return None
+
+    monkeypatch.setattr(settlement, "HistoryStore", History)
+    monkeypatch.setattr(
+        settlement, "read_issuance", lambda path, brief: readable if brief is origin else known
+    )
+    monkeypatch.setattr(
+        settlement,
+        "SnapshotStore",
+        lambda root: SimpleNamespace(load=lambda identity: run.prepared),
+    )
+    monkeypatch.setattr(settlement.SettlementStore, "_record_plan_rows", lambda *args: None)
+    report = origin
+    monkeypatch.setattr(settlement, "read_brief_report", lambda *a, **k: (report, None))
+
+    def settle(plan_, track, parent, supplied, *, receipt_cutoff, cancellation):
+        assert plan_ == plan and parent.visible_at == readable and supplied is source
+        return {"readable": parent.visible_at}
+
+    monkeypatch.setattr(settlement, "settle_equity_intraday_track", settle)
+    store = settlement.SettlementStore(tmp_path)
+    with pytest.raises(DataError, match="OBSERVATION_UNCOVERED"):
+        store.settle_equity_intraday_guidance(origin, path, source, receipt_cutoff=known)
+    assert store.settle_equity_intraday_guidance(
+        origin, path, source, receipt_cutoff=receipt_cutoff
+    ) == [{"readable": readable}]
+    track = SimpleNamespace(
+        horizon=plan.horizon,
+        status="WAITING",
+        plan_id=plan.plan_id,
+        revision=plan.revision,
+        plan_digest=digest(plan),
+        origin_brief_digest=origin.brief_digest,
+        origin_readable_at=readable,
+        timeframe=plan.confirmation_timeframe,
+        lifecycle=EquityIntradayLifecycle(
+            snapshot_id=plan.input_snapshot_id, observation=PlanObservation()
+        ),
+    )
+    report = SimpleNamespace(
+        **(
+            vars(origin)
+            | {
+                "brief_digest": "b" * 64,
+                "equity_intraday_watch": None,
+                "equity_independent_tracks": (track,),
+            }
+        )
+    )
+    with pytest.raises(DataError, match="ORIGIN_MISMATCH"):
+        store.settle_equity_intraday_guidance(report, path, source, receipt_cutoff=receipt_cutoff)
 
 
 def test_spy_night_trigger_cannot_advance_spx_or_settle_its_report(

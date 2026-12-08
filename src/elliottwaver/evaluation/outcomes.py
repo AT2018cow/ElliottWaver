@@ -5,7 +5,12 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
 from elliottwaver.data.adjustment import adjust_from_issuance, adjust_to_basis
-from elliottwaver.data.calendar import load_calendar, session_label_cutoff, week_key
+from elliottwaver.data.calendar import (
+    load_calendar,
+    scoped_snapshot_delay,
+    session_label_cutoff,
+    week_key,
+)
 from elliottwaver.data.periods import (
     available_pairs,
     bar_available,
@@ -192,17 +197,18 @@ def scoped_following_periods(
     return tuple(result)
 
 
-def _scoped_delay(bundle: MarketDataBundle) -> int | None:
-    if bundle.instrument.scoped_us_calendar is None:
-        return None
-    return bundle.provenance.nominal_session_delay_minutes
-
-
 def _result_date_cutoff(bundle: MarketDataBundle, day: date) -> datetime:
-    delay = _scoped_delay(bundle)
+    delay = scoped_snapshot_delay(bundle)
     if delay is not None:
         return session_label_cutoff(bundle.instrument, day, delay)
     return session_label_cutoff(bundle.instrument, day)
+
+
+def _check_historical_revision(bundle, market_cutoff, receipt_cutoff):
+    if (origin := bundle.provenance.us_history) is not None and origin.revision_floor is not None:
+        known = origin.receipts_at(bundle.as_of, market_cutoff, receipt_cutoff)
+        if known < origin.revision_floor:
+            raise DataError("US_HISTORY_REVISION_REWIND_UNAVAILABLE: use the original versions")
 
 
 def outcome_window(
@@ -233,6 +239,7 @@ def outcome_window(
         else:
             through = outcome_as_of
             cutoff = _result_date_cutoff(bundle, through)
+        _check_historical_revision(bundle, min(cutoff, bundle.as_of), received_by or cutoff)
 
         def visible(analysis, original):
             pairs = available_pairs(
@@ -356,6 +363,9 @@ def outlook_window(
     elif outcome_as_of is not None:
         receipt_cutoff = _result_date_cutoff(bundle, outcome_as_of)
     cutoff = min(bundle.as_of, receipt_cutoff)
+    _check_historical_revision(
+        bundle, cutoff, receipt_cutoff if outcome_as_of is not None else None
+    )
     weekly = bundle.timeframe == "1w"
     qfq = bundle.provenance.adjustment == "basis_date_qfq"
     analyzed_daily = bundle.daily_context if weekly else bundle.bars
@@ -514,7 +524,7 @@ def outlook_window(
             and any(row.range_source != "OHLC" for d in period.sessions for row in daily_pairs[d])
         ):
             unverified_ranges.add(len(bars) - 1)
-    delay = _scoped_delay(bundle)
+    delay = scoped_snapshot_delay(bundle)
     return OutcomeWindow(
         dates,
         tuple(bars),
@@ -562,7 +572,7 @@ def live_legacy_window(
     dates = issuance_dates[:horizon]
     if bundle.timeframe not in {"1d", "1w"} or readable_at is None:
         return OutcomeWindow(dates, (None,) * len(dates), decision)
-    if bundle.instrument.scoped_us_calendar:
+    if bundle.instrument.us_session_profile:
         if not dates:
             return OutcomeWindow((), (), decision)
         periods = scoped_following_periods(bundle, decision, horizon, readable_at)
@@ -688,6 +698,9 @@ def intraday_outlook_window(
     elif outcome_as_of is not None:
         receipt_cutoff = _result_date_cutoff(bundle, outcome_as_of)
     bar_cutoff = min(bundle.as_of, receipt_cutoff)
+    _check_historical_revision(
+        bundle, bar_cutoff, receipt_cutoff if outcome_as_of is not None else None
+    )
     dates = tuple(period.end_session for period in selected)
     period_sessions = tuple(period.sessions for period in selected)
     starts = tuple(period.start_at for period in selected)
@@ -826,7 +839,7 @@ def intraday_outlook_window(
     if observed_end is not None:
         evidence_ends.append(observed_end)
     observed_end = max(evidence_ends, default=None)
-    delay = _scoped_delay(bundle)
+    delay = scoped_snapshot_delay(bundle)
     for index, period in enumerate(selected):
         slot = (period.start_at, period.end_at, period.end_session)
         if not calendar_ok or slot not in expected:

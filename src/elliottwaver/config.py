@@ -15,8 +15,8 @@ from elliottwaver.data.us_index_series import validate_reference_tools
 from elliottwaver.errors import InputError
 from elliottwaver.schemas.classical_guidance import GuidelineId
 from elliottwaver.schemas.index_plan import IndexSizingInput
-from elliottwaver.schemas.market import ContinuousCalendar, USSessionMode
-from elliottwaver.timeframes import Timeframe, normalize_timeframe
+from elliottwaver.schemas.market import ContinuousCalendar, USSessionMode, USSIPAccess, USSIPClock
+from elliottwaver.timeframes import IntradayTimeframe, Timeframe, normalize_timeframe
 from elliottwaver.util import canonical_json, digest
 
 
@@ -145,6 +145,9 @@ class DataConfig(Section):
     total_fetch_deadline_seconds: float = Field(120, gt=0, le=600)
     max_requests_per_second: float = Field(2, gt=0, le=8)
     delayed_access_buffer_minutes: int = Field(DEFAULT_DELAYED_ACCESS_BUFFER_MINUTES, ge=15, le=120)
+    us_realtime_sip_delay_minutes: int | None = Field(
+        None, strict=True, ge=0, le=14, exclude_if=lambda value: value is None
+    )
     cache_ttl_seconds: int = Field(21600, ge=0)
     tencent_max_pages: int = Field(20, ge=1, le=200)
 
@@ -152,6 +155,14 @@ class DataConfig(Section):
     @classmethod
     def valid_native_index_tools(cls, value: dict[str, str]) -> dict[str, str]:
         return validate_reference_tools(value)
+
+    def sip_clock(self, access: USSIPAccess = "DELAYED_SIP") -> USSIPClock | None:
+        delay = (
+            self.us_realtime_sip_delay_minutes
+            if access == "REALTIME_SIP"
+            else self.delayed_access_buffer_minutes
+        )
+        return USSIPClock(access=access, nominal_delay_minutes=delay) if delay is not None else None
 
 
 class IndexGuidanceConfig(Section):
@@ -174,8 +185,11 @@ class IndexGuidanceConfig(Section):
     min_volatility_windows: int = Field(20, ge=2, le=500)
     breadth_min_coverage: float = Field(0.7, ge=0, le=1)
     intraday_tracking: bool = True
-    intraday_trigger_timeframe: Literal["15m"] = "15m"
+    intraday_trigger_timeframe: IntradayTimeframe = "15m"
     intraday_trigger: Literal["TOUCH", "CLOSE", "RETEST"] = "CLOSE"
+    equity_independent_policy: Literal[
+        "OBSERVATION_ONLY", "INDEPENDENT_LONG", "INDEPENDENT_BIDIRECTIONAL"
+    ] = Field("OBSERVATION_ONLY", exclude_if=lambda value: value == "OBSERVATION_ONLY")
     retest_tolerance_points: float = Field(0, ge=0)
     intraday_max_age_minutes: int = Field(45, ge=15, le=240)
     background_max_age_minutes: int = Field(180, ge=60, le=480)

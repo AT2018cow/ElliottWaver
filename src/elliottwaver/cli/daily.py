@@ -121,7 +121,7 @@ def daily_index_rules(
 
 
 def intraday_availability(
-    instrument: Instrument, now: datetime, buffer_minutes: int
+    instrument: Instrument, now: datetime, buffer_minutes: int, *, minutes: int = 15
 ) -> Literal["CLOSED", "AWAITING_BAR", "AVAILABLE"]:
     day = session_date_at(instrument, now)
     if instrument.us_equity_calendar is not None and day < ARCA_23H_FIRST_SESSION:
@@ -136,7 +136,7 @@ def intraday_availability(
         if calendar.session_at(now) is None:
             return "CLOSED"
         delay = intraday_delay(instrument, buffer_minutes)
-        if any(closed + delay <= now for _, closed in intraday_windows(session, 15)):
+        if any(closed + delay <= now for _, closed in intraday_windows(session, minutes)):
             return "AVAILABLE"
         return "AWAITING_BAR"
     if policy := instrument.continuous_calendar:

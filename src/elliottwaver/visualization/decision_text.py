@@ -5,6 +5,7 @@ from __future__ import annotations
 from elliottwaver.engine.zigzag import ZIGZAG_AMBIGUITY_WARNING
 from elliottwaver.index_observations import consequence
 from elliottwaver.schemas.brief import Brief, DecisionCount, IndexDecision
+from elliottwaver.timeframes import BACKGROUND_TIMEFRAMES
 from elliottwaver.visualization.brief_text import (
     PATTERN,
     _linked_weekly_reading,
@@ -22,6 +23,7 @@ from elliottwaver.visualization.brief_text import (
     opening_reading,
     plan_status_reading,
     price_text,
+    timeframe_text,
 )
 
 
@@ -218,7 +220,9 @@ def intraday_update(brief: Brief) -> tuple[str, ...]:
         if brief.last_bar_end_at
         else str(brief.market_asof)
     )
-    result = [f"盘中增量 · 15 分钟线截至 {when} · 最新分析价 {price_text(brief.latest_price)}"]
+    result = [
+        f"盘中增量 · {timeframe_text(brief.timeframe)}截至 {when} · 最新分析价 {price_text(brief.latest_price)}"
+    ]
     if brief.cards:
         card = brief.cards[0]
         judgment = f"{PATTERN[card.pattern_type]}，下一段{direction_text(card.next_leg_bias)}"
@@ -226,10 +230,12 @@ def intraday_update(brief: Brief) -> tuple[str, ...]:
         judgment = "当前没有合格数法"
     result.append(f"盘中主选 · {judgment} · {_search_line(brief)}")
     context = brief.index_context.intraday if brief.index_context else None
+    background_frame = BACKGROUND_TIMEFRAMES.get(brief.timeframe, "60m")
+    background_title = timeframe_text(background_frame).removesuffix("线") + "背景 · "
     if context:
-        background = next((x for x in context.inputs if x.timeframe == "60m"), None)
+        background = next((x for x in context.inputs if x.timeframe == background_frame), None)
         result.append(
-            "60 分钟背景 · "
+            background_title
             + direction_text(context.background_bias)
             + (
                 f" · 截至 {market_time_text(background.last_bar_end_at, brief)}"
@@ -244,7 +250,7 @@ def intraday_update(brief: Brief) -> tuple[str, ...]:
             result.append(line)
     else:
         result.append(
-            "60 分钟背景 · "
+            background_title
             + (
                 direction_text(brief.cross_timeframe.background_bias)
                 if brief.cross_timeframe and brief.background_state == "AVAILABLE"

@@ -55,6 +55,9 @@ index_guidance:
   breadth_min_coverage: 0.70
   intraday_tracking: true
   intraday_trigger_timeframe: 15m
+  # 美股 23 小时同标的盘中独立预案默认只观察。选 INDEPENDENT_LONG 或
+  # INDEPENDENT_BIDIRECTIONAL 时，结构、推进、失效、目标和价格代仍须逐项可核。
+  equity_independent_policy: OBSERVATION_ONLY
   intraday_trigger: CLOSE  # CLOSE | TOUCH | RETEST
   retest_tolerance_points: 0
   intraday_max_age_minutes: 45

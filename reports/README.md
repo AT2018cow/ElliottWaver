@@ -19,10 +19,13 @@
 
 | 本地子目录 | 保存的内容 | 记录入口 |
 | --- | --- | --- |
+| `audit-evidence/us23h-v120-release/` | 1.2.0 源码定向回归、安装与冻结行情复验的日志和摘要。 | [1.2.0 版本验收](../docs/reviews/v1.2.0-release-validation.md) |
 | `audit-evidence/v111-release-2026-12-08/` | 1.1.1 文档补丁的 wheel 文件对照、隔离安装、定向验证和发布资产读回。 | [1.1.1 补丁验收](../docs/reviews/v1.1.1-release-validation.md) |
 | `audit-evidence/v112-release-2026-12-08/` | 1.1.2 五项修复的按批离线台账、旧档读回、固定 SPY 复跑、隔离安装与发布工件回执。 | [1.1.2 补丁验收](../docs/reviews/v1.1.2-release-validation.md) |
 | `audit-evidence/v110-release-2026-12-07/` | 1.1.0 正式 wheel 的版本对照、隔离安装、真实 SPY 冻结复跑、44 项定向测试及 GitHub 下载复验。`wheel-equivalence.json` 区分候选全量与正式包证据。 | [1.1.0 离线发布验收](../docs/reviews/v1.1.0-release-validation.md) |
 | `audit-evidence/us23h/t13-rc3-verified-2026-12-07/` | rc3 的 2,063 项离线台账、六组真实固定快照对照、旧档读回和 120 栏合成整周恢复。`forward-scheduler-preflight/formal-cron-cancelled.json` 为任务取消回执，旧封存、空网格和预检不代表正式行情实收。 | [候选工程验收](../docs/reviews/2026-12-07-us23h-candidate-validation.md) |
+| `audit-evidence/us23h-history/` | 美股全时段 A–G 验收。`baseline/` 保留清单及原件副本，`b-import/` 为来源导入，`c-verified/` 和 `d-verified/` 为窗口及首屏回放，`e-verified/` 和 `e-issue/` 为观察和预案功能核销，`f-paired/` 为指数、工具并列，`g-verified/` 为历史效果、原栏复算及集成回归。 | [实施与复验记录](../docs/reviews/us23h-historical-analysis-implementation.md) |
+| `audit-evidence/us23h-history/review-repair/` | A–G 独立审查后的复验。`final-focused.log` 为 27 项定向回归，`desk/`、`effects/`、`issue/` 分别为首屏快照读回、历史效果复算和双期限预案核销。`pytest.log` 及 `pytest.time` 保留达到时限的较大回归组合。 | [审查修复与复验](../docs/reviews/us23h-historical-analysis-implementation.md#独立审查后的修复) |
 | `audit-evidence/v101-release-2026-12-07/` | 1.0.1 的离线全量、隔离安装、旧档读回及发布资产核对。用于查找 1.1.0 兼容对照的旧版基线。 | [1.0.1 发布验收](../docs/reviews/v1.0.1-release-validation.md) |
 
 ## 指数与概率研究

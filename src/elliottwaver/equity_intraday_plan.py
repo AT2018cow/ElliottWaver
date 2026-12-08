@@ -3,7 +3,12 @@
 from datetime import datetime, timedelta
 
 from elliottwaver.data.calendar import load_calendar
-from elliottwaver.data.periods import available_pairs, bar_available, intraday_windows
+from elliottwaver.data.periods import (
+    available_pairs,
+    bar_available,
+    coherent_bar_prices,
+    intraday_windows,
+)
 from elliottwaver.errors import DataError
 from elliottwaver.evaluation.events import condition_hit
 from elliottwaver.index_guidance import (
@@ -125,6 +130,9 @@ def observe_equity_intraday(
             if pair and any(b.range_source != "OHLC" for b in pair):
                 pending = WICK_UNVERIFIED
                 break
+            if pair and not coherent_bar_prices(*pair, plan.adjustment):
+                pending = "PRICE_BASIS_UNVERIFIED"
+                break
             prefix_at = ready
             prefix.append((opened, closed, witness))
             through = closed
@@ -194,6 +202,7 @@ def observe_equity_intraday(
                         bar.end_at <= closed
                         and ready - bar.end_at <= max_background_age
                         and bar.range_source == raw.range_source == "OHLC"
+                        and coherent_bar_prices(bar, raw, plan.adjustment)
                         and bar_available(bar, raw, live) <= ready
                         for bar, raw in reversed(hourly_bars)
                     )

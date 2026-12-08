@@ -1040,6 +1040,44 @@ def test_equity_intraday_holding_counts_partial_activation_day_and_has_prefix_pa
     assert by_prefix.observation.state == "TRIGGERED"
 
 
+@pytest.mark.parametrize("changed", ("analysis", "raw", "both"))
+def test_native_intraday_settlement_requires_matching_price_witness(
+    native_vix_plan_origin, changed
+):
+    run, parent = native_vix_plan_origin
+    plan = parent.index_guidance.tracks[0].plan
+    first = plan.intraday_binding.intraday_start_at
+    initial = lifecycle_snapshot(run, plan, first + timedelta(minutes=80))
+    origin = ParentIssuance(parent.brief_digest, plan.issued_at, run.prepared, digest(plan))
+    track = _check_track(
+        plan, origin, initial, background_bundle(initial, "60m", as_of=initial.as_of), initial.as_of
+    )
+    exit_start = first + timedelta(minutes=90)
+    follow = lifecycle_snapshot(run, plan, exit_start + timedelta(minutes=35))
+    raised = tuple(
+        bar.model_copy(update={"high": 112.0}) if bar.start_at == exit_start else bar
+        for bar in follow.bars
+    )
+    follow = MarketDataBundle.model_validate(
+        follow.model_copy(
+            update={
+                "bars": raised if changed != "raw" else follow.bars,
+                "raw_bars": raised if changed != "analysis" else follow.raw_bars,
+            }
+        )
+    )
+    result = settle_equity_intraday_track(plan, track, origin, follow, receipt_cutoff=follow.as_of)
+    if changed == "both":
+        assert result["observation"]["state"] == "TARGET_REACHED"
+        raw = next(bar for bar in follow.raw_bars if bar.start_at == exit_start)
+        assert result["transitions"][-1]["source_bar_id"] == raw.bar_id
+    else:
+        assert result["observation"]["state"] == "TRIGGERED"
+        assert result["observation"]["quality"] == "DATA_PENDING"
+        assert result["observation"]["reason"] == "PRICE_BASIS_UNVERIFIED"
+        assert [row["to_state"] for row in result["transitions"]] == ["TRIGGERED"]
+
+
 def test_equity_seen_entry_survives_a_gap_and_does_not_use_earlier_unobservable_wicks(
     equity_lifecycle_origin,
 ):

@@ -21,6 +21,7 @@ from elliottwaver.data.periods import (
     expected_starts,
     intraday_windows,
     resample_bundle,
+    resample_empty_minutes,
     target_session,
 )
 from elliottwaver.data.quality import stale_intraday_error
@@ -41,6 +42,7 @@ from elliottwaver.schemas.market import (
     Instrument,
     MarketDataBundle,
     USHaltInterval,
+    USMinuteCoverage,
 )
 from elliottwaver.timeframes import minutes
 from elliottwaver.util import atomic_write, canonical_json, digest
@@ -303,28 +305,15 @@ def _fetch_windows(
             require_terminal=at_tail,
             us_halts=us_halts,
             snapshot_as_of=request.as_of if us_halts else None,
+            allow_minute_coverage=True,
         )
         if native is None:
             if at_tail:
-                recent = source.latest_blocks(key, start=first, end=last)
-                if all(
-                    (block := recent.get(session.date)) is not None
-                    and not any(row.usable_at <= close + delay for row in block.bars)
-                    and _covers_session(
-                        block,
-                        session,
-                        close if session.date == last else session.close_at,
-                        require_all=True,
-                        us_halts=us_halts,
-                        delay=delay,
-                    )
-                    for session in interval
-                ):
-                    raise DataError(
-                        "US_23H_NO_PRICE_BARS: 已归档无合格成交证明，没有可供数浪的 K 线。"
-                    )
                 raise stale_intraday_error(instrument, None)
             incomplete = True
+            continue
+        if isinstance(native, USMinuteCoverage):
+            no_trades.extend(resample_empty_minutes(native, bounded, requested_period, buffer))
             continue
         priced_history.extend(sorted({row.session_date for row in native.bars}))
         part = native
@@ -333,10 +322,10 @@ def _fetch_windows(
                 part = resample_bundle(
                     native, requested_period, buffer_minutes=buffer, calendar=bounded
                 )
-        except NoCompletePeriods:
-            if at_tail:
+        except NoCompletePeriods as exc:
+            if at_tail and not exc.no_trades:
                 raise
-            incomplete = True
+            no_trades.extend(exc.no_trades)
             continue
         bars.extend(part.bars)
         raw.extend(part.raw_bars)
@@ -346,8 +335,6 @@ def _fetch_windows(
         pair not in verified_seams for pair in zip(priced_history, priced_history[1:], strict=False)
     ):
         raise DataError("PRICE_BASIS_UNVERIFIED: no verified bridge across a historical price gap")
-    if template is None or max(row.end_at for row in chain(bars, no_trades)) != final:
-        raise DataError("US_23H_INCOMPLETE_BAR: latest target bar lacks complete minute coverage")
     start, end = sessions[0].date, sessions[-1].date
     expected = (
         expected_starts(
@@ -362,6 +349,12 @@ def _fetch_windows(
         if minutes(requested_period)
         else ()
     )
+    if max((row.end_at for row in chain(bars, no_trades)), default=None) != final:
+        raise DataError("US_23H_INCOMPLETE_BAR: latest target bar lacks complete minute coverage")
+    if template is None:
+        if len(no_trades) == (len(expected) if expected else len(sessions)):
+            raise DataError("US_23H_NO_PRICE_BARS: 已归档无合格成交证明，没有可供数浪的 K 线。")
+        raise DataError("US_23H_INCOMPLETE_BAR: no fully priced target bar and coverage has gaps")
     warning = "US_23H_HISTORICAL_COVERAGE_INCOMPLETE"
     if not incomplete and expected:
         incomplete = len(expected) != len(bars) + len(no_trades)

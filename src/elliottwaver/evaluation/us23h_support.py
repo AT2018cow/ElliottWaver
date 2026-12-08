@@ -3,11 +3,12 @@
 import fcntl
 import json
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
+from elliottwaver.data.calendar import load_calendar
 from elliottwaver.data.us_index_series import US_INDEX_SERIES
-from elliottwaver.errors import InputError
+from elliottwaver.errors import DataError, InputError
 from elliottwaver.evaluation.us23h_acceptance import (
     US23HForwardSeal,
     _closed_grid,
@@ -156,8 +157,21 @@ def _matches_slot(row, slot):
         row["session"] == str(slot.day)
         and _clock(row["start_at"]) == slot.start
         and _clock(row["end_at"]) == slot.end
+        and _clock(row["nominal_at"]) == slot.nominal_at
         and row["phase"] == slot.phase
     )
+
+
+def _witness_id(value, length=64):
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
+def _receipt_time(row, field, earliest, latest):
+    return earliest <= _clock(row[field]) <= latest
 
 
 def _checked_subjects(path: Path, seal: US23HForwardSeal, at: datetime) -> tuple[str, list]:
@@ -186,21 +200,47 @@ def _checked_subjects(path: Path, seal: US23HForwardSeal, at: datetime) -> tuple
                 raise ValueError("audited source differs from the seal")
             minutes, scheduled = _grid(seal.plan, scope)
             bar_counts = defaultdict(Counter)
+            day_counts = defaultdict(Counter)
+            timely_bars = {"PRICED_ON_TIME", "NO_ELIGIBLE_PRINT_ON_TIME"}
             for row, slot in zip(source["minute_grid"], minutes, strict=True):
                 state = row["state"]
-                if not _matches_slot(row, slot):
+                deadline = slot.nominal_at + timedelta(minutes=seal.plan.bar_receipt_grace_minutes)
+                if not _matches_slot(row, slot) or _clock(row["readable_by"]) != deadline:
                     raise ValueError("minute denominator differs from the registered slot")
+                if state in timely_bars and not (
+                    _witness_id(row["snapshot_id"])
+                    and _witness_id(row["source_witness"], 24 if state == "PRICED_ON_TIME" else 64)
+                    and _receipt_time(row, "received_at", slot.end, min(clock, deadline))
+                ):
+                    raise ValueError("successful minute lacks a timely source witness")
                 bar_counts[slot.phase][state] += 1
+                day_counts[slot.day][state] += 1
             issued = Counter()
+            verified_daily_issues = {}
             for (frame, slot), row in zip(
                 ((frame, slot) for frame, cells in scheduled.items() for slot in cells),
                 source["issuance_grid"],
                 strict=True,
             ):
-                if row["timeframe"] != frame or not _matches_slot(row, slot):
+                deadline = slot.nominal_at + timedelta(minutes=seal.plan.issue_grace_minutes)
+                if (
+                    row["timeframe"] != frame
+                    or not _matches_slot(row, slot)
+                    or _clock(row["readable_by"]) != deadline
+                ):
                     raise ValueError("issuance denominator differs from the registered slot")
+                if row["state"] == "VERIFIED_ON_TIME":
+                    if not (
+                        _witness_id(row["brief_digest"])
+                        and _witness_id(row["source_snapshot_id"])
+                        and _receipt_time(row, "readable_at", slot.nominal_at, min(clock, deadline))
+                    ):
+                        raise ValueError("successful issuance lacks a timely report witness")
+                    if frame == "1d":
+                        verified_daily_issues[slot.day] = row
                 issued[row["state"]] += 1
             closes = Counter()
+            verified_days = set()
             for (frame, slot), row in zip(
                 ((period, cell) for period in ("1d", "1w") for cell in scheduled[period]),
                 source["daily_weekly_grid"],
@@ -208,8 +248,30 @@ def _checked_subjects(path: Path, seal: US23HForwardSeal, at: datetime) -> tuple
             ):
                 if row["timeframe"] != frame or not _matches_slot(row, slot):
                     raise ValueError("daily/weekly denominator differs from the registered slot")
+                if row["state"] == "VERIFIED":
+                    if not (
+                        slot.nominal_at + timedelta(minutes=seal.plan.issue_grace_minutes) <= clock
+                        and _witness_id(row["source_raw_bar_id"], 24)
+                        and _witness_id(row["aggregate_snapshot_id"])
+                        and (
+                            day_counts[slot.day]["PRICED_ON_TIME"] > 0
+                            and set(day_counts[slot.day]) <= timely_bars
+                            if frame == "1d"
+                            else set(slot.sessions) <= verified_days
+                        )
+                    ):
+                        raise ValueError(
+                            "successful aggregate lacks verified constituent witnesses"
+                        )
+                    if frame == "1d":
+                        verified_days.add(slot.day)
+                if row.get("official_close_state") == "AVAILABLE" and not _witness_id(
+                    row.get("official_close_receipt")
+                ):
+                    raise ValueError("official close lacks its receipt identity")
                 closes[row["state"]] += 1
             maturity = defaultdict(Counter)
+            future = None
             for (slot, horizon), row in zip(
                 ((slot, h) for slot in scheduled["1d"] for h in (5, 20)),
                 source["maturity_grid"],
@@ -217,6 +279,36 @@ def _checked_subjects(path: Path, seal: US23HForwardSeal, at: datetime) -> tuple
             ):
                 if row["session"] != str(slot.day) or row["horizon"] != horizon:
                     raise ValueError("maturity denominator differs from the registered slot")
+                if row["state"] == "MATURE_WITH_VERIFIED_OUTCOME":
+                    issued_row = verified_daily_issues.get(slot.day)
+                    ids = row["witness_ids"]
+                    if not (
+                        issued_row
+                        and row["brief_digest"] == issued_row["brief_digest"]
+                        and _witness_id(row["outcome_snapshot_id"])
+                        and isinstance(ids, list)
+                        and len(ids) == horizon
+                        and all(_witness_id(witness, 24) for witness in ids)
+                        and len(set(ids)) == horizon
+                    ):
+                        raise ValueError("mature outcome lacks issued report or outcome witnesses")
+                    if future is None:
+                        future = load_calendar(
+                            scope.instrument(),
+                            seal.plan.week_start,
+                            seal.plan.week_end + timedelta(days=46),
+                        ).sessions
+                    readable = _clock(issued_row["readable_at"])
+                    periods = [s for s in future if s.date > slot.day and s.open_at >= readable]
+                    if len(periods) < horizon:
+                        raise ValueError("mature outcome is outside the registered calendar")
+                    due = periods[horizon - 1].close_at + timedelta(
+                        minutes=scope.nominal_delay_minutes
+                    )
+                    if _clock(row["due_at"]) != due or not _receipt_time(
+                        row, "label_available_at", due, clock
+                    ):
+                        raise ValueError("mature outcome is outside its frozen holding window")
                 maturity[str(horizon)][row["state"]] += 1
             closed = Counter()
             for (reason, day, start, end), row in zip(
@@ -229,6 +321,12 @@ def _checked_subjects(path: Path, seal: US23HForwardSeal, at: datetime) -> tuple
                     end,
                 ):
                     raise ValueError("closure clock denominator differs from the registered window")
+                if row["state"] == "CLOCK_CLOSED_VERIFIED" and (
+                    clock < start
+                    or not row["witness_ids"]
+                    or not all(_witness_id(witness) for witness in row["witness_ids"])
+                ):
+                    raise ValueError("verified closure lacks a clock witness")
                 closed[row["state"]] += 1
             summaries.append(
                 {
@@ -238,7 +336,7 @@ def _checked_subjects(path: Path, seal: US23HForwardSeal, at: datetime) -> tuple
                             "phase": phase,
                             "expected": sum(states.values()),
                             "counts": dict(states),
-                            "state": "MINUTE_RECEIPTS_VERIFIED"
+                            "state": "MINUTE_RECEIPTS_REPORTED"
                             if (
                                 states["PRICED_ON_TIME"]
                                 and set(states) <= {"PRICED_ON_TIME", "NO_ELIGIBLE_PRINT_ON_TIME"}
@@ -255,16 +353,17 @@ def _checked_subjects(path: Path, seal: US23HForwardSeal, at: datetime) -> tuple
                         for row in source["daily_weekly_grid"]
                     ),
                     "maturity_counts": {frame: dict(states) for frame, states in maturity.items()},
-                    "verified_maturity": all(
+                    "reported_maturity": all(
                         states["MATURE_WITH_VERIFIED_OUTCOME"]
                         >= seal.plan.minimum_maturity_receipts
                         for states in maturity.values()
                     ),
+                    "verified_maturity": False,
                     "unexpected_minutes": len(source["unexpected_minutes"]),
                 }
             )
         return checksum, summaries
-    except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, DataError) as exc:
         raise InputError(f"US23H_ACCEPTANCE_AUDIT_INVALID: {exc}") from exc
 
 
@@ -344,7 +443,7 @@ def us23h_support(
         "offline_suite": offline,
         "installed_candidate": installed,
         "account_and_forward": {
-            "status": "AUDIT_LINKED" if seal_id else "NOT_LINKED",
+            "status": "AUDIT_SUMMARY_ONLY" if seal_id else "NOT_LINKED",
             "seal_id": seal_id,
             "audit_digest": audit_identity,
             "credential_bound": bound,

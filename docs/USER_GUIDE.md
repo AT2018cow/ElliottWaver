@@ -1,6 +1,6 @@
 # ElliottWaver 中文使用手册
 
-本手册覆盖 ElliottWaver 1.1.1 的日常分析。单指数日用入口默认采用经典规则。美股股票及 ETF 可显式选用全时段分析，本版未做正式前向验证。连续交易品种可配置日内计划停市。 [升级到 1.1.1](#upgrade-to-111) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
+本手册覆盖 ElliottWaver 1.1.2 的日常分析。单指数日用入口默认采用经典规则。美股股票及 ETF 可显式选用全时段分析，本版未做正式前向验证。连续交易品种可配置日内计划停市。 [升级到 1.1.2](#upgrade-to-112) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
 ElliottWaver 从股票、指数和已配置的连续交易品种的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
 
@@ -221,6 +221,10 @@ python3 -m venv .venv
 
 ### 从已有安装升级
 
+<a id="upgrade-to-112"></a>
+
+从 1.1.1 升级到 1.1.2，不需新增参数、改配置或迁移历史库。旧报告和发行回执不会被回写。重跑冻结简报或核销时，VIX 原始与分析价格矛盾会阻断新的目标或失效结论，已确认的触发保留。全时段新时槽只缺合格成交但有无成交凭证时，可继续分析已有价格，信号时间仍以实际价格栏为准。依赖旧行为生成的全时段研究标签应重算。自动全时段资格仍绑定程序源码指纹，已有资格需用新版重新核验，不会静默回退到常规盘。 [补丁验收](reviews/v1.1.2-release-validation.md)
+
 <a id="upgrade-to-111"></a>
 
 从 1.1.0 升级到 1.1.1，日常命令、数浪逻辑和报告格式不变，可保留原配置、缓存、报告及已迁移的历史库。独立登记的自动全时段资格绑定安装包的源码指纹，需要用新版重新核验才会生效。已采用 `auto` 全时段但只有旧版凭证时，新发行会暂停，不会静默回退，原历史和已发行报告仍可读取。 [补丁版验收](reviews/v1.1.1-release-validation.md)
@@ -251,19 +255,19 @@ python3 -m venv .venv
 
 ### 从发布 Wheel 安装
 
-从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.1.1 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
+从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.1.2 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
 
 ```bash
 python3 -m venv .venv
-sha256sum -c elliottwaver-1.1.1-py3-none-any.whl.sha256
-.venv/bin/python -m pip install './elliottwaver-1.1.1-py3-none-any.whl[cn,us]'
+sha256sum -c elliottwaver-1.1.2-py3-none-any.whl.sha256
+.venv/bin/python -m pip install './elliottwaver-1.1.2-py3-none-any.whl[cn,us]'
 .venv/bin/elliottwaver --version
 .venv/bin/elliottwaver demo --symbol 600519.SH
 ```
 
 单市场安装可选择 `[cn]` 或 `[us]`。用源码包可运行 `scripts/` 中的研究、回放和验收脚本。开发和测试用 `-e '.[dev,cn,us]'`。
 
-如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.1.1-py3-none-any.whl` 更新。
+如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.1.2-py3-none-any.whl` 更新。
 
 ### 完全免费、无需 API Key
 
@@ -784,7 +788,7 @@ OUTCOME_SNAPSHOT_ID='替换为新下载行情的完整snapshot_id'
 
 `BRIEF_DIR` 指含 `manifest.json` 的简报目录。模型默认按该简报的行情截止时间核查，全时段实时简报按冻结的发行时点核查。可用带时区的 `--at` 复核撤回前后的状态。全时段研究行另列 `session_profile`、`phase_holdout`，有匹配简报时列出 `signal_phase`。缺少当前源码对应的测试回执时，矩阵显示 `UNVERIFIED`。
 
-全时段验收可另传 `--us23h-seal` 和 `--us23h-audit`。输出中的 `us23h` 分开显示定向离线签收、阶段行情实收、发行、日周、维护／周末时钟、两档成熟、原生指数及模型状态。对指数的独立工具有行情，并不改变原生点位的支持范围。 [封存和审计命令](protocols/us23h-forward.md)
+全时段验收可另传 `--us23h-seal` 和 `--us23h-audit`。输出分开显示定向离线签收与前向对账摘要。摘要中的成功行须有必要的回执身份和时钟；`AUDIT_SUMMARY_ONLY` 表示矩阵没有重新读原始行情与发行回执，不授予自动启用资格。对指数的独立工具有行情，并不改变原生点位的支持范围。 [封存和审计命令](protocols/us23h-forward.md)
 
 新实时简报保存 `issuance.json`，记录报告可读时刻并绑定清单。日线、周线和盘中推演均以尚未开始的完整观察期为准。跨过首期开盘时，CLI 用新的发行时点重算。历史归档仍可查询和结算，正式前向评分要求可校验的实时发行回执。
 

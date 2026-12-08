@@ -16,7 +16,13 @@ from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.data.us_market_evidence import USMarketEvidenceStore, sip_close_print
 from elliottwaver.data.workflow import fetch_bundle
 from elliottwaver.errors import DataError, SourceError
-from elliottwaver.schemas.market import AnalysisRequest, Bar, MarketDataBundle, Provenance
+from elliottwaver.schemas.market import (
+    AnalysisRequest,
+    Bar,
+    MarketDataBundle,
+    NoTradeInterval,
+    Provenance,
+)
 from elliottwaver.visualization.brief_formatter import brief_html, brief_markdown
 
 
@@ -96,6 +102,76 @@ def daily_through(day: int, timeframe="1d"):
         as_of=datetime(2026, 12, day, 2, tzinfo=UTC),
         mode="FROZEN_DATA_REPLAY",
     )
+
+
+def test_empty_tail_is_independent_of_backfill_chunk_boundary(tmp_path, monkeypatch):
+    class EmptyTail(HistoricalMinutes):
+        def __init__(self, drop_last=False):
+            super().__init__()
+            self.drop_last = drop_last
+
+        def fetch(self, *args, **kwargs):
+            data = super().fetch(*args, **kwargs)
+            prices = tuple(b for b in data.bars if b.session_date < date(2026, 12, 11))
+            empty = tuple(
+                NoTradeInterval(
+                    start_at=b.start_at,
+                    end_at=b.end_at,
+                    session_date=b.session_date,
+                    observed_at=b.observed_at,
+                    available_at=b.usable_at,
+                    receipt_sha256="a" * 64,
+                )
+                for b in data.bars[len(prices) :]
+            )
+            return MarketDataBundle.model_validate(
+                data.model_copy(
+                    update={
+                        "bars": prices,
+                        "raw_bars": prices,
+                        "no_trade_intervals": empty[:-1] if self.drop_last else empty,
+                        "expected_bar_starts": data.expected_bar_starts[:-1]
+                        if self.drop_last and empty
+                        else data.expected_bar_starts,
+                        "provenance": data.provenance.model_copy(
+                            update={"basis_date": prices[-1].session_date}
+                        ),
+                    }
+                )
+            )
+
+    request = daily_through(11, "15m").model_copy(
+        update={
+            "as_of": datetime(2026, 12, 11, 2, 46, tzinfo=UTC),
+        }
+    )
+    settings = Settings(cache={"directory": tmp_path}, data={"delayed_access_buffer_minutes": 15})
+    feed = EmptyTail()
+    separate = fetch_bundle(request, settings, provider=feed)
+    assert len(separate.bars) == 368
+    assert [
+        row.start_at.hour * 60 + row.start_at.minute for row in separate.no_trade_intervals
+    ] == [120, 135]
+    before = len(feed.calls)
+    assert fetch_bundle(request, settings, provider=feed) == separate
+    assert len(feed.calls) == before
+    with monkeypatch.context() as patch:
+        patch.setattr(us_extended, "CHUNK_SESSIONS", 5)
+        together = fetch_bundle(request, settings, provider=feed)
+    # Retain existing per-reducer evidence identities for old archives.
+    assert separate.expected_bar_starts == together.expected_bar_starts
+    assert separate.no_trade_intervals == together.no_trade_intervals
+    for left, right in zip(
+        (*separate.bars, *separate.raw_bars), (*together.bars, *together.raw_bars), strict=True
+    ):
+        assert left.model_dump(exclude={"source_revision"}) == right.model_dump(
+            exclude={"source_revision"}
+        )
+    incomplete = settings.model_copy(
+        update={"cache": settings.cache.model_copy(update={"directory": tmp_path / "missing"})}
+    )
+    with pytest.raises(DataError, match="INCOMPLETE_BAR"):
+        fetch_bundle(request, incomplete, provider=EmptyTail(drop_last=True))
 
 
 def test_backfill_restarts_at_unfinished_chunk_then_reuses_daily_for_weekly(tmp_path):

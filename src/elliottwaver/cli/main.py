@@ -1415,10 +1415,10 @@ def run_support_matrix(
             summary_table.add_row(
                 subject["scope"]["symbol"],
                 "5 / 20 日成熟",
-                "VERIFIED" if subject["verified_maturity"] else "UNVERIFIED",
+                "AUDIT_REPORTED" if subject["reported_maturity"] else "UNVERIFIED",
             )
         summary_table.add_row(
-            "账户与前向", "封存后实收", matrix["us23h"]["account_and_forward"]["status"]
+            "账户与前向", "封存对账摘要", matrix["us23h"]["account_and_forward"]["status"]
         )
         research = matrix["us23h"]["research"]
         if shadow := research["execution_result"]:

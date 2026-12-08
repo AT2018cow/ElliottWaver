@@ -413,6 +413,17 @@ def test_forward_partial_receipts_keep_missing_late_conflict_and_pending_separat
     tampered.write_text(canonical_json({**forged, "audit_digest": digest(forged)}))
     with pytest.raises(InputError, match="AUDIT_INVALID"):
         support_matrix(at=now, us23h_seal=path, us23h_audit=tampered)
+    for state in ("PRICED_ON_TIME", "NO_ELIGIBLE_PRINT_ON_TIME"):
+        accepted_shape = json.loads(out.read_text())
+        accepted_shape.pop("audit_digest")
+        missing = accepted_shape["subjects"][0]["minute_grid"][3]
+        assert missing["state"] == "MISSING" and missing["received_at"] is None
+        missing["state"] = state
+        tampered.write_text(
+            canonical_json({**accepted_shape, "audit_digest": digest(accepted_shape)})
+        )
+        with pytest.raises(InputError, match="AUDIT_INVALID.*minute lacks"):
+            support_matrix(at=now, us23h_seal=path, us23h_audit=tampered)
 
 
 def test_real_report_reader_rejects_late_or_missing_preserved_inputs(registered, tmp_path):
@@ -570,7 +581,7 @@ def test_cli_exposes_both_local_acceptance_commands():
 
 
 def test_closure_receipts_and_week_ohlcv_verified_without_an_analysis_report(registered, tmp_path):
-    seal, settings, _, _ = registered
+    seal, settings, _, path = registered
     scope = seal.plan.subjects[0]
     ticks, frames = _grid(seal.plan, scope)
     clock_dir = tmp_path / "clocks"
@@ -633,6 +644,42 @@ def test_closure_receipts_and_week_ohlcv_verified_without_an_analysis_report(reg
         "CLOCK_CLOSED_VERIFIED"
     }
     assert result["issuance_counts"] == {"MISSED": 47} and not result["verified_maturity"]
+    audit = tmp_path / "audit.json"
+    supported = support_matrix(at=closures[-1][-1], us23h_seal=path, us23h_audit=audit)["us23h"][
+        "account_and_forward"
+    ]
+    assert supported["status"] == "AUDIT_SUMMARY_ONLY"
+    assert {r["state"] for r in supported["subjects"][0]["market_data"]} == {
+        "MINUTE_RECEIPTS_REPORTED"
+    }
+    assert not supported["subjects"][0]["verified_maturity"]
+
+    bad = json.loads(audit.read_text())
+    bad.pop("audit_digest")
+    subject = bad["subjects"][0]
+    claimed_maturity = subject["maturity_grid"][0]
+    claimed_maturity["state"] = "MATURE_WITH_VERIFIED_OUTCOME"
+    audit.write_text(canonical_json({**bad, "audit_digest": digest(bad)}))
+    with pytest.raises(InputError, match="mature outcome lacks"):
+        support_matrix(at=closures[-1][-1], us23h_seal=path, us23h_audit=audit)
+
+    issued = next(row for row in subject["issuance_grid"] if row["timeframe"] == "1d")
+    issued.update(
+        state="VERIFIED_ON_TIME",
+        readable_at=issued["nominal_at"],
+        brief_digest="b" * 64,
+        source_snapshot_id="c" * 64,
+    )
+    claimed_maturity.update(
+        brief_digest=issued["brief_digest"],
+        outcome_snapshot_id="d" * 64,
+        witness_ids=[f"{i:024x}" for i in range(5)],
+        due_at=issued["nominal_at"],
+        label_available_at=issued["nominal_at"],
+    )
+    audit.write_text(canonical_json({**bad, "audit_digest": digest(bad)}))
+    with pytest.raises(InputError, match="outside its frozen holding window"):
+        support_matrix(at=closures[-1][-1], us23h_seal=path, us23h_audit=audit)
 
 
 def test_qualification_recomputes_bound_source_then_publication_pin_and_withdrawal(

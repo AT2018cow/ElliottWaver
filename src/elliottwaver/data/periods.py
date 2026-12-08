@@ -21,6 +21,7 @@ from elliottwaver.schemas.market import (
     Instrument,
     MarketDataBundle,
     NoTradeInterval,
+    USMinuteCoverage,
     aggregate_range_source,
 )
 from elliottwaver.timeframes import TIMEFRAMES, minutes
@@ -31,6 +32,10 @@ SINA_AUCTION_PROFILE = "cn_sina_1m_auction_sparse_v1"
 
 class NoCompletePeriods(DataError):
     """The source may be available while the requested aggregate has no price bar."""
+
+    def __init__(self, message: str, *, no_trades: tuple[NoTradeInterval, ...] = ()):
+        super().__init__(message)
+        self.no_trades = no_trades
 
 
 def bar_available(bar: Bar, raw: Bar, live: bool) -> datetime:
@@ -365,7 +370,7 @@ def as_weekly(bundle: MarketDataBundle) -> MarketDataBundle:
 
 
 def _aggregate_covered_us_periods(
-    bundle: MarketDataBundle,
+    bundle: MarketDataBundle | USMinuteCoverage,
     calendar: TradingCalendar,
     target: str,
     cutoff: datetime,
@@ -377,9 +382,11 @@ def _aggregate_covered_us_periods(
         raise DataError("An intraday series is required to aggregate no-trade receipts")
     duration = minutes(target)
     delay = intraday_delay(bundle.instrument, buffer_minutes)
-    pairs = {
-        pair[0].start_at: pair for pair in available_pairs(bundle.bars, bundle.raw_bars, cutoff)
-    }
+    pairs = (
+        {p[0].start_at: p for p in available_pairs(bundle.bars, bundle.raw_bars, cutoff)}
+        if isinstance(bundle, MarketDataBundle)
+        else {}
+    )
     empty = {
         row.start_at: row
         for row in bundle.no_trade_intervals
@@ -472,6 +479,20 @@ def _aggregate_covered_us_periods(
         tuple(at for at in proposed if latest is not None and at <= latest) if duration else ()
     )
     return tuple(bars), tuple(raw), tuple(no_trades), expected
+
+
+def resample_empty_minutes(
+    coverage: USMinuteCoverage,
+    calendar: TradingCalendar,
+    target: str,
+    buffer_minutes: int,
+) -> tuple[NoTradeInterval, ...]:
+    """Use the priced resampler's exact proof rules without inventing a source bar."""
+    if target == "1m":
+        return coverage.no_trade_intervals
+    return _aggregate_covered_us_periods(
+        coverage, calendar, target, coverage.as_of, buffer_minutes
+    )[2]
 
 
 def resample_bundle(
@@ -608,7 +629,9 @@ def resample_bundle(
     else:
         raise DataError(f"Unsupported background resample: {source_timeframe}->{target_timeframe}")
     if not bars:
-        raise NoCompletePeriods(f"Background resample produced no {target_timeframe} bars")
+        raise NoCompletePeriods(
+            f"Background resample produced no {target_timeframe} bars", no_trades=no_trades
+        )
     if len(bars) != len(raw):
         raise DataError("Background raw and adjusted bars do not align")
     provenance = bundle.provenance.model_copy(

@@ -71,7 +71,10 @@ class OutcomeWindow:
             return Outcome("PRICE_BASIS_UNVERIFIED", day)
         if day in self.calendar_mismatches:
             return Outcome("SETTLEMENT_CALENDAR_MISMATCH", day)
-        return Outcome("INCOMPLETE_DATA" if day <= self.observed_through else "RIGHT_CENSORED", day)
+        incomplete = day <= self.observed_through or any(
+            self.dates[index] == day for index in self.incomplete_indices
+        )
+        return Outcome("INCOMPLETE_DATA" if incomplete else "RIGHT_CENSORED", day)
 
     def missing_index(self, index: int) -> Outcome:
         day = self.dates[index] if 0 <= index < len(self.dates) else None
@@ -189,6 +192,19 @@ def scoped_following_periods(
     return tuple(result)
 
 
+def _scoped_delay(bundle: MarketDataBundle) -> int | None:
+    if bundle.instrument.scoped_us_calendar is None:
+        return None
+    return bundle.provenance.nominal_session_delay_minutes
+
+
+def _result_date_cutoff(bundle: MarketDataBundle, day: date) -> datetime:
+    delay = _scoped_delay(bundle)
+    if delay is not None:
+        return session_label_cutoff(bundle.instrument, day, delay)
+    return session_label_cutoff(bundle.instrument, day)
+
+
 def outcome_window(
     bundle: MarketDataBundle,
     decision: date,
@@ -216,7 +232,7 @@ def outcome_window(
             cutoff = outcome_as_of
         else:
             through = outcome_as_of
-            cutoff = session_label_cutoff(bundle.instrument, through)
+            cutoff = _result_date_cutoff(bundle, through)
 
         def visible(analysis, original):
             pairs = available_pairs(
@@ -338,7 +354,7 @@ def outlook_window(
     if isinstance(outcome_as_of, datetime):
         receipt_cutoff = outcome_as_of
     elif outcome_as_of is not None:
-        receipt_cutoff = session_label_cutoff(bundle.instrument, outcome_as_of)
+        receipt_cutoff = _result_date_cutoff(bundle, outcome_as_of)
     cutoff = min(bundle.as_of, receipt_cutoff)
     weekly = bundle.timeframe == "1w"
     qfq = bundle.provenance.adjustment == "basis_date_qfq"
@@ -498,6 +514,7 @@ def outlook_window(
             and any(row.range_source != "OHLC" for d in period.sessions for row in daily_pairs[d])
         ):
             unverified_ranges.add(len(bars) - 1)
+    delay = _scoped_delay(bundle)
     return OutcomeWindow(
         dates,
         tuple(bars),
@@ -512,10 +529,17 @@ def outlook_window(
         else frozenset(),
         incomplete_indices=frozenset(
             i
-            for i, (day, bar) in enumerate(zip(dates, bars, strict=True))
-            if day <= observed and bar is None and day not in mismatches
+            for i, (period, bar) in enumerate(zip(selected, bars, strict=True))
+            if bar is None
+            and period.end_session not in mismatches
+            and (
+                audit_conditions
+                and period.end_session <= observed
+                or delay is not None
+                and period.end_at + timedelta(minutes=delay) <= cutoff
+            )
         )
-        if audit_conditions
+        if audit_conditions or delay is not None
         else frozenset(),
         source_bar_ids=tuple(source_ids) if audit_conditions else (),
         unverified_range_indices=frozenset(unverified_ranges),
@@ -662,7 +686,7 @@ def intraday_outlook_window(
     if isinstance(outcome_as_of, datetime):
         receipt_cutoff = outcome_as_of
     elif outcome_as_of is not None:
-        receipt_cutoff = session_label_cutoff(bundle.instrument, outcome_as_of)
+        receipt_cutoff = _result_date_cutoff(bundle, outcome_as_of)
     bar_cutoff = min(bundle.as_of, receipt_cutoff)
     dates = tuple(period.end_session for period in selected)
     period_sessions = tuple(period.sessions for period in selected)
@@ -802,11 +826,7 @@ def intraday_outlook_window(
     if observed_end is not None:
         evidence_ends.append(observed_end)
     observed_end = max(evidence_ends, default=None)
-    delay = (
-        bundle.provenance.nominal_session_delay_minutes
-        if bundle.instrument.scoped_us_calendar
-        else None
-    )
+    delay = _scoped_delay(bundle)
     for index, period in enumerate(selected):
         slot = (period.start_at, period.end_at, period.end_session)
         if not calendar_ok or slot not in expected:

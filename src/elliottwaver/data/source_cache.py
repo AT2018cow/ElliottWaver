@@ -628,7 +628,8 @@ class SourceBlockStore:
         require_terminal: bool = True,
         us_halts: tuple[USHaltInterval, ...] = (),
         snapshot_as_of: datetime | None = None,
-    ) -> MarketDataBundle | None:
+        allow_minute_coverage: bool = False,
+    ) -> MarketDataBundle | USMinuteCoverage | None:
         blocks = self.latest_blocks(source_key, start=start, end=end)
         selected = [block for session, block in sorted(blocks.items()) if start <= session <= end]
         if not selected:
@@ -661,7 +662,8 @@ class SourceBlockStore:
                     empty[proof.start_at] = proof
         factors = {point.effective_date: point for block in selected for point in block.factors}
         factors_tuple = tuple(factors[key] for key in sorted(factors))
-        if not bars or not raw:
+        pure_coverage = not (bars or raw) and bool(empty) and allow_minute_coverage
+        if (not bars or not raw) and not pure_coverage:
             return None
         with closing(sqlite3.connect(self.path)) as db:
             meta = db.execute(
@@ -680,6 +682,39 @@ class SourceBlockStore:
         provenance = Provenance.model_validate(json.loads(meta[1]))
         adjustment = meta[2]
         auction_sparse = uses_sparse_sina_auction(instrument, source_timeframe, provenance.feed)
+        if pure_coverage:
+            if (
+                not instrument.us_equity_calendar
+                or timeframe != source_timeframe
+                or timeframe != "1m"
+            ):
+                return None
+            expected = expected_starts(
+                calendar,
+                instrument,
+                as_of,
+                timeframe,
+                buffer_minutes=buffer_minutes,
+                through=end,
+                since=start,
+            )
+            rows = tuple(empty[stamp] for stamp in expected if stamp in empty)
+            if not rows:
+                return None
+            return USMinuteCoverage(
+                instrument=instrument,
+                as_of=snapshot_as_of or as_of,
+                provenance=provenance.model_copy(
+                    update={
+                        "fetched_at": max(row.observed_at for row in rows),
+                        "calendar_version": calendar.version,
+                    }
+                ),
+                sessions=calendar.dates,
+                expected_bar_starts=expected,
+                no_trade_intervals=rows,
+                us_halts=us_halts,
+            )
         if adjustment == "basis_date_qfq":
             try:
                 bars = adjust_to_basis(raw, factors_tuple, basis_date=raw[-1].session_date)

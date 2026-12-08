@@ -12,7 +12,7 @@ from elliottwaver.cli.main import app
 from elliottwaver.config import IndexGuidanceConfig, Settings
 from elliottwaver.data.alpaca_provider import EXTENDED_MINUTE_PARSER_VERSION
 from elliottwaver.data.calendar import load_calendar
-from elliottwaver.data.periods import intraday_windows
+from elliottwaver.data.periods import as_weekly, intraday_windows
 from elliottwaver.data.router import route_symbol, with_us_session
 from elliottwaver.data.snapshots import SnapshotStore
 from elliottwaver.errors import InputError
@@ -22,7 +22,13 @@ from elliottwaver.evaluation.decisions import (
     read_evaluation_manifest,
 )
 from elliottwaver.evaluation.forward import live_receipt_key, live_reports
-from elliottwaver.evaluation.outcomes import live_legacy_window, scoped_following_periods
+from elliottwaver.evaluation.outcomes import (
+    close_band,
+    intraday_outlook_window,
+    live_legacy_window,
+    outlook_window,
+    scoped_following_periods,
+)
 from elliottwaver.evaluation.replay import replay_requests
 from elliottwaver.evaluation.replay_artifact import read_replay_artifact
 from elliottwaver.evaluation.session_grid import calendar_slots
@@ -627,6 +633,78 @@ def test_scoped_five_slot_label_requires_verified_empty_receipt_and_keeps_origin
         ]
         == "INCOMPLETE_DATA"
     )
+
+
+@pytest.mark.parametrize("delay", (15, 20, 30))
+@pytest.mark.parametrize("frame", ("15m", "1d", "1w"))
+def test_scoped_outcome_cutoff_and_due_gap_use_the_declared_delay(frame, delay):
+    instrument, schedule = calendar("SPY", 14, 24)
+    earlier, terminal = (schedule.session(date(2026, 12, d)) for d in (18, 24))
+    assert terminal.close_at == clock(24, 17)  # Early-close holiday week.
+    before = terminal.close_at + timedelta(minutes=delay, seconds=-1)
+    deadline = terminal.close_at + timedelta(minutes=delay)
+    as_of = deadline + timedelta(minutes=1)
+
+    def priced(start, end, day, value):
+        return bar(start, end, day, value).model_copy(
+            update={
+                "available_at": end + timedelta(minutes=delay),
+                "observed_at": end + timedelta(minutes=delay),
+            }
+        )
+
+    members = tuple(s for s in schedule.sessions if earlier.date < s.date <= terminal.date)
+    if frame == "15m":
+        slots = tuple(intraday_windows(terminal, 15))
+        start = slots[-1][0]
+        rows = (
+            priced(*slots[-2], terminal.date, 100),
+            priced(*slots[-1], terminal.date, 103),
+        )
+        days = (terminal.date,)
+    else:
+        start = members[0].open_at if frame == "1w" else terminal.open_at
+        rows = tuple(
+            priced(s.open_at, s.close_at, s.date, 103 if s == terminal else 100)
+            for s in schedule.sessions
+            if date(2026, 12, 14) <= s.date <= terminal.date
+        )
+        days = tuple(s.date for s in members) if frame == "1w" else (terminal.date,)
+    period = OutlookPeriod(
+        start_at=start, end_at=terminal.close_at, sessions=days, end_session=days[-1]
+    )
+
+    def source(series):
+        data = bundle(
+            instrument, schedule, series, as_of, timeframe="1d" if frame == "1w" else frame
+        )
+        data = data.model_copy(
+            update={
+                "provenance": data.provenance.model_copy(
+                    update={"nominal_session_delay_minutes": delay}
+                )
+            }
+        )
+        return as_weekly(data) if frame == "1w" else data
+
+    evaluate = intraday_outlook_window if frame == "15m" else outlook_window
+    kwargs = {"require_actual_receipt": True}
+    if frame != "15m":
+        kwargs["audit_conditions"] = True
+
+    def settle(data, cutoff):
+        return evaluate(data, earlier.date, (period,), 1, outcome_as_of=cutoff, **kwargs)
+
+    complete = source(rows)
+    from_date = settle(complete, terminal.date)
+    assert from_date == settle(complete, deadline)
+    assert from_date.close_bar(1).close == 103
+    assert settle(complete, before).missing_index(0).status == "RIGHT_CENSORED"
+    missing = source(rows[:-1])
+    assert settle(missing, before).missing_index(0).status == "RIGHT_CENSORED"
+    due_gap = settle(missing, deadline)
+    assert due_gap.missing_index(0).status == "INCOMPLETE_DATA"
+    assert close_band(due_gap, 100, 1, 1).status == "INCOMPLETE_DATA"
 
 
 def test_scoped_day_labels_only_cover_sessions_not_open_at_issuance():

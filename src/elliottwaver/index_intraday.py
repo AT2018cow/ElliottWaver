@@ -429,6 +429,10 @@ def _check_track(
                 break
             bar, raw = item
             if not coherent_bar_prices(bar, raw, plan.adjustment):
+                if lifecycle is not None:
+                    quality = "PRICE_BASIS_UNVERIFIED"
+                    stopped = True
+                    break
                 return IntradayTrack(
                     status="PRICE_BASIS_UNVERIFIED",
                     **{

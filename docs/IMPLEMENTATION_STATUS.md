@@ -1,6 +1,6 @@
 # ElliottWaver 实现与验收状态
 
-本页覆盖 1.1.0 源码。日常使用以本地人工数浪为主，提供行情适配、分析、简报、历史、回放与核销。1.1.0 增加美股股票及 ETF 全时段分析入口。单指数保留经典规则、既有主源和简报阅读流程。 [中文使用手册](USER_GUIDE.md) · [1.1.0 验收](reviews/v1.1.0-release-validation.md)
+本页覆盖 1.1.1。1.1.1 是文档补丁，沿用 1.1.0 的行情适配、分析、简报、历史、回放与核销，以及新增的美股股票及 ETF 全时段入口。单指数保留经典规则、既有主源和简报阅读流程。 [中文使用手册](USER_GUIDE.md) · [1.1.1 补丁验收](reviews/v1.1.1-release-validation.md) · [1.1.0 工程验收](reviews/v1.1.0-release-validation.md)
 
 自 0.9.0 起，单指数日用 CLI 默认启用经典规则。其余已发布能力按对应的证明范围阅读。真实行情概率的证据边界未改变。 [升级与新证据速览](USER_GUIDE.md#upgrade-from-08) · [逐项台账](reviews/2026-11-27-wave-theory-assertions.md) · [0.9.0 发布复验](reviews/2026-11-29-v090-release-verification.md)
 

@@ -1,6 +1,6 @@
 # ElliottWaver 中文使用手册
 
-本手册覆盖 ElliottWaver 1.1.0 的日常分析。单指数日用入口默认采用经典规则。美股股票及 ETF 可显式选用全时段分析，本版未做正式前向验证。连续交易品种可配置日内计划停市。 [升级到 1.1.0](#upgrade-to-110) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
+本手册覆盖 ElliottWaver 1.1.1 的日常分析。单指数日用入口默认采用经典规则。美股股票及 ETF 可显式选用全时段分析，本版未做正式前向验证。连续交易品种可配置日内计划停市。 [升级到 1.1.1](#upgrade-to-111) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
 ElliottWaver 从股票、指数和已配置的连续交易品种的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
 
@@ -221,6 +221,10 @@ python3 -m venv .venv
 
 ### 从已有安装升级
 
+<a id="upgrade-to-111"></a>
+
+从 1.1.0 升级到 1.1.1，日常命令、数浪逻辑和报告格式不变，可保留原配置、缓存、报告及已迁移的历史库。独立登记的自动全时段资格绑定安装包的源码指纹，需要用新版重新核验才会生效。已采用 `auto` 全时段但只有旧版凭证时，新发行会暂停，不会静默回退，原历史和已发行报告仍可读取。 [补丁版验收](reviews/v1.1.1-release-validation.md)
+
 <a id="upgrade-to-110"></a>
 
 从 1.0.1 升级到 1.1.0 时保留原有配置、缓存和报告目录。仍可按原口径使用日常命令。若需要保留回退能力，请在新版本首次写入历史前先备份 SQLite。回退旧版时使用升级前的备份，不用旧版写迁移后的库。未获相应账户资格时，默认仍用常规盘。同一标的的常规盘与全时段报告不是同一行情口径，不宜直接归因于行情变化。 [美股全时段用法](#选择股票或-etf-的全时段行情) · [离线发布验收范围](reviews/v1.1.0-release-validation.md)
@@ -247,19 +251,19 @@ python3 -m venv .venv
 
 ### 从发布 Wheel 安装
 
-从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.1.0 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
+从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.1.1 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
 
 ```bash
 python3 -m venv .venv
-sha256sum -c elliottwaver-1.1.0-py3-none-any.whl.sha256
-.venv/bin/python -m pip install './elliottwaver-1.1.0-py3-none-any.whl[cn,us]'
+sha256sum -c elliottwaver-1.1.1-py3-none-any.whl.sha256
+.venv/bin/python -m pip install './elliottwaver-1.1.1-py3-none-any.whl[cn,us]'
 .venv/bin/elliottwaver --version
 .venv/bin/elliottwaver demo --symbol 600519.SH
 ```
 
 单市场安装可选择 `[cn]` 或 `[us]`。用源码包可运行 `scripts/` 中的研究、回放和验收脚本。开发和测试用 `-e '.[dev,cn,us]'`。
 
-如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.1.0-py3-none-any.whl` 更新。
+如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.1.1-py3-none-any.whl` 更新。
 
 ### 完全免费、无需 API Key
 

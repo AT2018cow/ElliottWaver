@@ -4,9 +4,9 @@
 
 ElliottWaver 是面向人工中短线分析的本地艾略特波浪工具，覆盖沪深个股、沪深京指数、美股个股与 ETF、SPX 和 NDX 等原生美股指数，以及已配置的连续交易品种。日常输入一个代码就能看中文简报，也可查阅完整规则、历史变化、原始行情和冻结回放。
 
-**ElliottWaver 1.1.0**｜[已发布的安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-110) · [验收记录](docs/reviews/v1.1.0-release-validation.md)
+**ElliottWaver 1.1.1**｜[已发布的安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-111) · [验收记录](docs/reviews/v1.1.1-release-validation.md)
 
-1.1.0 提供美股股票及 ETF 的全时段分析入口。本次按离线验收发布，未验证真实账户的完整交易周或实盘效果。没有已验证的本标的账户资格时，默认仍用常规盘；全时段可按需显式指定。原生指数与参考工具的价格和预案各自独立。[实施与验收范围](docs/US_EQUITY_23H_IMPLEMENTATION_PLAN.md)
+1.1.1 是文档补丁，沿用 1.1.0 的美股股票及 ETF 全时段分析。未验证真实账户的完整交易周或实盘效果。没有已验证的本标的账户资格时，默认仍用常规盘。全时段可按需显式指定。原生指数与参考工具的价格和预案各自独立。 [实施与验收范围](docs/US_EQUITY_23H_IMPLEMENTATION_PLAN.md)
 
 连续交易品种登记一次后即可输入代码分析，可用 Coinbase Exchange 公共行情、标准 CSV 或第三方行情适配器。[连续交易品种使用与接入](docs/USER_GUIDE.md#continuous-instruments)
 
@@ -170,7 +170,7 @@ LATER_SNAPSHOT='填写覆盖到期会话的快照 ID'
 
 1.1.0 的离线证据包括真实固定快照的旧版兼容对照、真实 SPY 夜盘局部回放、合成整周恢复，以及候选和正式安装包各自的测试。原定前向采集已取消，封存和调度预检不计入市场实收。 [1.1.0 验收](docs/reviews/v1.1.0-release-validation.md) · [完整验收索引](docs/reviews/README.md) · [本地验收产物](reports/README.md#近期版本验收)
 
-升级到 1.1.0 时可沿用旧缓存和报告。如需保留回退能力，请在新版首次写入历史前备份 SQLite。比较常规盘和全时段报告时，先确认行情口径。 [升级到 1.1.0](docs/USER_GUIDE.md#upgrade-to-110)
+从 1.1.0 升级到 1.1.1 无需新的历史库迁移。已有自动全时段资格仍绑定原程序指纹，详情见升级手册。 [升级到 1.1.1](docs/USER_GUIDE.md#upgrade-to-111)
 
 ### 开发与技术资料
 

@@ -2,6 +2,8 @@
 
 目标是输入一只个股或一个指数，得到按艾略特波浪规则生成、能逐项复核的收盘分析。报告说明起浪点、主选与备选、各自的规则依据，以及哪些价位会改变判断。日用首版覆盖沪深个股及已接入的沪深京指数，以规则正确、数据可靠和报告可读为发布条件。事件概率是独立研究项。
 
+**源码已接入，未发布。** [使用方法](USER_GUIDE.md#multi-index) · [实施记录](reviews/multi-index-implementation.md) · [多指数分析与自包含报告实施及验收方案](MULTI_INDEX_ANALYSIS_IMPLEMENTATION_PLAN.md)覆盖自选和分组、按市场自动分析、浪型优先的全名单总览、卡片和详情、逐次对比、增量更新及跨指数关联分析。附[历史验收样本](MULTI_INDEX_ANALYSIS_IMPLEMENTATION_PLAN.md#history)和[可直接复制的 Goal 指令](MULTI_INDEX_ANALYSIS_IMPLEMENTATION_PLAN.md#goal)。
+
 针对连续跟踪一个指数的用户，TD-01 至 TD-15 的下一阶段工作、实施依赖和逐项验收见[单指数中短线交易指导实施与验收方案](SINGLE_INDEX_TRADING_IMPLEMENTATION_PLAN.md)。
 
 美股 23 小时扩展以 v1.0.1 为设计基线，1.1.0 发布离线验收覆盖的分析和研究入口。实际账户的完整周期和模型审批不在此次发布结论内。方案仍记录各自的证据要求和验收标准。[美股 23 小时交易全功能实施与验收方案](US_EQUITY_23H_IMPLEMENTATION_PLAN.md)

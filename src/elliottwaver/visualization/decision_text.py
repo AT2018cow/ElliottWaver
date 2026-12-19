@@ -214,14 +214,15 @@ def decision_reading(brief: Brief) -> tuple[str, ...]:
     return (*lines, *_ambiguity_notes(brief))
 
 
-def intraday_update(brief: Brief) -> tuple[str, ...]:
+def intraday_update(brief: Brief, *, recap: bool = False) -> tuple[str, ...]:
     when = (
         market_time_text(brief.last_bar_end_at, brief)
         if brief.last_bar_end_at
         else str(brief.market_asof)
     )
+    title = "分时行情" if recap else "盘中增量"
     result = [
-        f"盘中增量 · {timeframe_text(brief.timeframe)}截至 {when} · 最新分析价 {price_text(brief.latest_price)}"
+        f"{title} · {timeframe_text(brief.timeframe)}截至 {when} · 最新分析价 {price_text(brief.latest_price)}"
     ]
     if brief.cards:
         card = brief.cards[0]
@@ -257,7 +258,8 @@ def intraday_update(brief: Brief) -> tuple[str, ...]:
                 else "暂不可用"
             )
         )
-        result.append("盘中预案跟踪未启用")
+        if not recap:
+            result.append("盘中预案跟踪未启用")
     if brief.reading:
         result.append(_market_line(brief, brief))
     if prior := history_reading(brief):

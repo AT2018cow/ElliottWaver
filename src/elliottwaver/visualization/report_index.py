@@ -389,7 +389,11 @@ def _feature_order(key: tuple[str, str | None]) -> tuple[bool, bool, str]:
 
 
 def write_report_index(
-    symbol_dir: Path, *, current_report: Path | None = None, night_reference: str | None = None
+    symbol_dir: Path,
+    *,
+    current_report: Path | None = None,
+    night_reference: str | None = None,
+    recap: tuple[str, ...] = (),
 ) -> Path:
     archive = symbol_dir / "archive"
     with (archive / ".index.lock").open("a") as lock:
@@ -459,6 +463,10 @@ def write_report_index(
                 older.append(entry)
         sections = ["<h2>本次报告</h2>" + _table([current], symbol_dir)] if current else []
         sections.extend(feature[key] for key in sorted(feature, key=_feature_order))
+        if recap:
+            sections.append(
+                "<h2>最近分时复盘</h2><p>" + "<br>".join(map(html.escape, recap)) + "</p>"
+            )
         if night_reference:
             sections.append(_night_reference_section(symbol_dir, night_reference))
         if live:

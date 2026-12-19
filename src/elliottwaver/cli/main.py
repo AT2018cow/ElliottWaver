@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime
 from functools import wraps
 from importlib.metadata import PackageNotFoundError, version
+from io import StringIO
 from pathlib import Path
 from typing import Annotated
 
@@ -25,6 +26,7 @@ from typer.core import TyperCommand, TyperGroup
 from elliottwaver import __version__
 from elliottwaver.brief import attach_previous, build_brief
 from elliottwaver.budget_reading import budget_reading
+from elliottwaver.cli import multi_index, watchlists
 from elliottwaver.cli.console_render import render_brief, render_brief_summary, render_result
 from elliottwaver.cli.daily import (
     DAILY_HELP,
@@ -38,6 +40,8 @@ from elliottwaver.cli.daily import (
 )
 from elliottwaver.cli.equity_independent import resolve_independent_plans
 from elliottwaver.cli.index_context import attach_index_context, resolve_index_context
+from elliottwaver.cli.multi_index import Period, Task
+from elliottwaver.cli.recap import recap_lines
 from elliottwaver.cli.us_equity_desk import resolve_equity_desk
 from elliottwaver.cli.us_index_desk import resolve_index_desk
 from elliottwaver.config import (
@@ -430,6 +434,9 @@ def _run_brief_core(
     timeframe="auto",
     settings: Settings | None = None,
     snapshot_bundle: MarketDataBundle | None = None,
+    market_cutoff: datetime | None = None,
+    replay_end: datetime | None = None,
+    recap: bool = False,
 ):
     if settings is None:
         settings = load_settings(daily_config_path(config))
@@ -470,7 +477,7 @@ def _run_brief_core(
         cutoff = parse_as_of(
             None,
             instrument,
-            datetime.now(UTC),
+            market_cutoff or datetime.now(UTC),
             settings.data.delayed_access_buffer_minutes,
         )
     chosen, reason = _choose_brief_timeframe(timeframe, source, start, cutoff)
@@ -480,6 +487,7 @@ def _run_brief_core(
     request = AnalysisRequest(
         symbol=symbol,
         as_of=cutoff,
+        bar_end_at=replay_end,
         start=_day(start),
         end=_day(end),
         anchor=anchor_day,
@@ -578,6 +586,8 @@ def _run_brief_core(
         model_issue=model_issue,
     )
     run = build_brief(request, source, settings, summarize_short_history=True, **brief_options)
+    if recap:
+        return run, None
     formats = _brief_formats(format, settings)
     output_root = Path(output_dir) if output_dir else settings.output.directory
     with _brief_history_access(run.brief):
@@ -813,10 +823,14 @@ def _show_automatic_instrument(
     session: USSessionMode | None,
     feed: str | None = None,
     native_pair: bool = False,
+    task: Task | None = None,
     nominal_delay_minutes: int | None = None,
-) -> tuple[int, Path | None]:
+) -> tuple[int, Path | None, tuple[str, ...]]:
     settings = _effective_daily_rules(settings, instrument)
     report = None
+    daily_day = None
+    lines: tuple[str, ...] = ()
+    current = task.cutoff if task else datetime.now(UTC)
     scan_frames = {"15m"}
     if (
         instrument.us_equity_calendar
@@ -825,7 +839,7 @@ def _show_automatic_instrument(
         scan_frames.add(settings.index_guidance.intraday_trigger_timeframe)
 
     def show_period(timeframe: Timeframe) -> int:
-        nonlocal report
+        nonlocal report, daily_day
         try:
             run, output = _run_brief_core(
                 instrument.canonical_symbol,
@@ -833,8 +847,12 @@ def _show_automatic_instrument(
                 settings=settings,
                 session=session,
                 feed=feed,
+                market_cutoff=current,
+                refresh=task.refresh if task else False,
             )
         except _BriefHistoryUnavailable as exc:
+            if task:
+                return task.fail(timeframe, exc, exc.brief)
             render_brief_summary(
                 exc.brief,
                 is_index=instrument.asset_type == "INDEX",
@@ -844,6 +862,8 @@ def _show_automatic_instrument(
             console.print(f"{timeframe_text(timeframe)} · {exc}", markup=False)
             return exc.exit_code
         except ElliottWaverError as exc:
+            if task:
+                return task.fail(timeframe, exc)
             console.print(f"{timeframe_text(timeframe)}暂不可用 · {exc}", markup=False)
             if timeframe == "1d" and isinstance(exc, (DailyBarUnavailable, DailySourceFailed)):
                 _show_previous_daily(console, instrument, settings, exc.readiness.expected_session)
@@ -853,6 +873,19 @@ def _show_automatic_instrument(
                     console, instrument, settings, session_date_at(instrument, datetime.now(UTC))
                 )
             return exc.exit_code
+        except Exception as exc:
+            if task:
+                return task.fail(timeframe, exc)
+            raise
+        if timeframe == "1d":
+            daily_day = getattr(run.brief, "market_asof", None)
+        if task:
+            report = output
+            code = _brief_exit_code(run.brief.status)
+            task.periods[timeframe] = Period(
+                "PUBLISHED", code, run.brief.status, run.brief, run, output
+            )
+            return code
         render_brief_summary(
             run.brief,
             is_index=instrument.asset_type == "INDEX",
@@ -878,7 +911,6 @@ def _show_automatic_instrument(
 
     daily_exit = show_period("1d")
     console.print()
-    current = datetime.now(UTC)
     for frame in sorted(scan_frames, key=lambda frame: (frame != "15m", int(frame[:-1]))):
         try:
             intraday = intraday_availability(
@@ -890,10 +922,14 @@ def _show_automatic_instrument(
                 **({"minutes": int(frame[:-1])} if frame != "15m" else {}),
             )
         except DataError as exc:
+            if task:
+                return task.fail(frame, exc), report, lines
             console.print(f"无法确定交易时段 · {exc}", markup=False)
-            return daily_exit or exc.exit_code, report
+            return daily_exit or exc.exit_code, report, lines
         if intraday == "AVAILABLE":
             show_period(frame)
+        elif task:
+            task.periods[frame] = Period(intraday)
         elif intraday == "AWAITING_BAR":
             console.print(f"盘中行情待更新 · 首根 {timeframe_text(frame)}尚未到可用时间。")
         elif frame == "15m":
@@ -901,19 +937,69 @@ def _show_automatic_instrument(
                 console.print("当前原生点位源不检查盘中条件 · 等待下一条同系列行情。")
             else:
                 console.print("当前为非交易时段。")
-    return daily_exit, report
+        if (
+            frame == "15m"
+            and intraday != "AVAILABLE"
+            and not instrument.scoped_us_calendar
+            and not instrument.continuous_calendar
+            and instrument.asset_type in {"INDEX", "EQUITY"}
+        ):
+            try:
+                run, _ = _run_brief_core(
+                    instrument.canonical_symbol,
+                    timeframe=frame,
+                    settings=settings,
+                    session=session,
+                    feed=feed,
+                    market_cutoff=current,
+                    refresh=task.refresh if task else False,
+                    recap=True,
+                )
+                lines = recap_lines(
+                    run, current, settings.data.delayed_access_buffer_minutes, daily_day
+                )
+                store = SnapshotStore(settings.cache.directory)
+                store.save(run.prepared)
+                if run.background_prepared:
+                    store.save(run.background_prepared)
+                if task:
+                    task.periods[frame] = Period(
+                        "RECAP",
+                        _brief_exit_code(run.brief.status),
+                        run.brief.status,
+                        run.brief,
+                        run,
+                        recap=lines,
+                    )
+                else:
+                    console.print("\n".join(lines), markup=False)
+            except (ElliottWaverError, OSError, ValueError) as exc:
+                if task:
+                    task.fail(frame, exc)
+                else:
+                    reason = str(exc) if isinstance(exc, ElliottWaverError) else type(exc).__name__
+                    lines = (f"分时复盘暂不可用 · {reason}",)
+                    console.print(lines[0], markup=False)
+    return daily_exit, report, lines
 
 
 @guarded
 def run_automatic(
     symbol: str, *, config: Path | None = None, session: USSessionMode | None = None
 ) -> None:
-    settings = load_settings(daily_config_path(config))
+    _automatic(symbol, load_settings(daily_config_path(config)), session=session)
+
+
+def _automatic(
+    symbol: str, settings: Settings, *, session: USSessionMode | None, task: Task | None = None
+) -> None:
     instrument = daily_instrument(symbol, settings.default_index, settings=settings)
     settings = with_index_feed_defaults(settings, instrument)
-    console = Console()
+    console = Console(file=StringIO()) if task else Console()
     try:
-        selected = select_us_session(instrument, settings, session, None, now=datetime.now(UTC))
+        selected = select_us_session(
+            instrument, settings, session, None, now=task.cutoff if task else datetime.now(UTC)
+        )
     except DataError as exc:
         if (
             instrument.market == "US"
@@ -956,6 +1042,7 @@ def run_automatic(
                     console,
                     session="exchange-23h",
                     feed="sip",
+                    task=Task(tool, task.cutoff, task.refresh) if task else None,
                     nominal_delay_minutes=(
                         reference.qualification.nominal_delay_minutes
                         if reference.qualification
@@ -965,25 +1052,28 @@ def run_automatic(
             except ElliottWaverError as exc:
                 console.print(f"{tool} 全时段行情暂不可用 · {exc}", markup=False)
         tool_text = captured.get()
-    daily_exit, report = _show_automatic_instrument(
+    daily_exit, report, recap = _show_automatic_instrument(
         instrument,
         settings,
         console,
         session=session,
         native_pair=bool(tool),
+        task=task,
         nominal_delay_minutes=(
             selected.qualification.nominal_delay_minutes if selected.qualification else None
         ),
     )
     entry = None
-    if tool:
+    if tool or recap:
         if tool_text:
             console.file.write(tool_text)
             console.file.flush()
         symbol_dir = settings.output.directory / canonical
         try:
             (symbol_dir / "archive").mkdir(parents=True, exist_ok=True)
-            entry = write_report_index(symbol_dir, current_report=report, night_reference=tool)
+            entry = write_report_index(
+                symbol_dir, current_report=report, night_reference=tool, recap=recap
+            )
         except OSError as exc:
             console.print(f"报告入口更新失败 · {exc}", markup=False)
     if entry is None:
@@ -991,7 +1081,7 @@ def run_automatic(
             _show_report_entry(console, report)
     else:
         _show_report_path(console, entry, "报告入口")
-    if daily_exit:
+    if daily_exit and not task:
         raise SystemExit(daily_exit)
 
 
@@ -2347,7 +2437,9 @@ def _show_all_brief_options(ctx: typer.Context, value: bool) -> None:
 app = typer.Typer(
     cls=SymbolCommandGroup,
     no_args_is_help=False,
-    help="ElliottWaver 波浪分析。\n\n" + DAILY_HELP,
+    help="ElliottWaver 波浪分析。\n\n"
+    + DAILY_HELP
+    + " 多指数可输入 科创50 SPX，或 add 后直接运行，@组名 查询分组。",
     subcommand_metavar="代码 | 命令",
 )
 data_app = typer.Typer(no_args_is_help=True)
@@ -2595,6 +2687,10 @@ def _show_version(value: bool) -> None:
 @guarded
 def global_options(
     ctx: typer.Context,
+    config: Annotated[Path | None, typer.Option(help="默认自选的配置路径。")] = None,
+    output_dir: Annotated[Path | None, typer.Option(help="默认自选的报告目录。")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="默认自选输出 JSON。")] = False,
+    refresh: bool = typer.Option(False, help="强制刷新默认自选。"),
     show_version: bool = typer.Option(
         False,
         "--version",
@@ -2604,21 +2700,125 @@ def global_options(
     ),
 ) -> None:
     """处理全局选项。"""
+    if ctx.invoked_subcommand is not None and (config or output_dir or json_output or refresh):
+        raise InputError("指定代码或命令时，请将选项放在代码或命令之后")
     if ctx.invoked_subcommand is None:
-        default = load_settings(daily_config_path(None)).default_index
+        if watchlists.read(config).default:
+            return multi_index.execute(
+                [], config, output_dir, json_output, refresh, None, datetime.now(UTC)
+            )
+        default = load_settings(daily_config_path(config)).default_index
         if default:
-            run_automatic(daily_instrument(None, default).canonical_symbol)
+            symbol = daily_instrument(None, default).canonical_symbol
+            if json_output or refresh or output_dir:
+                return multi_index.execute(
+                    [symbol], config, output_dir, json_output, refresh, None, datetime.now(UTC)
+                )
+            run_automatic(symbol, config=config)
+        elif json_output or refresh or output_dir:
+            raise InputError("请先设置默认指数或添加自选指数")
         else:
             typer.echo(ctx.get_help())
 
 
 @app.command("scan", hidden=True, help="按市场时段自动分析指定股票或指数。")
+@guarded
 def scan_command(
-    symbol: str,
-    config: Annotated[Path | None, typer.Option(help="使用指定配置文件。")] = None,
+    symbols: Annotated[list[str], typer.Argument()],
+    config: Path | None = None,
     session: USSessionMode | None = None,
+    output_dir: Path | None = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+    refresh: bool = False,
 ):
-    run_automatic(symbol, config=config, session=session)
+    if (
+        len(symbols) == 1
+        and not symbols[0].startswith("@")
+        and not (output_dir or json_output or refresh)
+    ):
+        return run_automatic(symbols[0], config=config, session=session)
+    multi_index.execute(
+        symbols, config, output_dir, json_output, refresh, session, datetime.now(UTC)
+    )
+
+
+@app.command("rebuild", help="从核验过的多指数归档重建首页。", rich_help_panel=DAILY_COMMANDS)
+@guarded
+def rebuild_command(config: Path | None = None, output_dir: Path | None = None):
+    from elliottwaver.multi_archive import Archive
+
+    archive = Archive(output_dir or load_settings(daily_config_path(config)).output.directory)
+    archive.rebuild()
+    typer.echo(archive.root / "index.html")
+
+
+@app.command("show", help="只读查看已保存的多指数报告。", rich_help_panel=DAILY_COMMANDS)
+@guarded
+def show_command(
+    group: Annotated[str | None, typer.Argument()] = None,
+    run: str | None = None,
+    config: Path | None = None,
+    output_dir: Path | None = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+):
+    multi_index.show(group, run, config, output_dir, json_output)
+
+
+@app.command("add", help="添加默认指数，支持 --file 导入清单。", rich_help_panel=DAILY_COMMANDS)
+@guarded
+def add_command(
+    symbols: Annotated[list[str] | None, typer.Argument()] = None,
+    file: Path | None = None,
+    config: Path | None = None,
+):
+    tokens = list(symbols or [])
+    if file:
+        try:
+            tokens.extend(
+                line.strip()
+                for line in file.read_text().splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            )
+        except OSError as exc:
+            raise InputError(f"无法读取 {file}") from exc
+    typer.echo(watchlists.edit(config, "add", tokens))
+
+
+@app.command("remove", help="从默认自选移除。", rich_help_panel=DAILY_COMMANDS)
+@guarded
+def remove_command(symbols: Annotated[list[str], typer.Argument()], config: Path | None = None):
+    typer.echo(watchlists.edit(config, "remove", symbols))
+
+
+@app.command("list", help="查看自选与分组。", rich_help_panel=DAILY_COMMANDS)
+@guarded
+def list_command(config: Path | None = None):
+    typer.echo(watchlists.describe(watchlists.read(config), config))
+
+
+@app.command("group", help="查看或替换指数分组。", rich_help_panel=DAILY_COMMANDS)
+@guarded
+def group_command(
+    name: str,
+    symbols: Annotated[list[str] | None, typer.Argument()] = None,
+    config: Path | None = None,
+    delete: bool = False,
+    benchmark: str | None = None,
+    style: str | None = None,
+):
+    if not symbols and not delete and benchmark is None and style is None:
+        typer.echo(watchlists.describe(watchlists.read(config), config, name))
+    else:
+        typer.echo(
+            watchlists.edit(
+                config,
+                "delete" if delete else "group",
+                symbols or [],
+                name=name,
+                benchmark=benchmark,
+                style=style,
+            )
+        )
 
 
 @app.command("init", help="为单项命令设置可选的默认指数。", rich_help_panel=DAILY_COMMANDS)

@@ -44,7 +44,7 @@ INDEX_NAMES = {
 }
 DAILY_HELP = (
     "输入指数简称或代码，例如 elliottwaver 科创50、elliottwaver 000688.SH。\n"
-    "自动查看日线，交易中加入可用的盘中判断，并提示与上次的变化。"
+    "自动查看日周线与可用分时，常规时段休市时补充只读复盘。"
 )
 INDEX_FEEDS = {
     "CN": ("cn_index_intraday_feed", "tencent-cn-index"),

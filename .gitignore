@@ -14,3 +14,7 @@ reports/
 !/reports/README.md
 build/
 dist/
+
+# Private index collections
+watchlists.local.yaml
+watchlists.local.yaml.lock

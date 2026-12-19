@@ -273,15 +273,16 @@ def test_symbol_only_runs_periods_and_shows_previous_reports(tmp_path, monkeypat
         shift = timedelta(days=381 if minutes else 0)
         bars = []
         for bar in source.bars:
-            if bar.usable_at + shift > now:
+            delay = timedelta(minutes=20 if minutes else 0)
+            if bar.usable_at + shift + delay > now:
                 continue
             bars.append(
                 bar.model_copy(
                     update={
                         "start_at": bar.start_at + shift,
                         "end_at": bar.end_at + shift,
-                        "available_at": bar.usable_at + shift,
-                        "observed_at": bar.usable_at + shift,
+                        "available_at": bar.usable_at + shift + delay,
+                        "observed_at": bar.usable_at + shift + delay,
                         "session_date": bar.session_date + shift,
                     }
                 )
@@ -307,14 +308,27 @@ def test_symbol_only_runs_periods_and_shows_previous_reports(tmp_path, monkeypat
     )
     premarket = runner.invoke(app, ["SPX"])
     assert premarket.exit_code == 0, premarket.output
-    assert calls == [("SPX", "1d")]
+    assert calls == [("SPX", "1d"), ("SPX", "15m")]
     assert "当前为非交易时段" in premarket.stdout and "与上次相比" not in premarket.stdout
+    assert "只读复盘" in premarket.stdout, premarket.stdout
+    assert "只读复盘" in Path("reports/SPX/index.html").read_text()
+    assert not HistoryStore(Path(".cache/elliottwaver")).query("SPX", timeframe="15m", mode="LIVE")
     assert not Path("config.local.yaml").exists()
+
+    batch = runner.invoke(app, ["SPX", "SPX", "--json"])
+    periods = json.loads(batch.stdout)["rows"][0]["periods"]
+    assert periods["15m"]["state"] == "RECAP"
+    assert not periods["15m"]["issued"] and not periods["15m"]["path"]
+    assert periods["60m"]["state"] == "RECAP"
+    for frame in ("15m", "60m"):
+        assert SnapshotStore(Path(".cache/elliottwaver")).load(periods[frame]["snapshot"])
+    assert not HistoryStore(Path(".cache/elliottwaver")).query("SPX", timeframe="15m", mode="LIVE")
 
     now = datetime(2025, 1, 31, 9, 55, tzinfo=zone)
     pending = runner.invoke(app, ["SPX"])
     assert pending.exit_code == 0, pending.output
-    assert calls == [("SPX", "1d")] * 2
+    assert calls == [("SPX", "1d"), ("SPX", "15m")] * 3
+    assert "只读复盘" in pending.stdout
     assert "盘中行情待更新" in pending.stdout and "与上次相比" in pending.stdout
 
     now = datetime(2025, 1, 31, 15, 18, tzinfo=zone)

@@ -2515,3 +2515,16 @@ def test_upgrade_keeps_waiting_legacy_plan_with_nondefault_display_count(origin)
         prior_config_hashes=frozenset({"different-settings"}),
     )
     assert all(t.observation.state == "CANCELLED" for t in actual_change.tracks)
+
+
+def test_unpublished_index_analysis_never_activates_a_plan(origin):
+    from elliottwaver.multi_index import extract
+
+    brief = projected(origin)
+    assert all(
+        t.plan and t.observation.state in {"WAITING", "NEAR"} for t in brief.index_guidance.tracks
+    )
+    period = extract(brief, None, None, "UNPUBLISHED", 3)["1d"]
+    assert period.waves and not period.active and not period.plans
+    assert "未发行" in "".join(period.summary)
+    assert "冻结预案" not in "".join(period.summary + period.details)

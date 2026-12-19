@@ -108,9 +108,9 @@ def test_one_symbol_runs_distinct_briefs_at_night_without_sharing_state(
     monkeypatch.setattr(cli, "waiting_for_cn_index_daily", lambda *_a: None)
     calls = []
 
-    def run(symbol, *, timeframe, settings, session, feed):
+    def run(symbol, *, timeframe, settings, session, feed, **kwargs):
         calls.append((symbol, timeframe, settings.data.us_index_feed, session, feed))
-        if symbol == "SPX" and native_failure:
+        if symbol == "SPX" and (native_failure or kwargs.get("recap")):
             raise DataError("fixture index unavailable")
         if symbol == "SPY" and not native_failure:
             raise SourceError("fixture SIP unavailable")
@@ -125,6 +125,7 @@ def test_one_symbol_runs_distinct_briefs_at_night_without_sharing_state(
         ("SPY", "1d", "yahoo-index", "exchange-23h", "sip"),
         ("SPY", "15m", "yahoo-index", "exchange-23h", "sip"),
         ("SPX", "1d", "yahoo-index", None, None),
+        ("SPX", "15m", "yahoo-index", None, None),
     ]
     assert "等待下一条同系列行情" in result.stdout
     assert "不替代 SPX 点位" in result.stdout

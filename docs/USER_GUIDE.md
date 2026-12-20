@@ -1,6 +1,6 @@
 # ElliottWaver 中文使用手册
 
-本手册以 ElliottWaver 1.2.0 为基础。未发布源码的[多指数用法](#multi-index)单独标出。单指数日用入口默认采用经典规则。全时段改进在已保存的历史行情上验收。连续交易品种可配置日内计划停市。 [升级到 1.2.0](#upgrade-to-120) · [美股全时段用法](#us23h-workflow) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
+本手册适用于 ElliottWaver 1.3.0。[多指数用法](#multi-index) · [自动选择数据](#auto-recap)。单指数日用入口默认采用经典规则。全时段改进在已保存的历史行情上验收。连续交易品种可配置日内计划停市。 [升级到 1.3.0](#upgrade-to-130) · [美股全时段用法](#us23h-workflow) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
 ElliottWaver 从股票、指数和已配置的连续交易品种的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
 
@@ -20,7 +20,7 @@ ElliottWaver 从股票、指数和已配置的连续交易品种的 K 线中识�
 
 ## 每天看多个指数
 
-**当前源码新增，未随 1.2.0 安装包发布。** 偶尔合看几个指数，直接用一行命令。常用的指数保存一次，以后只需运行 `elliottwaver`，收藏输出目录下的 `index.html`。
+偶尔合看几个指数，直接用一行命令。常用的指数保存一次，以后只需运行 `elliottwaver`，收藏输出目录下的 `index.html`。
 
 ```bash
 elliottwaver 科创50 科创100 上证指数 SPX NDX
@@ -238,7 +238,7 @@ example = "my_market_data.elliott:make_adapter"
 ```
 
 <a id="auto-recap"></a>
-#### 自动选择数据和只读复盘（未发布）
+#### 自动选择数据和只读复盘
 
 只输入代码、自选或分组即可。每次先看最近可用的正式日线和完整周线，短线和波段预案默认分别看 5 和 20 个交易日。常规时段的股票、ETF 和指数还会按以下方式选择分时。多指数共用同一行情截止，各市场分别计算。以下示例按交易所当地时间和默认延迟，假定行情齐全。
 
@@ -309,6 +309,14 @@ python3 -m venv .venv
 
 ### 从已有安装升级
 
+<a id="upgrade-to-130"></a>
+
+**从 1.2.0 升级到 1.3.0** 时，保留配置、行情缓存、单标的历史库、旧报告和发行回执。首次多指数运行建立独立的组合历史，旧单项报告仍可用于各自的历史对比。原单项入口 `reports/<代码>/index.html` 继续可用，组合首页为 `reports/index.html`。
+
+- 不建立默认自选时，直接运行仍使用 `init` 中的指数。执行 `elliottwaver add 科创50 SPX` 后，直接运行将分析这两项。随时可用 `elliottwaver 科创50` 单独查看。清单另存于配置旁的 `watchlists.local.yaml`。
+- 常规品种在非交易时间也会尝试读取分时，可能增加用时。脚本若只要日线结果，可用 `elliottwaver brief SPX --timeframe 1d --json`。多指数 JSON 是带有 `rows` 的批次对象，旧 `watchlist` 的 JSON 数组格式不变。
+- 组合报告不迁移单项发行历史。回退旧程序前保留整个报告目录、缓存和清单，旧程序不能管理新增的组合历史。
+
 <a id="upgrade-to-120"></a>
 
 从 1.1.2 升级到 1.2.0 时保留原配置、缓存和报告路径。新版打开历史库时自动添加归档时段索引列，已有快照、报告和发行回执继续按原身份读取。需要回退时使用升级前的历史库备份。美股自动全时段资格绑定程序指纹，已采用全时段的账户需在新版重新核验；资格暂不可用时，新全时段报告暂停发行。默认独立预案政策为 `OBSERVATION_ONLY`。 [三种时段怎么选](#choose-session) · [独立观察与核销](#us23h-independent-plans) · [版本验收](reviews/v1.2.0-release-validation.md)
@@ -347,19 +355,19 @@ python3 -m venv .venv
 
 ### 从发布 Wheel 安装
 
-从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.2.0 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
+从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.3.0 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
 
 ```bash
 python3 -m venv .venv
-sha256sum -c elliottwaver-1.2.0-py3-none-any.whl.sha256
-.venv/bin/python -m pip install './elliottwaver-1.2.0-py3-none-any.whl[cn,us]'
+sha256sum -c elliottwaver-1.3.0-py3-none-any.whl.sha256
+.venv/bin/python -m pip install './elliottwaver-1.3.0-py3-none-any.whl[cn,us]'
 .venv/bin/elliottwaver --version
 .venv/bin/elliottwaver demo --symbol 600519.SH
 ```
 
 单市场安装可选择 `[cn]` 或 `[us]`。用源码包可运行 `scripts/` 中的研究、回放和验收脚本。开发和测试用 `-e '.[dev,cn,us]'`。
 
-如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.2.0-py3-none-any.whl` 更新。
+如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.3.0-py3-none-any.whl` 更新。
 
 ### 完全免费、无需 API Key
 

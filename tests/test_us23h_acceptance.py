@@ -758,12 +758,23 @@ def test_qualification_recomputes_bound_source_then_publication_pin_and_withdraw
     with pytest.raises(DataError, match="SERIES_PAUSED"):
         with access.protect_us_publication(settings, foreign, live=True, automatic=True, now=when):
             pytest.fail("a cross-account snapshot must not enter publication")
+    # Adoption is stamped after publication. Keep that second clock on the
+    # fixture timeline as well, even when this test runs years later.
+    published = when + timedelta(milliseconds=500)
+
+    class PublicationClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return published.astimezone(tz)
+
+    monkeypatch.setattr(access, "datetime", PublicationClock)
     with access.protect_us_publication(settings, daily, live=True, automatic=True, now=when):
         assert not access.access_ledger(store.root, "SPY").adopted
         lock = next((store.root / "us23h-access").glob("*.lock"))
         with lock.open("a+") as other_operation, pytest.raises(BlockingIOError):
             fcntl.flock(other_operation, fcntl.LOCK_EX | fcntl.LOCK_NB)
     assert access.access_ledger(store.root, "SPY").adopted
+    assert access.access_ledger(store.root, "SPY").changes[-1].at == published
     revoked = when + timedelta(seconds=1)
     access.withdraw_series(store.root, "SPY", "test retained source continuity", now=revoked)
     with pytest.raises(DataError, match="SOURCE_WITHDRAWN"):

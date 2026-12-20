@@ -978,8 +978,11 @@ def _show_automatic_instrument(
                     task.fail(frame, exc)
                 else:
                     reason = str(exc) if isinstance(exc, ElliottWaverError) else type(exc).__name__
-                    lines = (f"分时复盘暂不可用 · {reason}",)
-                    console.print(lines[0], markup=False)
+                    warning = f"分时复盘暂不可用 · {reason}"
+                    console.print(warning, markup=False)
+                    # Without a new daily report or a verified recap, keep the
+                    # last successful landing page intact.
+                    lines = (warning,) if report is not None else ()
     return daily_exit, report, lines
 
 

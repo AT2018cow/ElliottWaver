@@ -4,21 +4,21 @@
 
 ElliottWaver 是面向人工中短线分析的本地艾略特波浪工具，覆盖沪深个股、沪深京指数、美股个股与 ETF、SPX 和 NDX 等原生美股指数，以及已配置的连续交易品种。日常输入一个代码就能看中文简报，也可查阅完整规则、历史变化、原始行情和冻结回放。
 
-**ElliottWaver 1.2.0**｜[安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-120) · [验收记录](docs/reviews/v1.2.0-release-validation.md)
+**ElliottWaver 1.3.0**｜[安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-130) · [验收记录](docs/reviews/v1.3.0-release-validation.md)
 
-1.2.0 将美股常规日周和全时段盘中判断放在同一首屏，新增盘中独立观察、可选的独立条件预案和冻结历史效果评估。日常仍只需输入代码。美股自动入口按该标的的全时段资格选盘，指数点位和夜盘参考 ETF 分别保留自己的行情与预案。本版以既有历史和离线回归验收。 [选择交易时段](docs/USER_GUIDE.md#choose-session) · [历史样本与分母](docs/reviews/us23h-historical-analysis-implementation.md)
+1.3.0 支持一次分析多个指数。每份报告都列出完整名单、当前浪型、下一段判断和观察条件，另列上次以来的变化。常规市场午休或休市时，可以查看最近可用的分时复盘。[从 1.2.0 升级](docs/USER_GUIDE.md#upgrade-to-130) · [选择交易时段](docs/USER_GUIDE.md#choose-session)
 
 连续交易品种登记一次后即可输入代码分析，可用 Coinbase Exchange 公共行情、标准 CSV 或第三方行情适配器。[连续交易品种使用与接入](docs/USER_GUIDE.md#continuous-instruments)
 
 [快速开始](#快速开始) · [数浪与证据](#数浪与证据) · [市场与行情](#市场与行情) · [快照回放与核销](#快照回放与核销) · [研究与验收](#研究与验收)
 
-## 多指数日常阅读（未发布源码）
+## 多指数日常阅读
 
 临时合看可运行 `elliottwaver 科创50 科创100 SPX NDX`。也可以 `elliottwaver add 科创50 科创100 上证指数` 保存自选，此后直接运行 `elliottwaver`，打开 `reports/index.html`。每次都列全名单，先读浪型和所处位置，再看观察条件与前次变化。用 `elliottwaver show` 只读上次报告。[分组、查看和对比](docs/USER_GUIDE.md#multi-index)
 
 ## 单指数日常阅读
 
-只需输入 `elliottwaver 科创50` 或 `elliottwaver SPX`。用 `elliottwaver init 科创50 --yes` 记住指数，未配置多指数自选时直接运行 `elliottwaver`。先看今天的判断、下一项观察和两个期限，再看昨天的条件有没有结果。交易中显示可用的 15 分钟判断，常规市场休市时补充[只读分时复盘](docs/USER_GUIDE.md#auto-recap)（未发布）。可收藏 `reports/<完整代码>/index.html`，从同一个页面查看波浪图、依据和历史。[快速入门](docs/USER_GUIDE.md#单指数快速入门) · [两次收盘的阅读示例](docs/USER_GUIDE.md#按两次收盘读同一条观察) · [0.9.4 版改动](CHANGELOG.md#release-094)
+只需输入 `elliottwaver 科创50` 或 `elliottwaver SPX`。用 `elliottwaver init 科创50 --yes` 记住指数，未配置多指数自选时直接运行 `elliottwaver`。先看今天的判断、下一项观察和两个期限，再看昨天的条件有没有结果。交易中显示可用的 15 分钟判断，常规市场休市时补充[只读分时复盘](docs/USER_GUIDE.md#auto-recap)。可收藏 `reports/<完整代码>/index.html`，从同一个页面查看波浪图、依据和历史。[快速入门](docs/USER_GUIDE.md#单指数快速入门) · [两次收盘的阅读示例](docs/USER_GUIDE.md#按两次收盘读同一条观察) · [0.9.4 版改动](CHANGELOG.md#release-094)
 
 ## 为什么用 ElliottWaver
 

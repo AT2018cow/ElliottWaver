@@ -1,11 +1,13 @@
 # 报告目录说明
 
-日常看盘从 `reports/<标的>/index.html` 进入。要复核一次验证、实验或研究，先按下表找到对应的验收记录，再到本机目录找原始产物。本文档随源码维护，生成的报告、行情快照和缓存不纳入 Git。新克隆通常只有这份说明，看不到表中的本地存档。
+多指数自选从 `reports/index.html` 进入，单标的从 `reports/<标的>/index.html` 进入。要复核一次验证、实验或研究，先按下表找到对应的验收记录，再到本机目录找原始产物。本文档随源码维护，生成的报告、行情快照和缓存不纳入 Git。新克隆通常只有这份说明，看不到表中的本地存档。
 
 ## 日常报告
 
 | 路径（相对于 `reports/`） | 用途 |
 | --- | --- |
+| `index.html`、`multi/groups/<组ID>/index.html` | 多指数首页及分组入口，可用 `elliottwaver rebuild` 从有效存档再生成。 |
+| `multi/catalog.json`、`multi/runs/<批次ID>/` | 组合目录和不可变批次，保留两者才能核对报告、按组查询和跨次比较。 |
 | `<标的>/index.html` | 固定入口，汇总该标的的日线、盘中和详细分析。终端也会给出这个路径。 |
 | `<标的>/archive/brief/` | 每次简报的原始归档。`brief.json` 用于历史查阅、核销和研究，实时发行另有 `issuance.json`。 |
 | `<标的>/archive/analysis/` | 单周期详细分析归档，例如 `analyze` 输出的图表、规则依据和 JSON。 |
@@ -19,6 +21,8 @@
 
 | 本地子目录 | 保存的内容 | 记录入口 |
 | --- | --- | --- |
+| `audit-evidence/multi-index-v130-release/` | 1.3.0 全量离线台账、构建及隔离安装验证。 | [1.3.0 发布前验收](../docs/reviews/v1.3.0-release-validation.md) |
+| `audit-evidence/multi-index/20261219/` | 多指数历史样本、分组对照、网页和打印样例。 | [多指数实施记录](../docs/reviews/multi-index-implementation.md) |
 | `audit-evidence/us23h-v120-release/` | 1.2.0 源码定向回归、安装与冻结行情复验的日志和摘要。 | [1.2.0 版本验收](../docs/reviews/v1.2.0-release-validation.md) |
 | `audit-evidence/v111-release-2026-12-08/` | 1.1.1 文档补丁的 wheel 文件对照、隔离安装、定向验证和发布资产读回。 | [1.1.1 补丁验收](../docs/reviews/v1.1.1-release-validation.md) |
 | `audit-evidence/v112-release-2026-12-08/` | 1.1.2 五项修复的按批离线台账、旧档读回、固定 SPY 复跑、隔离安装与发布工件回执。 | [1.1.2 补丁验收](../docs/reviews/v1.1.2-release-validation.md) |

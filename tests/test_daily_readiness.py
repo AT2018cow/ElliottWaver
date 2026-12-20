@@ -141,6 +141,7 @@ def test_symbol_only_links_verified_prior_report_without_reissuing_it(tmp_path, 
     now = datetime(2024, 4, 15, 15, 31, tzinfo=ZONE)
     missing = runner.invoke(cli.app, [SYMBOL])
     assert missing.exit_code == 3, missing.output
+    assert "分时复盘暂不可用" in missing.stdout
     assert "主源响应缺少所需完整日线" in missing.stdout
     assert "上次有效日线报告 · 行情截至 2024-04-12 · 本次未新发布" in missing.stdout
     assert str(directory / "report.md") in missing.stdout

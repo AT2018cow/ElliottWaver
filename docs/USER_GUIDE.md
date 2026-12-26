@@ -1,6 +1,6 @@
 # ElliottWaver 中文使用手册
 
-本手册适用于 1.4.0。升级前请先了解[当前浪段](#wave-review)和[五日保留与补图](#brief-storage)。[多指数用法](#multi-index) · [自动选择数据](#auto-recap)。单指数日用入口默认采用经典规则。全时段改进在已保存的历史行情上验收。连续交易品种可配置日内计划停市。 [升级到 1.4.0](#upgrade-to-140) · [美股全时段用法](#us23h-workflow) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
+本手册适用于 1.5.0。升级前请先了解[当前浪段](#wave-review)和[五日保留与补图](#brief-storage)。[多指数用法](#multi-index) · [自动选择数据](#auto-recap)。单指数日用入口默认采用经典规则。全时段改进在已保存的历史行情上验收。连续交易品种可配置日内计划停市。 [升级到 1.5.0](#upgrade-to-150) · [美股全时段用法](#us23h-workflow) · [实现与验收状态](IMPLEMENTATION_STATUS.md)
 
 ElliottWaver 从股票、指数和已配置的连续交易品种的 K 线中识别波浪候选，给出规则检查、推进价、失效价和目标区。日常使用直接输入代码，程序根据交易时段生成相应简报，并比对已有判断。单周期深入分析用 `analyze`。
 
@@ -77,7 +77,7 @@ elliottwaver group --delete 宽基
 
 <a id="wave-review"></a>
 
-## 当前浪段怎么读（1.4.0）
+## 当前浪段怎么读（1.5.0）
 
 用法不变。运行 `elliottwaver 科创100` 看单项，或用 `elliottwaver 科创50 科创100 SPX NDX` 比较一组。要核对具体依据，用 `elliottwaver brief 科创100 --details`。关注存档期限的用户请先看[五日保留](#brief-storage)。
 
@@ -336,11 +336,14 @@ python3 -m venv .venv
 ### 从已有安装升级
 
 <a id="upgrade-to-140"></a>
+<a id="upgrade-to-150"></a>
 
-**从 1.3.0 升级到 1.4.0**，继续使用原工作目录、配置、自选、分组、缓存和历史库。日常命令不变，无需重新初始化。旧简报仍能用于前次比较和核销。旧记录没有的浪段证据和演化字段不会自动补算。
+**从 1.4.0 升级到 1.5.0** 只需安装新版。两个版本的功能、命令和数据格式相同，无需重建历史或重新初始化。包源码指纹会变化，绑定旧指纹的资格或验证记录需重新核验。
+
+**从 1.3.0 升级到 1.5.0**，继续使用原工作目录、配置、自选、分组、缓存和历史库。日常命令不变，无需重新初始化。旧简报仍能用于前次比较和核销。旧记录没有的浪段证据和演化字段不会自动补算。
 
 1. **先决定是否保留旧报告文件。** 第一次成功发布就可能清理过期文件。要保留全部文件，请先按[五日保留](#brief-storage)关闭清理或自行归档。
-2. 按[安装步骤](#从发布-wheel-安装)校验并安装新版。运行 `elliottwaver --version` 确认显示 `1.4.0`。如果使用美股全时段的实时资格，请重新核验与包源码指纹绑定的资格。
+2. 按[安装步骤](#从发布-wheel-安装)校验并安装新版。运行 `elliottwaver --version` 确认显示 `1.5.0`。如果使用美股全时段的实时资格，请重新核验与包源码指纹绑定的资格。
 3. 单项运行 `elliottwaver SPX`，组合运行 `elliottwaver 科创50 SPX NDX`。先读当前浪段和两个期限，再看与上次的变化。要查证据用 `elliottwaver brief SPX --details`，需要新简报带图用 `elliottwaver brief SPX --charts`。
 
 <a id="upgrade-to-130"></a>
@@ -389,19 +392,19 @@ python3 -m venv .venv
 
 ### 从发布 Wheel 安装
 
-从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.4.0 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
+从已发布版本下载对应的 wheel 和同名 `.sha256`，放在同一目录。以下命令以 1.5.0 为例。安装依赖需能访问所用 Python 包源。首次运行请在有写权限的工作目录执行。 [发行包](https://github.com/AT2018cow/ElliottWaver/releases)
 
 ```bash
 python3 -m venv .venv
-sha256sum -c elliottwaver-1.4.0-py3-none-any.whl.sha256
-.venv/bin/python -m pip install './elliottwaver-1.4.0-py3-none-any.whl[cn,us]'
+sha256sum -c elliottwaver-1.5.0-py3-none-any.whl.sha256
+.venv/bin/python -m pip install './elliottwaver-1.5.0-py3-none-any.whl[cn,us]'
 .venv/bin/elliottwaver --version
 .venv/bin/elliottwaver demo --symbol 600519.SH
 ```
 
 单市场安装可选择 `[cn]` 或 `[us]`。用源码包可运行 `scripts/` 中的研究、回放和验收脚本。开发和测试用 `-e '.[dev,cn,us]'`。
 
-如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.4.0-py3-none-any.whl` 更新。
+如果之前装过同版本的本地验收 wheel，且所需依赖已安装，获取正式包后可先对比 SHA-256。文件校验值有差异时，核对正式包的校验值后用 `.venv/bin/python -m pip install --force-reinstall --no-deps ./elliottwaver-1.5.0-py3-none-any.whl` 更新。
 
 ### 完全免费、无需 API Key
 
@@ -1189,7 +1192,7 @@ reports/
 
 <a id="brief-storage"></a>
 
-### 简报按需出图与五日保留（1.4.0）
+### 简报按需出图与五日保留（1.5.0）
 
 **升级前请注意**，第一次成功发布日用报告时，程序会清理本次输出根目录中已过期的日用简报、单周期分析报告、配套图表及多指数批次，包括能识别的旧版日用报告。需要长期留档时，请先用外部工具保存，或在实际使用的配置中合并以下设置。程序直接删除到期产物，没有回收站或恢复命令。
 

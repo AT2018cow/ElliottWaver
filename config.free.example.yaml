@@ -21,3 +21,6 @@ cache:
 output:
   directory: reports
   formats: [html, md]
+  brief_charts: false  # 简报按需出图，analyze 不受影响
+  retention:
+    enabled: true  # 成功发布后仅保留最近五个交易日的日用报告。需长期保留请设为 false。

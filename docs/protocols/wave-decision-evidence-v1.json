@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "baseline": "60db33735e6d2b247c9a80d1a1d78c43ea8f834f",
+  "mode": "FROZEN_DATA_REPLAY",
+  "H1": {"cn-000688-retention": 1215, "cn-000698-retention": 1215},
+  "limits": [6000, 8000],
+  "H2": {"000688.SH": 1213, "SPX": 500, "000001.SH": 1214, "NDX": 1256},
+  "H3": {"cn-intraday": [2000,1135,0], "us-intraday": [1554,649,0], "ndx-known-gap": [1554,1261,6]},
+  "H4": {
+    "start": "2025-11", "months": 12, "sessions_per_month": 5,
+    "split_starts": {"development":"2025-11","validation":"2026-04","evaluation":"2026-06"},
+    "purge": "exclude if due or evidence availability reaches next split",
+    "horizons": [5,20], "arms": ["R0","R1","R2","R3","R4","P"],
+    "ablation": "R3_daily_weekly",
+    "events": ["advance_first","wave4_target_first","close_plus_minus_atr","close_band","disagreement"],
+    "price_lookback": 20,
+    "bootstrap": {"months_per_block":[1,2],"include_tail":true,"min_blocks":3,"seed":20261212,"resamples":2000,"quantiles":[0.025,0.975]}
+  },
+  "H5": ["v1.3.0-release-validation","v1.2.0-release-validation","us23h-historical-analysis-implementation"],
+  "storage": {"sessions":5,"formats":["default","charts","json"],"sizes":[1,5,20]},
+  "expectations": {"000688.SH":[[1,">",1427.095,"2026-04-15",1433.354],[2,">=",1588.833,"2026-05-06",1715.081]],"000698.SH":{"advance_below":1173.767,"invalidate_at_or_above":1535.641,"old_ranks":[161,164,165,236,484,705]}}
+}

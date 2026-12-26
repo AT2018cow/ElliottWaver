@@ -1234,7 +1234,9 @@ def test_live_independent_self_track_can_settle_after_its_publication(
 
     monkeypatch.setattr(settlement, "HistoryStore", History)
     monkeypatch.setattr(
-        settlement, "read_issuance", lambda path, brief: readable if brief is origin else known
+        settlement,
+        "business_receipt",
+        lambda root, path, brief: readable if brief is origin else known,
     )
     monkeypatch.setattr(
         settlement,
@@ -1243,7 +1245,7 @@ def test_live_independent_self_track_can_settle_after_its_publication(
     )
     monkeypatch.setattr(settlement.SettlementStore, "_record_plan_rows", lambda *args: None)
     report = origin
-    monkeypatch.setattr(settlement, "read_brief_report", lambda *a, **k: (report, None))
+    monkeypatch.setattr(settlement, "business_report", lambda *a, **k: (report, None))
 
     def settle(plan_, track, parent, supplied, *, receipt_cutoff, cancellation):
         assert plan_ == plan and parent.visible_at == readable and supplied is source
@@ -2528,3 +2530,103 @@ def test_unpublished_index_analysis_never_activates_a_plan(origin):
     assert period.waves and not period.active and not period.plans
     assert "未发行" in "".join(period.summary)
     assert "冻结预案" not in "".join(period.summary + period.details)
+
+
+def test_two_issued_plans_still_settle_from_business_identity_after_expiry(origin, tmp_path):
+    """Simulated terms, with the price target reached on the last swing session."""
+    from elliottwaver.decision_records import register_expiry
+
+    b = projected(origin)
+    folder = publish_brief(replace(origin, brief=b), tmp_path / "reports", formats=())
+    root = tmp_path / "cache"
+    history = HistoryStore(root)
+    history.register(b, folder)
+    store = SnapshotStore(root)
+    store.save(origin.prepared)
+    swing = b.index_guidance.tracks[1].plan
+    bars = [(97, 102, 101)] + [(98, 105, 101)] * 18 + [(101, 108, 106)]
+    snapshots = [store.save(subsequent(origin, swing, bars[:n])) for n in (6, 20)]
+
+    def inspect(sid):
+        result = CliRunner().invoke(
+            app, ["settle", b.brief_digest, "--cache-root", str(root), "--snapshot", sid, "--json"]
+        )
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)["index_plans"]
+
+    before = [inspect(sid) for sid in snapshots]
+    assert {p["observation"]["state"] for p in before[0]} == {"EXPIRED", "TRIGGERED"}
+    assert {p["observation"]["state"] for p in before[1]} == {"EXPIRED", "TARGET_REACHED"}
+    # This synthetic frozen fixture is never a target for automatic LIVE cleanup.
+    register_expiry(history, folder)
+    folder.rename(tmp_path / "removed")
+    assert [inspect(sid) for sid in snapshots] == before
+    assert len(HistoryStore(root).reminders("SPX")) == 2
+
+
+def test_sixth_session_independent_swing_uses_retained_receipt(
+    equity_lifecycle_origin, tmp_path, monkeypatch
+):
+    from elliottwaver import decision_records
+    from elliottwaver import equity_intraday_watch as watch
+    from elliottwaver.cli import equity_independent as resolver
+    from elliottwaver.schemas.equity_watch import EquityIntradayWatch
+    from elliottwaver.schemas.index_plan import EquityIntradayLifecycle, PlanObservation
+
+    run, _, (_, frozen) = equity_lifecycle_origin
+    plan = frozen.model_copy(update={"mode": "LIVE"})
+    at = plan.issued_at + timedelta(seconds=1)
+    cutoff = plan.periods[5].end_at
+    path = tmp_path / "expired"
+    origin = SimpleNamespace(
+        brief_digest="a" * 64,
+        mode="LIVE",
+        as_of=plan.issued_at,
+        equity_intraday_watch=SimpleNamespace(
+            plans=(plan,), terms=SimpleNamespace(input_snapshot_id=plan.input_snapshot_id)
+        ),
+    )
+    current = run.brief.model_copy(
+        update={
+            "timeframe": plan.confirmation_timeframe,
+            "mode": "LIVE",
+            "as_of": cutoff,
+            "evidence_as_of": cutoff,
+        }
+    )
+    scan = replace(run, brief=current)
+    history = SimpleNamespace(
+        root=tmp_path,
+        query=lambda *a, **k: [{"report_path": str(path)}],
+        load=lambda row: origin,
+        latest_equity_lifecycle=lambda *a, **k: None,
+    )
+
+    def retained(root, folder, key):
+        assert (root, folder, key) == (tmp_path, path, origin.brief_digest)
+        return SimpleNamespace(readable_at=at)
+
+    monkeypatch.setattr(decision_records, "expired_record", retained)
+    monkeypatch.setattr(resolver, "verify_price_basis", lambda *a, **k: ("OK", None, at))
+    monkeypatch.setattr(resolver, "background_bundle", lambda *a, **k: None)
+    monkeypatch.setattr(
+        resolver,
+        "observe_equity_intraday",
+        lambda *a, **k: EquityIntradayLifecycle(
+            snapshot_id=plan.input_snapshot_id, observation=PlanObservation(state="TRIGGERED")
+        ),
+    )
+    store = SimpleNamespace(load=lambda sid: run.prepared)
+    prior = resolver.resolve_independent_plans(scan, history, store)
+    assert len(prior) == 1 and prior[0].origin_readable_at == at
+    assert prior[0].status == "TRIGGERED" and prior[0].horizon == "SWING"
+    candidate = EquityIntradayWatch.model_construct(
+        plans=(plan,), state="OBSERVATION", reason="fixture", background_status="AVAILABLE"
+    )
+    monkeypatch.setattr(watch, "build_equity_intraday_watch", lambda *a: candidate)
+    monkeypatch.setattr(watch, "issue_independent_plans", lambda *a: candidate)
+    result = watch.attach_equity_intraday_watch(scan, Settings(), prior)
+    assert result.brief.equity_independent_tracks == prior
+    assert not result.brief.equity_intraday_watch.plans
+    monkeypatch.setattr(decision_records, "expired_record", lambda *a: None)
+    assert not resolver.resolve_independent_plans(scan, history, store)

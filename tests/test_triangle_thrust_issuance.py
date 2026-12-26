@@ -236,6 +236,7 @@ def test_thrust_on_a_certified_triangle_survives_normal_outlook_and_report_archi
             original,
             result=result,
             qualified=(scenario,),
+            ranked_before_display=ranked_before_display,
             projections={scenario.scenario_id: projection},
         )
 

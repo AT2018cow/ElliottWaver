@@ -9,6 +9,7 @@ from elliottwaver.schemas.classical_guidance import ClassicalGuidance
 from elliottwaver.schemas.equity_watch import EquityIntradayWatch, IndependentPlanRead
 from elliottwaver.schemas.index_context import IndexContext
 from elliottwaver.schemas.index_plan import IndexCompetition, IndexGuidance, PlanStructureEvidence
+from elliottwaver.schemas.leg_check import LegReview
 from elliottwaver.schemas.market import (
     Contract,
     DailyFallbackAudit,
@@ -46,6 +47,7 @@ from elliottwaver.schemas.wave import (
     verify_triangle_thrust_parent,
     wave_multiple_scope,
 )
+from elliottwaver.schemas.wave_evidence import WaveEvidence
 from elliottwaver.timeframes import Timeframe
 from elliottwaver.util import digest
 
@@ -323,6 +325,97 @@ class HypothesisWatch(Contract):
         if self.state in {"TOUCHED", "AMBIGUOUS"} and not self.touches:
             raise ValueError("an observed change requires a source bar")
         return self
+
+
+class InterpretationChange(Contract):
+    lineage: str
+    first_session: date
+    first_rank: int = Field(ge=1)
+    origin: str | None = None
+    prior: str | None = None
+    previous_owner: str | None = None
+    previous_rank: int | None = Field(None, ge=1)
+    owner: str | None
+    rank: int | None = Field(ge=1)
+    watch_id: str | None
+    kind: Literal[
+        "NEW",
+        "CONTINUES",
+        "PROMOTED",
+        "SUPPORTED",
+        "THINNER",
+        "SUCCESSOR",
+        "BRANCHED",
+        "CONFLICT",
+        "CHALLENGED",
+        "NOT_REPRODUCED",
+        "SEARCH_LIMITED",
+        "REVISED",
+        "NOT_COMPARABLE",
+        "POLICY_CHANGED",
+        "TERMS_CHANGED",
+    ]
+    earlier_state: WatchState | None = None
+    short_state: WatchState | None = None
+    swing_state: WatchState | None = None
+    known_at: AwareDatetime | None = None
+    proof_changes: tuple[str, ...] = ()
+    branches: tuple[str, ...] = ()
+
+
+class WaveHistory(Contract):
+    version: Literal["1.0"] = "1.0"
+    previous: str | None
+    changes: tuple[InterpretationChange, ...]
+    additional: tuple[HypothesisWatch, ...] = ()
+
+    def bind(self, b):
+        decision = b.index_decision
+        if (
+            not decision
+            or not b.wave_evidence
+            or self.previous != (b.previous.previous_digest if b.previous else None)
+        ):
+            raise ValueError("missing wave history parent")
+        watches = {w.watch_id: w for w in (*decision.watches, *self.additional)}
+        if len(watches) != len(decision.watches) + len(self.additional):
+            raise ValueError("duplicate wave observation")
+        for w in self.additional:
+            t = w.terms
+            if (t.symbol, t.feed, t.mode, t.adjustment, t.retrospective) != (
+                b.symbol,
+                b.feed,
+                b.mode,
+                b.adjustment,
+                b.retrospective,
+            ):
+                raise ValueError("foreign wave terms")
+        seen = set()
+        for c in self.changes:
+            if (
+                c.lineage in seen
+                or c.first_session > b.market_asof
+                or (c.known_at and c.known_at > (b.evidence_as_of or b.as_of))
+            ):
+                raise ValueError("duplicate or future interpretation")
+            seen.add(c.lineage)
+            if c.watch_id:
+                w = watches.get(c.watch_id)
+                # A scope change can close an old observation without importing foreign terms.
+                if (
+                    w is None
+                    and c.kind == c.short_state == c.swing_state == "NOT_COMPARABLE"
+                    and c.earlier_state in {"WAITING", "INCOMPLETE"}
+                    and c.owner is None
+                    and c.rank is None
+                    and self.previous
+                    and c.prior
+                    and c.origin
+                    and len(c.watch_id) == 64
+                ):
+                    continue
+                if not w or (w.short_state, w.state) != (c.short_state, c.swing_state):
+                    raise ValueError("wrong interpretation watch")
 
 
 class DecisionEvent(Contract):
@@ -717,11 +810,58 @@ class Brief(Contract):
     outlook: BriefOutlook | None = Field(None, exclude_if=lambda value: value is None)
     index_context: IndexContext | None = Field(None, exclude_if=lambda value: value is None)
     index_guidance: IndexGuidance | None = Field(None, exclude_if=lambda value: value is None)
+    evolution: WaveHistory | None = Field(None, exclude_if=lambda value: value is None)
+    leg_review: LegReview | None = Field(None, exclude_if=lambda value: value is None)
+    wave_evidence: WaveEvidence | None = Field(None, exclude_if=lambda value: value is None)
     index_decision: IndexDecision | None = Field(None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def scoped_reading(self):
         as_known = self.evidence_as_of or self.as_of
+        if self.evolution:
+            self.evolution.bind(self)
+        if legs := self.leg_review:
+            if (
+                legs.context == "RECAP"
+                or legs.cutoff != as_known
+                or legs.signal_input != self.input_snapshot_id
+                or (
+                    legs.context == "DAILY"
+                    and (
+                        self.timeframe != "1d"
+                        or not self.wave_evidence
+                        or any(
+                            q.owner not in {c.scenario_id for c in self.wave_evidence.counts}
+                            or q.snapshot != self.input_snapshot_id
+                            for q in legs.questions
+                        )
+                    )
+                )
+                or (legs.context == "INTRADAY" and self.timeframe != "15m")
+            ):
+                raise ValueError("leg evidence is not bound to this brief")
+        if evidence := self.wave_evidence:
+            d = self.index_decision
+            if (
+                not d
+                or not self.reading
+                or evidence.snapshot != self.input_snapshot_id
+                or evidence.coordinate != self.price_coordinate_id
+                or evidence.signal != self.last_bar_id
+                or evidence.cutoff != as_known
+                or evidence.market != self.reading.market.state
+                or evidence.search != self.status
+                or evidence.pool != d.competition.qualified_count
+                or tuple(h.sessions for h in evidence.horizons)
+                != (d.short_sessions, d.swing_sessions)
+            ):
+                raise ValueError("current evidence must bind to the frozen decision")
+            evidence.check_schedule(d.periods)
+            ranks = {c.rank: c for c in evidence.counts}
+            if any(
+                c.rank not in ranks or ranks[c.rank].scenario_id != c.scenario_id for c in d.counts
+            ):
+                raise ValueError("current evidence differs from decision witnesses")
         archive_receipt = self.us_index_archive_receipt_cutoff
         if archive_receipt is not None and (
             self.mode != "FROZEN_DATA_REPLAY"

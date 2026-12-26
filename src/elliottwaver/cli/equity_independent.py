@@ -5,13 +5,13 @@ from pathlib import Path
 from elliottwaver.brief import BriefRun
 from elliottwaver.data.periods import background_bundle
 from elliottwaver.data.snapshots import SnapshotStore
+from elliottwaver.decision_records import business_receipt
 from elliottwaver.equity_intraday_plan import observe_equity_intraday, verify_equity_prefix
 from elliottwaver.errors import DataError, ElliottWaverError
 from elliottwaver.history import HistoryStore
 from elliottwaver.index_intraday import ParentIssuance, verify_price_basis
 from elliottwaver.schemas.equity_watch import IndependentPlanRead
 from elliottwaver.util import digest
-from elliottwaver.visualization.brief_formatter import read_issuance
 
 
 def resolve_independent_plans(run: BriefRun, history: HistoryStore, store: SnapshotStore):
@@ -36,7 +36,7 @@ def resolve_independent_plans(run: BriefRun, history: HistoryStore, store: Snaps
             if not watch or not watch.plans or report.as_of >= brief.as_of:
                 continue
             at = (
-                read_issuance(Path(row["report_path"]), report)
+                business_receipt(history.root, Path(row["report_path"]), report)
                 if report.mode == "LIVE"
                 else watch.terms.issued_at
             )

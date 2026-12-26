@@ -444,7 +444,8 @@ def _published_brief(bundle, tmp_path):
         include_weekly=False,
         check_windows=False,
     )
-    path = publish_brief(run, tmp_path / "reports", formats=("md",))
+    # The derived cases below contain only brief.json and daily.json.
+    path = publish_brief(run, tmp_path / "reports", formats=())
     SnapshotStore(tmp_path / ".cache/elliottwaver").save(run.source)
     return run, path
 

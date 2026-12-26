@@ -441,10 +441,13 @@ def svg_chart(result: AnalysisResult, bundle: MarketDataBundle, scenario_index=0
     axes[0].set_xlim(first - 1, future)
     fig.tight_layout()
     stream = io.BytesIO()
-    fig.savefig(
-        stream, format="png" if png else "svg", metadata={"Date": None} if not png else None
-    )
-    plt.close(fig)
+    try:
+        with matplotlib.rc_context({"svg.hashsalt": f"{result.result_digest}:{scenario_index}"}):
+            fig.savefig(
+                stream, format="png" if png else "svg", metadata={"Date": None} if not png else None
+            )
+    finally:
+        plt.close(fig)
     return stream.getvalue()
 
 

@@ -237,9 +237,17 @@ class CacheConfig(Section):
     directory: Path = Path(".cache/elliottwaver")
 
 
+class RetentionConfig(Section):
+    enabled: bool = True
+
+
 class OutputConfig(Section):
     directory: Path = Path("reports")
     formats: tuple[Literal["html", "md", "png"], ...] = ("html", "md")
+    brief_charts: bool = Field(False, exclude_if=lambda value: not value)
+    retention: RetentionConfig = Field(
+        default_factory=RetentionConfig, exclude_if=lambda value: value.enabled
+    )
 
 
 class Settings(BaseSettings):

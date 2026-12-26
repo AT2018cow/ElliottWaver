@@ -385,3 +385,124 @@ def test_exhausted_unwitnessed_template_is_not_a_provisional_match(frames, monke
     assert row.status == row.relation == "UNDETERMINED"
     assert not row.daily_point_ids and row.structure is None
     assert "SEARCH_LIMITED" in row.reason and "INTRADAY_LINK_LIMIT" in work.cutoffs
+
+
+def _scoped_question(frames):
+    from elliottwaver.schemas.leg_check import LegQuestion
+    from elliottwaver.schemas.wave import StructurePoint
+
+    parent, _, pivots = frames
+    points = [
+        StructurePoint(
+            point_id=p.pivot_id,
+            pivot=p,
+            bar_id=parent.raw_bars[p.index].bar_id,
+            price_coordinate_id=parent.provenance.price_coordinate_id,
+            raw_confirmation_bar_id=parent.raw_bars[p.index + 1].bar_id,
+        )
+        for p in pivots
+    ]
+    return LegQuestion(
+        owner="a",
+        snapshot=parent.snapshot_id,
+        timeframe="60m",
+        pattern="IMPULSE",
+        variant=None,
+        stage="COMPLETE",
+        label="1",
+        number=1,
+        allowed=("IMPULSE",),
+        left=points[0],
+        right=points[1],
+        status="UNRESOLVED",
+        parent_known=None,
+        required_depth=2,
+    )
+
+
+def _search(frames, weight=40000):
+    from elliottwaver.config import Settings
+    from elliottwaver.engine.leg_search import LegSearch
+
+    parent, child, _ = frames
+    settings = Settings(
+        analysis={"scales": (0.04, 0.08, 0.16)}, search={"classical_interval_cache_weight": weight}
+    )
+    return LegSearch(parent, child, child.as_of, True, settings)
+
+
+def test_scoped_exact_proof_and_exhaustion_are_independent(frames):
+    q = _scoped_question(frames)
+    search = _search(frames)
+    limited = search.query(q, 0)
+    assert limited.status == "BUDGET_LIMITED", limited
+    result = search.query(q, 5000)
+    assert result.status == "VERIFIED", result
+    assert result.spent and result.proof and result.confirmations
+    assert search.query(q.model_copy(update={"owner": "other"}), 100).reused
+    cold = _search(frames, 0).query(q, 5000)
+    assert result.spent <= cold.spent <= 5000
+    assert cold.model_dump(exclude={"spent"}) == result.model_dump(exclude={"spent"})
+
+
+def test_scoped_leg_does_not_infer_a_negative_from_missing_or_late_prices(frames):
+    q = _scoped_question(frames)
+    parent, child, points = frames
+    j = 21
+    for raw in (False, True):
+        key = "raw_bars" if raw else "bars"
+        bars = getattr(child, key)
+        late = bars[j].model_copy(update={"observed_at": child.as_of + timedelta(seconds=1)})
+        updated = child.model_copy(update={key: (*bars[:j], late, *bars[j + 1 :])})
+        result = _search((parent, updated, points)).query(q, 5000)
+        assert result.status == "MISSING_INPUT" and not result.spent
+    removed = child.model_copy(
+        update={
+            k: tuple(b for i, b in enumerate(getattr(child, k)) if i != j)
+            for k in ("bars", "raw_bars")
+        }
+    )
+    assert _search((parent, removed, points)).query(q, 5000).status == "MISSING_INPUT"
+    assert (
+        _search(frames).query(q.model_copy(update={"snapshot": "other"}), 5000).status
+        == "NOT_COMPARABLE"
+    )
+
+
+def test_targeted_queue_interleaves_two_disputants_and_stops_at_four(frames):
+    from elliottwaver.engine.leg_search import distribute
+
+    q = _scoped_question(frames)
+    a, b = [
+        [q.model_copy(update={"owner": owner, "number": number}) for number in range(1, 5)]
+        for owner in "ab"
+    ]
+    assert distribute([a, b]) == [a[0], b[0], a[1], b[1]]
+
+
+def test_targeted_wrong_parent_slot_open_leg_and_source_mismatch(frames):
+    q = _scoped_question(frames)
+    check = _search(frames)
+    wrong = check.query(q.model_copy(update={"number": 2}), 5000)
+    assert wrong.status == "NOT_COMPARABLE" and wrong.reason == "WRONG_PARENT_SLOT"
+    parent, child, points = frames
+    revised = child.model_copy(
+        update={"provenance": child.provenance.model_copy(update={"feed": "different"})}
+    )
+    assert _search((parent, revised, points)).query(q, 5000).reason == "SOURCE_MISMATCH"
+    tip = q.right.pivot.model_copy(
+        update={"state": "DEVELOPING", "confirmed_at": None, "confirmed_bar_id": None}
+    )
+    active = q.model_copy(update={"right": q.right.model_copy(update={"pivot": tip})})
+    assert check.query(active, 5000).reason == "OPEN_LEG"
+
+
+def test_repeated_interior_extreme_cannot_be_a_unique_witness(frames):
+    q = _scoped_question(frames)
+    parent, child, points = frames
+    bars = list(child.bars)
+    # Both lie inside one hour. Leave its open, high, low and close unchanged.
+    bars[17] = bars[17].model_copy(update={"low": q.left.pivot.price})
+    revised = child.model_copy(update={"bars": tuple(bars), "raw_bars": tuple(bars)})
+    result = _search((parent, revised, points)).query(q, 5000)
+    assert result.reason == "NON_UNIQUE_EXTREME" and not result.spent

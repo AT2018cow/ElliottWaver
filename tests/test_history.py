@@ -476,3 +476,49 @@ def test_history_cli_reads_published_brief(bundle, tmp_path, monkeypatch):
     assert len(rows) == 1
     assert rows[0]["brief_digest"] == run.brief.brief_digest
     assert rows[0]["status"] == run.brief.status
+
+
+def test_planned_expiry_preserves_terms_but_unexpected_loss_does_not(bundle, tmp_path):
+    import pytest
+
+    from elliottwaver.decision_records import business_receipt, expired_record, register_expiry
+    from elliottwaver.errors import DataError
+    from elliottwaver.settlement import SettlementStore
+    from elliottwaver.visualization.brief_formatter import read_issuance
+
+    run = _run(bundle)
+    folder = publish_brief(run, tmp_path / "reports", formats=())
+    root = tmp_path / "cache"
+    store = HistoryStore(root)
+    snapshots = SnapshotStore(root)
+    snapshots.save(run.source)
+    snapshots.save(run.prepared)
+    store.register(run.brief, folder)
+    row = store.query("AAPL")[0]
+    readable = read_issuance(folder, run.brief)
+    misplaced = folder.rename(tmp_path / "misplaced")
+    assert expired_record(root, folder) is None
+    with pytest.raises(DataError):
+        store.load(row)
+    misplaced.rename(folder)
+    register_expiry(store, folder)
+    register_expiry(store, folder)
+    baseline = SettlementStore(root)
+    baseline.register_brief(run.brief, folder)
+    before = baseline.settle_brief(run.brief, folder, bundle)
+    folder.rename(tmp_path / "expired-copy")
+    retained, cmp = store.load_report(row)
+    assert retained == run.brief and row["expired"]
+    assert business_receipt(root, folder, retained) == readable
+    assert not run.brief.cards or cmp.scenarios[0].scenario_id == run.brief.cards[0].scenario_id
+    baseline.register_brief(retained, folder)
+    assert before == baseline.settle_brief(retained, folder, bundle)
+    result = CliRunner().invoke(
+        app, ["settle", retained.brief_digest, "--cache-root", str(root), "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE expired_decisions SET checksum='changed'")
+    with pytest.raises(DataError):
+        store.load(row)

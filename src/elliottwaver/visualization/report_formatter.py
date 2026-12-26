@@ -6,7 +6,7 @@ import json
 import os
 import shutil
 import tempfile
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from elliottwaver.errors import DataError, ExportError
@@ -382,6 +382,7 @@ def publish_report(
             canonical_json(
                 {
                     "schema_version": "1.0",
+                    "published_at": datetime.now(UTC),
                     "input_snapshot_id": bundle.snapshot_id,
                     "result_digest": result.result_digest,
                     "renderer": renderer,

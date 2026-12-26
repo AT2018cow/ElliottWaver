@@ -10,6 +10,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from elliottwaver.data.us_index_calendar import VIX_PUBLICATION_PROFILE
+from elliottwaver.decision_records import business_receipt, expired_record
 from elliottwaver.errors import DataError
 from elliottwaver.index_guidance import TERMINAL_STATES, WAIT_STATES, transition_plan_digest
 from elliottwaver.schemas.brief import Brief
@@ -190,6 +191,9 @@ class HistoryStore:
                 ):
                     if column not in columns:
                         db.execute(f"ALTER TABLE briefs ADD COLUMN {column} TEXT")
+                db.execute("""CREATE TABLE IF NOT EXISTS wave_watch_reports (
+                    brief_digest TEXT NOT NULL, watch_id TEXT NOT NULL, pending INTEGER NOT NULL,
+                    PRIMARY KEY(brief_digest,watch_id))""")
                 self._migrate_base_lineage(db)
                 self._migrate_intraday_columns(db)
                 db.execute(
@@ -390,7 +394,7 @@ class HistoryStore:
             try:
                 brief = self.load(row)
                 at = (
-                    read_issuance(Path(row["report_path"]), brief)
+                    business_receipt(self.root, Path(row["report_path"]), brief)
                     if brief.mode == "LIVE"
                     else brief.outlook.issued_at
                     if brief.outlook
@@ -459,7 +463,7 @@ class HistoryStore:
                     continue
                 brief = self.load(row)
                 at = (
-                    read_issuance(Path(row["report_path"]), brief)
+                    business_receipt(self.root, Path(row["report_path"]), brief)
                     if brief.mode == "LIVE"
                     else brief.outlook.issued_at
                     if brief.outlook
@@ -550,6 +554,19 @@ class HistoryStore:
                     brief.us_archive_profile,
                 ),
             )
+            if brief.evolution:
+                db.executemany(
+                    "INSERT OR REPLACE INTO wave_watch_reports VALUES (?,?,?)",
+                    (
+                        (
+                            brief.brief_digest,
+                            change.watch_id,
+                            int(change.swing_state in {"WAITING", "INCOMPLETE"}),
+                        )
+                        for change in brief.evolution.changes
+                        if change.watch_id
+                    ),
+                )
             if request_key is not None:
                 if brief.mode == "FROZEN_DATA_REPLAY":
                     db.execute(
@@ -818,12 +835,13 @@ class HistoryStore:
             db.commit()
             return bool(cursor.rowcount)
 
-    @staticmethod
-    def _verified_visibility(row: dict, cutoff: datetime) -> bool:
+    def _verified_visibility(self, row: dict, cutoff: datetime) -> bool:
         if row["mode"] != "LIVE":
             return True
         path = Path(row["report_path"])
         try:
+            if stored := expired_record(self.root, path, row["brief_digest"]):
+                return stored.readable_at is not None and stored.readable_at <= cutoff
             brief, _ = read_brief_report(path, expected_digest=row["brief_digest"])
             issued_at = read_issuance(path, brief)
         except (DataError, OSError, KeyError, ValueError):
@@ -838,6 +856,7 @@ class HistoryStore:
         mode: str | None = None,
         timeframe: str | None = None,
         limit: int = 50,
+        include_pending: bool = False,
         retrospective: bool | None = None,
         visible_by: datetime | None = None,
         feed: str | None = None,
@@ -882,6 +901,30 @@ class HistoryStore:
                     }[session]
                 )
             db.row_factory = sqlite3.Row
+            if include_pending and visible_by is None and limit >= 0:
+                # Resolve each watch from the latest visible evidence within these exact filters.
+                # Outside the display window we load only additional reports with open terms.
+                query = (
+                    """
+                WITH ranked AS (
+                    SELECT *, row_number() OVER (ORDER BY
+                      COALESCE(last_bar_end_at,market_asof) DESC,
+                      CASE WHEN mode='FROZEN_DATA_REPLAY' THEN as_of ELSE observed_at END DESC,
+                      brief_digest DESC) AS position
+                    FROM briefs WHERE """
+                    + " AND ".join(clauses)
+                    + """),
+                last_watch AS (
+                    SELECT position, pending,
+                      row_number() OVER (PARTITION BY watch_id ORDER BY position) AS latest
+                    FROM ranked JOIN wave_watch_reports USING (brief_digest)
+                )
+                SELECT * FROM ranked WHERE position <= ? OR position IN
+                  (SELECT position FROM last_watch WHERE latest=1 AND pending=1)
+                ORDER BY position
+                """
+                )
+                return [dict(r) for r in db.execute(query, values)]
             rows = db.execute(
                 "SELECT * FROM briefs WHERE "
                 + " AND ".join(clauses)
@@ -941,4 +984,10 @@ class HistoryStore:
         return self.load_report(row)[0]
 
     def load_report(self, row: dict):
+        stored = expired_record(self.root, Path(row["report_path"]), row["brief_digest"])
+        if stored:
+            if isinstance(row, dict):
+                row["expired"] = True
+                row["readable_at"] = stored.readable_at
+            return stored.brief, stored.comparison
         return read_brief_report(Path(row["report_path"]), expected_digest=row["brief_digest"])

@@ -228,6 +228,10 @@ def execute(
         typer.echo("汇总未安装 · " + type(exc).__name__, err=True)
         raise typer.Exit(3) from exc
     typer.echo(batch.model_dump_json() if json_output else text_report(batch))
+    if mode == "LIVE" and not batch.exit_code:
+        from elliottwaver.retention import after_publication
+
+        after_publication(archive.root, settings, datetime.now(UTC))
     if mode == "LIVE":
         typer.echo(f"首页 {archive.root / 'index.html'}", err=json_output)
     typer.echo(f"存档 {folder / 'index.html'}", err=json_output)
@@ -257,6 +261,13 @@ def show(
             raise InputError("暂无对应报告。已有批次 " + "、".join(list(archive.entries())[-10:]))
         if batch.selection_hash != digest(selection):
             typer.echo("清单已变化，尚未按新清单运行", err=True)
+    from elliottwaver.decision_records import expired_record
+
+    for row in batch.rows:
+        for p in row.periods.values():
+            if p.path and expired_record(settings.cache.directory, Path(p.path), p.archive):
+                p.reason += " · 原报告已到期"
+                p.path = ""
     typer.echo(batch.model_dump_json() if json_output else text_report(batch))
     typer.echo(
         f"清单 {batch.selection_hash[:12]} · {archive.folder(batch.run_id) / 'index.html'}",

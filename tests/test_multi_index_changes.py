@@ -96,3 +96,56 @@ def test_visible_membership_change_and_other_lineage():
     assert new.rows[1].periods["1d"].changes == ["首次记录"]
     with pytest.raises(ValueError):
         build(["SPX"], old.model_copy(update={"mode": "FROZEN_DATA_REPLAY"}))
+
+
+def test_explicit_auxiliary_prefix_changes_only_bound_replay(tmp_path):
+    from pathlib import Path
+
+    import pytest
+
+    from elliottwaver.cli.multi_replay import frozen_row
+    from elliottwaver.cli.watchlists import Lists, expand
+    from elliottwaver.config import Settings
+    from elliottwaver.data.demo import demo_bundle
+    from elliottwaver.visualization.brief_formatter import read_brief_report
+
+    symbol = "000688.SH"
+    daily = demo_bundle(symbol)
+    hourly = demo_bundle(symbol, timeframe="60m")
+    cfg = Settings(
+        analysis={"engine_profile": "classical_v1"},
+        cache={"directory": tmp_path / "cache"},
+        output={"directory": tmp_path / "reports"},
+    )
+    sel = expand([symbol], Lists(), cfg)
+
+    def cell(*aux, cutoff=daily.as_of, opts=cfg):
+        return frozen_row(symbol, daily, opts, cutoff, sel, parent="", auxiliary=aux).periods["1d"]
+
+    a = cell()
+    b = cell(hourly)
+    assert a.state == b.state == "PUBLISHED"
+    assert cell(hourly).state == cell().state == "REUSED"
+    assert a.archive != b.archive
+    orig = read_brief_report(Path(a.path))[0]
+    changed = read_brief_report(Path(b.path))[0]
+    assert hourly.snapshot_id in changed.leg_review.sources
+    assert (
+        orig.wave_evidence == changed.wave_evidence
+        and orig.index_guidance == changed.index_guidance
+    )
+    assert orig.previous == changed.previous
+    assert (
+        cell(
+            opts=cfg.model_copy(
+                update={"output": cfg.output.model_copy(update={"formats": ("md",)})}
+            )
+        ).state
+        == "REUSED"
+    )
+    with pytest.raises(ValueError, match="物理前缀"):
+        cell(hourly, cutoff=hourly.bars[-1].end_at - timedelta(seconds=1))
+    with pytest.raises(ValueError, match="物理前缀"):
+        cell(demo_bundle("SPX", timeframe="60m"))
+    (cfg.cache.directory / "snapshots" / hourly.snapshot_id).rename(tmp_path / "removed")
+    assert cell().state == "REUSED" and cell(hourly).state == "PUBLISHED"

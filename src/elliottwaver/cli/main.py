@@ -1,6 +1,7 @@
 """CLI entrypoints for daily analysis and research."""
 
 import json
+import re
 import sqlite3
 import time
 import webbrowser
@@ -40,6 +41,7 @@ from elliottwaver.cli.daily import (
 )
 from elliottwaver.cli.equity_independent import resolve_independent_plans
 from elliottwaver.cli.index_context import attach_index_context, resolve_index_context
+from elliottwaver.cli.leg_inputs import freeze_auxiliary, resolve_leg_inputs
 from elliottwaver.cli.multi_index import Period, Task
 from elliottwaver.cli.recap import recap_lines
 from elliottwaver.cli.us_equity_desk import resolve_equity_desk
@@ -88,6 +90,7 @@ from elliottwaver.data.us_session_access import (
     withdraw_series,
 )
 from elliottwaver.data.workflow import fetch_bundle
+from elliottwaver.decision_records import business_receipt, business_report, expired_record
 from elliottwaver.engine.templates import TEMPLATES
 from elliottwaver.equity_intraday_watch import attach_equity_intraday_watch
 from elliottwaver.errors import DataError, ElliottWaverError, ExportError, InputError
@@ -100,6 +103,7 @@ from elliottwaver.evaluation.index_plans import (
 from elliottwaver.evaluation.replay import replay
 from elliottwaver.forecast import ModelRegistry, load_model
 from elliottwaver.history import HistoryStore, base_lineage_key
+from elliottwaver.retention import after_publication
 from elliottwaver.schemas.brief import Brief
 from elliottwaver.schemas.market import (
     AnalysisRequest,
@@ -110,7 +114,7 @@ from elliottwaver.schemas.market import (
     USStatusFeed,
 )
 from elliottwaver.service import AnalysisService, engine_rules_version, prepare_bundle
-from elliottwaver.settlement import SettlementStore, support_matrix
+from elliottwaver.settlement import SettlementStore, settle_wave_conditions, support_matrix
 from elliottwaver.timeframes import TIMEFRAMES, Timeframe, normalize_timeframe
 from elliottwaver.us_equity_desk import attach_equity_desk
 from elliottwaver.us_index_desk import attach_index_desk
@@ -120,7 +124,8 @@ from elliottwaver.visualization.brief_formatter import (
     PublicationWindowElapsed,
     publish_brief,
     read_brief_report,
-    read_issuance,
+    read_brief_report_components,
+    render_issued_brief,
 )
 from elliottwaver.visualization.brief_text import (
     grouping_followup_text,
@@ -379,6 +384,8 @@ def run_analyze(
         webbrowser.open((output / "chart.html").resolve().as_uri())
     if result.status == "INSUFFICIENT_DATA" or (result.status == "STALE_DATA" and not allow_stale):
         raise SystemExit(3)
+    if result.mode == "LIVE":
+        after_publication(output.parents[3], settings, datetime.now(UTC))
     return output
 
 
@@ -422,7 +429,7 @@ def _run_brief_core(
     config=None,
     output_dir=None,
     format=None,
-    renderer="plotly",
+    renderer=None,
     refresh=False,
     allow_stale=False,
     allow_gaps=False,
@@ -436,6 +443,8 @@ def _run_brief_core(
     snapshot_bundle: MarketDataBundle | None = None,
     market_cutoff: datetime | None = None,
     replay_end: datetime | None = None,
+    replay_parent: str | None = None,
+    replay_auxiliary: tuple[MarketDataBundle, ...] = (),
     recap: bool = False,
 ):
     if settings is None:
@@ -448,6 +457,14 @@ def _run_brief_core(
                 "search": settings.search.model_copy(update={"max_subwave_depth": subwave_depth})
             }
         )
+    if renderer is None and settings.output.brief_charts and format is None:
+        renderer = "plotly"
+    if renderer is not None and renderer not in {"plotly", "svg"}:
+        raise InputError("请选择 plotly 或 svg")
+    if renderer and "html" not in _brief_formats(format, settings):
+        if format is not None:
+            raise InputError("图表需要 HTML，请使用 --format html 或去掉图表选项")
+        format = ",".join((*_brief_formats(format, settings), "html"))
     store = SnapshotStore(settings.cache.directory)
     if offline and not snapshot:
         raise InputError("--offline requires --snapshot <snapshot-id>")
@@ -500,6 +517,8 @@ def _run_brief_core(
         mode="FROZEN_DATA_REPLAY" if snapshot or as_of or end else "LIVE",
         timeframe=chosen,
     )
+    frozen_aux = freeze_auxiliary(request, instrument, settings)
+
     regular_source = None
     if source is None:
         source = fetch_bundle(request, settings, refresh=refresh)
@@ -586,6 +605,14 @@ def _run_brief_core(
         model_issue=model_issue,
     )
     run = build_brief(request, source, settings, summarize_short_history=True, **brief_options)
+    if getattr(run.brief, "leg_review", None):
+        run = resolve_leg_inputs(run, store, settings, recap, frozen_aux)
+    if replay_parent is not None and request.mode != "FROZEN_DATA_REPLAY":
+        raise InputError("仅可在冻结回放中指定前序")
+    if replay_auxiliary:
+        from elliottwaver.cli.leg_inputs import frozen_legs
+
+        run = frozen_legs(run, replay_auxiliary, settings, store)
     if recap:
         return run, None
     formats = _brief_formats(format, settings)
@@ -626,6 +653,7 @@ def _run_brief_core(
             source.snapshot_id,
             *([run.prepared.snapshot_id] if not live or request.evidence_as_of is not None else []),
             *([run.brief.brief_digest] if not live else []),
+            *([replay_parent] if replay_parent is not None else []),
             engine_rules_version(settings),
             settings.computation_hash,
             settings.index_guidance,
@@ -635,7 +663,12 @@ def _run_brief_core(
             *([desk] if desk is not None else []),
             *([index_desk] if index_desk is not None else []),
             *([independent] if independent else []),
-            *([output_root.resolve(), sorted(set(formats)), renderer] if live else []),
+            *(
+                [output_root.resolve(), sorted(set(formats)), "plotly"]
+                if live and not run.brief.leg_review
+                else []
+            ),
+            *([run.brief.wave_evidence.policy] if run.brief.wave_evidence else []),
         ]
     )
     with store.lock(digest(["brief-lineage", base_lineage_key(run.brief), run.brief.mode])):
@@ -647,12 +680,20 @@ def _run_brief_core(
             )
         if saved is not None:
             issued_path, issued_digest = saved
-            issued, result = read_brief_report(issued_path, expected_digest=issued_digest)
+            if not issued_path.exists() and expired_record(
+                history.root, issued_path, issued_digest
+            ):
+                raise DataError(f"原简报已到期，判断已登记，不重复发行 · {issued_digest}")
+            issued, result, weekly = read_brief_report_components(
+                issued_path, expected_digest=issued_digest
+            )
             if issued.mode != request.mode:
                 raise DataError("brief retry archive mode does not match the request")
-            run = replace(run, brief=issued, result=result)
-            # Rendering a replay in another format is not another historical decision.
-            if not live:
+            run = replace(run, brief=issued, result=result, weekly_result=weekly)
+            # Keep the original decision, evidence and issuance time across presentations.
+            if live and issued.leg_review:
+                issued_path = render_issued_brief(run, issued_path, output_root, formats, renderer)
+            elif not live:
                 issued_path = publish_brief(run, output_root, formats, renderer)
             _refresh_report_entry(issued_path, settings)
             return run, issued_path
@@ -660,11 +701,26 @@ def _run_brief_core(
         previous_result = None
         with _brief_history_access(run.brief):
             try:
-                previous_row = history.previous(run.brief)
+                if replay_parent is None:
+                    previous_row = history.previous(run.brief)
+                else:
+                    previous_row = history.by_digest(replay_parent) if replay_parent else None
+                    if replay_parent and not previous_row:
+                        raise DataError("前序原件不存在")
                 previous = None
                 if previous_row is not None:
                     previous, previous_result = history.load_report(previous_row)
+                    if replay_parent and (
+                        previous.symbol != run.brief.symbol
+                        or previous.timeframe != run.brief.timeframe
+                        or previous.mode != request.mode
+                        or previous.retrospective
+                        or previous.as_of > request.as_of
+                    ):
+                        raise DataError("前序原件与本次回放不匹配")
             except DataError:
+                if replay_parent:
+                    raise
                 previous_row, previous, previous_result = None, None, None
         if previous_row is not None:
             try:
@@ -698,6 +754,7 @@ def _run_brief_core(
                 run,
                 previous,
                 previous_row["report_path"] if previous_row is not None else None,
+                retained_readable_at=previous_row.get("readable_at") if previous_row else None,
                 previous_source=previous_source,
                 current_source=run.source,
                 previous_result=previous_result,
@@ -709,6 +766,8 @@ def _run_brief_core(
             store.save(run.prepared)
             if run.weekly_prepared is not None:
                 store.save(run.weekly_prepared)
+            if run.background_prepared is not None and run.brief.leg_review:
+                store.save(run.background_prepared)
             output = None
             try:
                 # Reads can succeed while another WAL connection holds the writer.
@@ -736,6 +795,8 @@ def _run_brief_core(
                 run = build_brief(
                     request, source, settings, summarize_short_history=True, **brief_options
                 )
+                if run.brief.leg_review:
+                    run = resolve_leg_inputs(run, store, settings, False, frozen_aux)
                 run = attach_equity_desk(run, desk)
                 run = attach_index_desk(run, index_desk)
                 summary = run.brief
@@ -1066,6 +1127,8 @@ def _automatic(
             selected.qualification.nominal_delay_minutes if selected.qualification else None
         ),
     )
+    if not task and not daily_exit and report and (report / "issuance.json").is_file():
+        after_publication(settings.output.directory, settings, datetime.now(UTC))
     entry = None
     if tool or recap:
         if tool_text:
@@ -1108,7 +1171,7 @@ def run_brief(
     config=None,
     output_dir=None,
     format=None,
-    renderer="plotly",
+    renderer=None,
     json_output=False,
     refresh=False,
     open_browser=False,
@@ -1121,7 +1184,10 @@ def run_brief(
     model_registry=None,
     timeframe="auto",
     details=False,
+    charts=False,
 ):
+    if charts or open_browser:
+        renderer = renderer or "plotly"
     settings = load_settings(daily_config_path(config))
     if snapshot and symbol is not None:
         saved = SnapshotStore(settings.cache.directory).load(snapshot)
@@ -1185,11 +1251,29 @@ def run_brief(
         else:
             render_brief(run.brief, run.result, budget_note=note)
         _show_report_entry(Console(), output)
-    if open_browser and "html" in formats:
-        webbrowser.open((output / "index.html").resolve().as_uri())
+    if renderer or (format is None and settings.output.brief_charts):
+        from elliottwaver.visualization.brief_charts import export_charts
+
+        copies = export_charts(output, SnapshotStore(settings.cache.directory), renderer)
+        if copies[0].parent != output.resolve() and not json_output:
+            print("补图 · " + " · ".join(map(str, copies)))
+        if open_browser:
+            webbrowser.open(
+                (
+                    copies[0]
+                    if copies[0].parent != output.resolve()
+                    else output.resolve() / "index.html"
+                ).as_uri()
+            )
     exit_code = _brief_exit_code(run.brief.status, allow_stale=allow_stale)
     if exit_code:
         raise SystemExit(exit_code)
+    if (
+        (output / "issuance.json").is_file()
+        and run.brief.mode == "LIVE"
+        and not run.brief.retrospective
+    ):
+        after_publication(output.parents[3], settings, datetime.now(UTC))
     return output
 
 
@@ -1372,6 +1456,16 @@ def run_watchlist(
         Console().print(table)
     if first_exit:
         raise SystemExit(first_exit)
+    if (
+        records
+        and not model
+        and all(
+            x["mode"] == "LIVE" and (Path(x["path"]) / "issuance.json").is_file() for x in records
+        )
+    ):
+        after_publication(
+            Path(output_dir), load_settings(daily_config_path(config)), datetime.now(UTC)
+        )
     return records
 
 
@@ -1388,7 +1482,17 @@ def run_settle(
     settings = load_settings(Path(config) if config else None)
     root = Path(cache_root) if cache_root else settings.cache.directory
     source_path = Path(reports)
-    if source_path.is_file():
+    requested_digest = None
+    if not source_path.exists() and re.fullmatch("[0-9a-f]{64}", str(reports)):
+        requested_digest = str(reports)
+        store = HistoryStore(root, read_only=True)
+        found = store.by_digest(requested_digest) if store.path.exists() else None
+        if not found:
+            raise InputError("未找到对应的简报摘要")
+        source_path = Path(found["report_path"]) / "brief.json"
+    if source_path.is_file() or (
+        source_path.name == "brief.json" and expired_record(root, source_path.parent)
+    ):
         if source_path.name != "brief.json":
             raise InputError("Settlement requires a brief.json file or a report directory")
         paths = [source_path]
@@ -1405,6 +1509,7 @@ def run_settle(
     plan_rows = {}
     intraday_plan_rows = {}
     equity_watches = {}
+    wave_watches = {}
     issuance_keys = []
     guidance_runs = []
     guidance_receipts = {}
@@ -1414,7 +1519,7 @@ def run_settle(
     settlement_source = None
     for brief_path in paths:
         try:
-            brief, _ = read_brief_report(brief_path.parent)
+            brief, _ = business_report(root, brief_path.parent, expected_digest=requested_digest)
             if brief.brief_digest in seen:
                 continue
             seen.add(brief.brief_digest)
@@ -1450,11 +1555,18 @@ def run_settle(
                 rank = (brief.as_of, source.as_of, brief.brief_digest)
                 if key not in intraday_plan_rows or rank >= intraday_plan_rows[key][0]:
                     intraday_plan_rows[key] = (rank, row)
+            if brief.evolution:
+                receipt = business_receipt(root, brief_path.parent, brief)
+                for wave in settle_wave_conditions(brief, source, receipt):
+                    key = wave["watch_id"]
+                    order = (brief.as_of, brief.brief_digest)
+                    if key not in wave_watches or order > wave_watches[key][0]:
+                        wave_watches[key] = (order, wave)
             if observations := store.settle_equity_watch(brief, brief_path.parent, source):
                 equity_watches[observations["watch_id"]] = observations
             if brief.index_guidance is not None:
                 if brief.mode == "LIVE" and source.snapshot_id == brief.source_snapshot_id:
-                    if visible := read_issuance(brief_path.parent, brief):
+                    if visible := business_receipt(root, brief_path.parent, brief):
                         guidance_receipts[brief.brief_digest] = max(source.as_of, visible)
                 guidance_runs.append((brief, source))
                 for track in brief.index_guidance.tracks:
@@ -1485,6 +1597,8 @@ def run_settle(
     native_plans = [row for row in intraday_plans if row.get("native_index_calendar")]
     if equity_plans:
         result["equity_intraday_plans"] = equity_plans
+    if wave_watches:
+        result["wave_observations"] = [w for _, w in wave_watches.values()]
     if equity_watches:
         result["equity_intraday_observations"] = list(equity_watches.values())
     if native_plans:
@@ -1538,6 +1652,17 @@ def run_settle(
                 str(latest.get("outcome") or "—"),
             )
         Console().print(table)
+        if wave_watches:
+            observations = Table("数法观察（独立于预案）", "首次日期", "短线", "波段", "触及栏")
+            for _, w in wave_watches.values():
+                observations.add_row(
+                    w["watch_id"][:10],
+                    str(w["terms"].origin_session),
+                    w["short_state"],
+                    w["swing_state"],
+                    "、".join(t.raw_bar_id for t in w["touches"]) or "—",
+                )
+            Console().print(observations)
         if guidance_runs or intraday_plans:
             alerts = Table("预案", "期限", "状态", "最后观测会话")
             from elliottwaver.visualization.brief_text import PLAN_STATE_TEXT
@@ -1689,6 +1814,7 @@ def run_history(
     rows = store.query(
         canonical,
         as_of=as_of_day,
+        include_pending=instrument.asset_type == "INDEX" and timeframe_value in {None, "1d"},
         mode=mode_value,
         timeframe=timeframe_value,
         retrospective=lineage,
@@ -1762,7 +1888,9 @@ def run_history(
                         else {}
                     ),
                     "previous_change": brief.previous.change if brief.previous else None,
-                    "path": row["report_path"],
+                    "path": None if row.get("expired") else row["report_path"],
+                    "report_state": "EXPIRED" if row.get("expired") else "AVAILABLE",
+                    **({"evolution": brief.evolution} if brief.evolution else {}),
                     **(
                         {"grouping_alternatives": brief.grouping_alternatives}
                         if brief.grouping_alternatives
@@ -1811,7 +1939,8 @@ def run_history(
                     "status": "UNREADABLE",
                     "primary": None,
                     "previous_change": None,
-                    "path": row["report_path"],
+                    "path": None if row.get("expired") else row["report_path"],
+                    "report_state": "UNREADABLE",
                     "error": str(exc),
                 }
             )
@@ -1839,10 +1968,13 @@ def run_history(
             console.print(f"{canonical} · 日常分析历史", markup=False)
         table = Table("周期", "行情截止", "模式", "状态", "主选", "与上次相比", "报告")
         for record in records:
-            directory = Path(record["path"]).resolve()
-            report = directory / "index.html"
-            if not report.is_file():
-                report = directory
+            link = Text("已到期" if record["report_state"] == "EXPIRED" else "不可读")
+            if record["report_state"] == "AVAILABLE":
+                directory = Path(record["path"]).resolve()
+                report = directory / "index.html"
+                if not report.is_file():
+                    report = directory
+                link = Text("打开", style=Style(link=report.as_uri()))
             table.add_row(
                 timeframe_text(record["timeframe"]) if record["timeframe"] else "—",
                 record["last_bar_local"] or record["market_asof"],
@@ -1852,18 +1984,23 @@ def run_history(
                 previous_change_text(record["previous_change"])
                 if record["previous_change"]
                 else "—",
-                Text("打开", style=Style(link=report.as_uri())),
+                link,
             )
         if records:
             console.print(table)
-            for record in records[:3]:
+            for record in records[:3] + records[50:]:
+                from elliottwaver.visualization.wave_text import change_lines
+
+                for line in change_lines(record.get("evolution")):
+                    console.print("  解释演化 · " + line, markup=False)
                 for text in record.get("watch_history", ()):
                     console.print(f"  观察复核 · {text}", markup=False)
                 for item in record.get("grouping_followups", ()):
                     if item.status in {"INVALIDATED", "AMBIGUOUS"}:
                         stamp = record["last_bar_local"] or record["market_asof"]
                         console.print(f"{stamp} · {grouping_followup_text(item)}", markup=False)
-            _show_report_entry(console, Path(records[0]["path"]))
+            if records[0]["report_state"] == "AVAILABLE":
+                _show_report_entry(console, Path(records[0]["path"]))
         reminders = (
             store.reminders(canonical, mode=mode_value, as_of=as_of_day, retrospective=lineage)
             if timeframe_value in {None, "1d"}
@@ -2448,6 +2585,30 @@ app = typer.Typer(
 data_app = typer.Typer(no_args_is_help=True)
 app.add_typer(data_app, name="data", help="获取或查看行情快照。", rich_help_panel=ANALYSIS_COMMANDS)
 
+reports_app = typer.Typer(no_args_is_help=True)
+app.add_typer(
+    reports_app, name="reports", help="从简报离线补图。", rich_help_panel=ANALYSIS_COMMANDS
+)
+
+
+@reports_app.command("chart")
+@guarded
+def reports_chart(
+    directory: Annotated[Path, typer.Argument(exists=True, file_okay=False)],
+    config: Path | None = None,
+    renderer: str | None = None,
+    open_browser: bool = typer.Option(False, "--open"),
+):
+    from elliottwaver.visualization.brief_charts import export_charts
+
+    settings = load_settings(daily_config_path(config))
+    paths = export_charts(directory, SnapshotStore(settings.cache.directory), renderer)
+    for path in paths:
+        print(path)
+    if open_browser:
+        webbrowser.open(paths[0].as_uri())
+
+
 us23h_app = typer.Typer(no_args_is_help=True)
 app.add_typer(
     us23h_app,
@@ -2900,7 +3061,8 @@ def brief_command(
     top_k: int | None = typer.Option(None, rich_help_panel=ADVANCED_OPTIONS),
     config: Annotated[Path | None, typer.Option(rich_help_panel=ADVANCED_OPTIONS)] = None,
     output_dir: Annotated[Path | None, typer.Option(rich_help_panel=ADVANCED_OPTIONS)] = None,
-    renderer: str = typer.Option("plotly", rich_help_panel=ADVANCED_OPTIONS),
+    renderer: str | None = typer.Option(None, rich_help_panel=ADVANCED_OPTIONS),
+    charts: bool = typer.Option(False, "--charts", help="附带离线主周期与周线图表。"),
     allow_stale: bool = typer.Option(False, rich_help_panel=ADVANCED_OPTIONS),
     allow_gaps: bool = typer.Option(False, rich_help_panel=ADVANCED_OPTIONS),
     subwave_depth: int | None = typer.Option(None, rich_help_panel=ADVANCED_OPTIONS),

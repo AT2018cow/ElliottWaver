@@ -143,7 +143,10 @@ def test_daily_cli_runs_real_reports_with_mocked_market_data(tmp_path, monkeypat
     chart = runner.invoke(app, ["brief", "--open"])
     assert chart.exit_code == 0, chart.output
     daily_chart = next(Path("reports/SPX/archive/brief").glob(f"{now.date()}_*/index.html"))
-    assert opened == [daily_chart.resolve().as_uri()]
+    # Retrying an already issued lightweight brief must not replace its index or receipt.
+    (daily_copy,) = Path("reports/SPX/archive/charts").glob(f"{now.date()}_*/*/daily.html")
+    assert opened == [daily_copy.resolve().as_uri()]
+    assert daily_chart.is_file() and not daily_chart.with_name("daily.html").exists()
 
     temporary = runner.invoke(app, ["brief", "NDX", "--json"])
     assert temporary.exit_code == 0, temporary.output
@@ -152,7 +155,10 @@ def test_daily_cli_runs_real_reports_with_mocked_market_data(tmp_path, monkeypat
     assert history.exit_code == 0, history.output
     records = json.loads(history.stdout)
     assert [row["timeframe"] for row in records] == ["1d", "15m"]
-    assert all(row["mode"] == "LIVE" and Path(row["path"]).is_dir() for row in records)
+    assert all(row["mode"] == "LIVE" for row in records)
+    assert records[0]["report_state"] == "AVAILABLE" and Path(records[0]["path"]).is_dir()
+    # The fixture advances by over a year between intraday and daily.
+    assert records[1]["report_state"] == "EXPIRED" and records[1]["path"] is None
     terminal_history = runner.invoke(app, ["history"])
     assert terminal_history.exit_code == 0, terminal_history.output
     assert "报告入口" in terminal_history.stdout and "SPX/index.html" in terminal_history.stdout

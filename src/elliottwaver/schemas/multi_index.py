@@ -54,7 +54,32 @@ class Event(Record):
     known: AwareDatetime
 
 
+class BoardReview(Record):
+    policy: str
+    cutoff: AwareDatetime
+    snapshot: str
+    original: str
+    tier: Literal["OBSERVABLE", "PENDING", "ENDED", "BOUNDARY"]
+    lead: str
+    dispute: str
+    horizons: list[str] = Field(min_length=2, max_length=2)
+    representatives: list[list[str]] = Field(min_length=2, max_length=2)
+    witnesses: dict[str, int]
+    changes: list[str]
+    previous: str | None
+    leg: str
+
+    @model_validator(mode="after")
+    def bound(self):
+        if self.witnesses.get(self.original) != 1 or any(
+            k not in self.witnesses for h in self.representatives for k in h
+        ):
+            raise ValueError("当前解释缺少原名次")
+        return self
+
+
 class PeriodResult(Record):
+    review: BoardReview | None = Field(None, exclude_if=lambda v: v is None)
     expected_session: date | None = None
     events: list[Event] = Field(default_factory=list)
     timeframe: str
@@ -98,6 +123,14 @@ class PeriodResult(Record):
 
     @model_validator(mode="after")
     def evidence_bounds(self):
+        if self.review and (
+            self.timeframe != "1d"
+            or self.review.snapshot != self.snapshot
+            or self.review.cutoff != self.evidence
+            or self.waves
+            and self.waves[0].scenario != self.review.original
+        ):
+            raise ValueError("当期解释与单项来源不一致")
         if any(
             r.scenario_id not in self.owners
             or r.snapshot_id != self.snapshot
@@ -128,7 +161,7 @@ class IndexRow(Record):
 
 
 class Batch(Record):
-    version: Literal["1.0"] = "1.0"
+    version: Literal["1.0", "1.1"] = "1.1"
     run_id: str = Field(pattern="^[0-9a-f]{32}$")
     identity: str = Field(pattern="^(default|[a-f0-9]{32}|temp-[a-f0-9]{64})$")
     title: str
@@ -159,6 +192,8 @@ class Batch(Record):
             or [r.symbol for r in self.rows] != self.members
         ):
             raise ValueError("汇总名单不闭合")
+        if self.version == "1.0" and any(p.review for r in self.rows for p in r.periods.values()):
+            raise ValueError("旧版组合没有当期解释")
         expanded = sum(len(r.origins) for r in self.rows)
         actual = {
             "requested": len(self.inputs),

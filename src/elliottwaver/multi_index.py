@@ -8,7 +8,14 @@ from elliottwaver.data.periods import bar_available, coherent_bar_prices, covers
 from elliottwaver.evaluation.events import condition_hit
 from elliottwaver.schemas.brief import Brief, BriefCard
 from elliottwaver.schemas.market import MarketDataBundle
-from elliottwaver.schemas.multi_index import Close, Event, PeriodResult, Point, WaveReading
+from elliottwaver.schemas.multi_index import (
+    BoardReview,
+    Close,
+    Event,
+    PeriodResult,
+    Point,
+    WaveReading,
+)
 from elliottwaver.util import digest
 from elliottwaver.visualization.brief_formatter import read_issuance
 from elliottwaver.visualization.brief_text import (
@@ -27,6 +34,14 @@ from elliottwaver.visualization.decision_text import (
     decision_reading,
     intraday_update,
     watch_history,
+)
+from elliottwaver.visualization.wave_text import (
+    boundary,
+    change_lines,
+    dispute,
+    horizon_text,
+    lead,
+    leg_lines,
 )
 
 
@@ -204,6 +219,36 @@ def extract(
             continue
         if p.timeframe == "1d" and source is not None:
             daily_evidence(b, p, source)
+        if (e := b.wave_evidence) and e.counts:
+            first = e.counts[0]
+            p.review = BoardReview(
+                policy=e.policy,
+                cutoff=e.cutoff,
+                snapshot=e.snapshot,
+                original=first.scenario_id,
+                tier=first.tier,
+                lead=lead(e),
+                dispute=dispute(b),
+                horizons=[
+                    f"{h.sessions} 日 · " + horizon_text(b, h.sessions).removesuffix(" · ")
+                    for h in e.horizons
+                ],
+                representatives=[list(h.representatives) for h in e.horizons],
+                witnesses={c.scenario_id: c.rank for c in e.counts},
+                changes=list(change_lines(b.evolution)),
+                previous=b.evolution.previous if b.evolution else None,
+                leg=next(iter(leg_lines(b.leg_review, b)), ""),
+            )
+            if not p.breach:
+                p.applicability = (
+                    "仅观察 · "
+                    if first.tier == "OBSERVABLE"
+                    and first.proof == "VERIFIED"
+                    and not first.has_gap
+                    else "原主选 · "
+                ) + boundary(b, first)
+        elif p.timeframe == "1d" and e is None:
+            p.applicability += " · 旧档未记录当期复核"
         if (
             state not in {"PUBLISHED", "ARCHIVED", "REUSED"}
             or not path
@@ -283,6 +328,12 @@ def extract(
                 p.windows.append(
                     f"{title} {n} 日 · " + (f"观察至 {end}" if end else "观察日历待核")
                 )
+        if p.review:
+            p.levels = [p.review.dispute]
+            p.windows = [
+                h + (" · " + w if w else "")
+                for h, w in zip(p.review.horizons, p.windows or ["", ""], strict=True)
+            ]
         if p.breach:
             p.summary = [s for s in p.summary if not s.startswith("判断")]
         p.details = [
@@ -371,6 +422,15 @@ def compare_period(now: PeriodResult, old: PeriodResult | None) -> list[str]:
             changes.append("沿用同一根行情" if old.end == now.end else "数法延续")
         if a.bias != b.bias:
             changes.append(f"下一段 {a.bias} → {b.bias}")
+    if now.review and old.review:
+        if now.review.policy != old.review.policy:
+            changes.append("当期复核政策改变")
+        elif now.review.horizons != old.review.horizons:
+            changes.append("两档解释变化 · 前批 " + "，".join(old.review.horizons))
+        if now.review.tier != old.review.tier:
+            changes.append("原主选适用性变化")
+    elif bool(now.review) != bool(old.review):
+        changes.append("一侧缺当期复核")
     if old.breach != now.breach:
         changes.append(f"{old.applicability} → {now.applicability}")
     if old.levels != now.levels and [

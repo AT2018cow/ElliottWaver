@@ -4,6 +4,8 @@ import fcntl
 import hashlib
 import json
 import re
+import shutil
+import sys
 import tempfile
 from datetime import UTC, datetime
 from html import escape
@@ -18,6 +20,7 @@ from elliottwaver.visualization.multi_index import html, text_report
 
 
 class CatalogEntry(Record):
+    comparison: str | None = Field(None, pattern="^[0-9a-f]{64}$", exclude_if=lambda x: x is None)
     identity: str = Field(pattern="^(default|[a-f0-9]{32}|temp-[a-f0-9]{64})$")
     title: str
     checksum: str = Field(pattern="^[0-9a-f]{64}$")
@@ -51,12 +54,17 @@ class Archive:
             raise ValueError("报告路径越界")
         return path
 
-    def entries(self) -> dict:
+    def entries(self, *, include_expired=False) -> dict:
         path = self._local(self.base / "catalog.json")
         if not path.exists():
             return {}
         try:
-            return CATALOG.dump_python(CATALOG.validate_json(path.read_bytes(), strict=True))
+            entries = CATALOG.dump_python(CATALOG.validate_json(path.read_bytes(), strict=True))
+            return (
+                entries
+                if include_expired
+                else {k: v for k, v in entries.items() if not v.get("comparison")}
+            )
         except ValueError as exc:
             raise ValueError("多指数目录损坏，无法核验批次记录") from exc
 
@@ -66,9 +74,11 @@ class Archive:
         return self._local(self.base / "runs" / key)
 
     def load(self, key: str, *, record: dict | None = None) -> Batch:
-        record = record or self.entries().get(key)
+        record = record or self.entries(include_expired=True).get(key)
         if not record:
             raise ValueError("无此批次")
+        if record.get("comparison"):
+            raise ValueError("该批次报告已到期，仅保留跨次比较依据")
         folder = self.folder(key)
         manifest = self._local(folder / "manifest.json")
         if not manifest.is_file() or checksum(manifest) != record["checksum"]:
@@ -92,9 +102,10 @@ class Archive:
     def latest(self, identity: str, mode: str, before: datetime | None = None) -> Batch | None:
         eligible = [
             (datetime.fromisoformat(v["cutoff"]), k, v)
-            for k, v in self.entries().items()
+            for k, v in self.entries(include_expired=before is not None).items()
             if v["identity"] == identity
             and v["mode"] == mode
+            and (before is None or v["code"] < 2)
             and (
                 before is None
                 or datetime.fromisoformat(v["visible"]) <= before
@@ -104,7 +115,88 @@ class Archive:
         if not eligible:
             return None
         _, key, record = max(eligible, key=lambda v: (v[0], v[2]["visible"]))
+        if record.get("comparison"):
+            path = self._local(self.base / "comparisons" / (key + ".json"))
+            if checksum(path) != record["comparison"]:
+                raise ValueError("前批比较依据损坏")
+            old = Batch.model_validate_json(path.read_bytes())
+            if (old.run_id, old.identity, old.mode, old.cutoff.isoformat()) != (
+                key,
+                identity,
+                mode,
+                record["cutoff"],
+            ):
+                raise ValueError("前批依据身份不符")
+            return old
         return self.load(key, record=record)
+
+    def expire(self, expired, *, refresh=False):
+        """The catalog distinguishes a comparison basis from an openable run."""
+        if not (self.base / "catalog.json").exists():
+            return []
+        removed = []
+        with self._local(self.base / ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            index = self.entries(include_expired=True)
+            current = {}
+            latest = {}
+            for key, record in index.items():
+                if record["mode"] != "LIVE":
+                    continue
+                try:
+                    folder = self.folder(key)
+                    if not record.get("comparison"):
+                        b = self.load(key, record=record)
+                        if not expired(b, datetime.fromisoformat(record["visible"])):
+                            current[key] = record
+                            stamp = (datetime.fromisoformat(record["cutoff"]), record["visible"])
+                            if b.identity not in latest or stamp > latest[b.identity][0]:
+                                latest[b.identity] = (stamp, key)
+                            continue
+                except (ValueError, OSError, KeyError, TypeError) as exc:
+                    print(f"保留无法校验的批次 {key} · {exc}", file=sys.stderr)
+                    continue
+                if not record.get("comparison"):
+                    # Keep only what compare_rows and compare_period consume.
+                    b.panels.clear()
+                    for row in b.rows:
+                        for p in row.periods.values():
+                            p.details.clear()
+                            p.summary.clear()
+                            p.path = ""
+                            p.prior.clear()
+                            p.changes.clear()
+                            p.windows.clear()
+                            p.events.clear()
+                            for w in p.waves:
+                                w.points.clear()
+                                w.targets.clear()
+                                w.differences = ""
+                            if p.review:
+                                p.review.changes.clear()
+                                p.review.leg = p.review.dispute = p.review.lead = ""
+                    path = self._local(self.base / "comparisons" / (key + ".json"))
+                    atomic_write(path, b.model_dump_json())
+                    Batch.model_validate_json(path.read_bytes())
+                    record["comparison"] = checksum(path)
+                    atomic_write(self.base / "catalog.json", canonical_json(index))
+                if folder.exists():
+                    shutil.rmtree(folder)
+                    removed.append(key)
+            if removed or refresh or any(v.get("comparison") for v in index.values()):
+                ids = set(latest)
+                for identity in {
+                    v["identity"] for v in index.values() if v["mode"] == "LIVE"
+                } - ids:
+                    if re.fullmatch("[a-f0-9]{32}", identity):
+                        self._local(self.base / "groups" / identity / "index.html").unlink(
+                            missing_ok=True
+                        )
+                if not ids and any(v["mode"] == "LIVE" for v in index.values()):
+                    self._local(self.root / "index.html").unlink(missing_ok=True)
+                for _, key in latest.values():
+                    self._publish(current, self.load(key, record=current[key]))
+        return removed
 
     def install(self, b: Batch) -> Path:
         folder = self.folder(b.run_id)
@@ -121,7 +213,7 @@ class Archive:
             Batch.model_validate_json((stage / "summary.json").read_bytes())
             manifest = dict(
                 version="1",
-                render="board-1",
+                render="board-2",
                 source=package_source_digest(),
                 id=b.run_id,
                 started=b.started,
@@ -141,7 +233,7 @@ class Archive:
             atomic_write(stage / "manifest.json", canonical_json(manifest))
             with self._local(self.base / ".lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                index = self.entries()
+                index = self.entries(include_expired=True)
                 if b.run_id in index or folder.exists():
                     raise ValueError("批次已存在")
                 stage.rename(folder)
@@ -171,7 +263,9 @@ class Archive:
                                 if page.exists():
                                     saved.hardlink_to(page)
                                 prior[page] = saved
-                            self._publish(index, b)
+                            self._publish(
+                                {k: v for k, v in index.items() if not v.get("comparison")}, b
+                            )
                         atomic_write(self.base / "catalog.json", canonical_json(index))
                     except Exception:
                         for page, saved in prior.items():

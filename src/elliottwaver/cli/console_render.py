@@ -201,6 +201,10 @@ def _summary_lines(
                 f" · 共 {len(history)} 项，见报告" if len(history) > 1 else ""
             )
         return
+    if brief.leg_review and brief.timeframe.endswith("m"):
+        from elliottwaver.visualization.wave_text import leg_lines
+
+        yield from leg_lines(brief.leg_review, brief)[:1]
     opening = opening_reading(brief)
     if opening:
         yield from opening

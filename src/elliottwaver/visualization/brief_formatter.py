@@ -98,7 +98,7 @@ from elliottwaver.visualization.report_index import (
     catalog_metadata,
 )
 
-BRIEF_TEXT_RENDER_VERSION = "brief-render-v23"
+BRIEF_TEXT_RENDER_VERSION = "brief-render-v24"
 BRIEF_FORMATS = frozenset({"html", "md"})
 _PATTERN_CODE = re.compile(r"\b(?:" + "|".join(map(re.escape, PATTERN)) + r")\b", re.ASCII)
 
@@ -175,6 +175,29 @@ def read_issuance(directory: Path, brief: Brief) -> datetime | None:
         if brief.issuance_required:
             raise ValueError("brief requires a publication receipt")
         return None
+    if "issued_manifest" in manifest:
+        # The receipt signs the original machine-readable decision. A later rendering
+        # can add or omit human-readable files, but cannot replace the evidence.
+        issued = manifest["issued_manifest"]
+        if not isinstance(issued, dict) or "issued_manifest" in issued:
+            raise ValueError("invalid original issuance manifest")
+        for m in (issued, manifest):
+            if not isinstance(m.get("files"), dict):
+                raise ValueError("missing issuance files")
+
+        def business_fields(data):
+            return {
+                k: v
+                for k, v in data.items()
+                if k not in {"issued_manifest", "presentation", "files", "renderer"}
+            }
+
+        if business_fields(issued) != business_fields(manifest) or any(
+            issued["files"].get(name) != manifest["files"].get(name)
+            for name in ("brief.json", "daily.json", "weekly.json")
+        ):
+            raise ValueError("presentation differs from issued evidence")
+        manifest_bytes = canonical_json(issued).encode()
     receipt = json.loads((directory / ISSUANCE_FILE).read_bytes())
     checksum = receipt.pop("receipt_sha256")
     if (
@@ -816,7 +839,9 @@ def brief_markdown(brief: Brief, result: AnalysisResult | None = None) -> str:
     return "\n".join(lines)
 
 
-def brief_html(brief: Brief, result: AnalysisResult | None = None) -> str:
+def brief_html(
+    brief: Brief, result: AnalysisResult | None = None, *, charts=False, folder="."
+) -> str:
     scenarios = {item.scenario_id: item for item in result.scenarios} if result else {}
     phase = us_scoped_phase_text(brief)
     phase_clock = f"<p>{html.escape(phase)}</p>" if phase else ""
@@ -938,6 +963,11 @@ def brief_html(brief: Brief, result: AnalysisResult | None = None) -> str:
             _evidence_details(title, items) for title, items in impulse_detail_sections(result)
         )
     metrics = f"<p>{METRIC_NOTE}</p>" if brief.cards else ""
+    links = f"在简报目录中补图 <code>elliottwaver reports chart .</code>（{html.escape(folder)}）"
+    if charts:
+        links = '<a href="daily.html">打开 K 线图</a>'
+        if brief.weekly:
+            links += ' · <a href="weekly.html">打开周线图</a>'
     return f"""<!doctype html>
 <html lang="zh"><meta charset="utf-8">
 <title>{html.escape(brief.symbol)} · ElliottWaver 收盘摘要</title>
@@ -959,7 +989,7 @@ th,td{{border:1px solid #d8e2ea;padding:8px;text-align:left}}
 {guidance}{context}{outlook}{cards}<section id="history"><h2>与上次相比</h2>
 {_item_list(watch_history(brief))}{comparisons}</section>{retrospective}
 <p>{html.escape(forecast_message(brief.forecast_status))}</p>{forecasts}
-<p><a href="daily.html">打开 K 线图</a></p>
+<p>{links}</p>
 <h2 id="evidence">核对依据</h2>{metrics}<p>{html.escape(omission_text(brief))}</p>
 {"".join(evidence)}
 <p><a href="brief.json">原始摘要 JSON</a> · <a href="daily.json">分析与规则 JSON</a></p>
@@ -1006,6 +1036,34 @@ def read_brief_report_components(
             or {p.name for p in directory.iterdir()} != set(files) | control_files
         ):
             raise ValueError("report file set or version mismatch")
+        if "presentation" in manifest:
+            presentation = manifest["presentation"]
+            if (
+                set(presentation) != {"version", "formats", "charts"}
+                or presentation["version"] != "brief-render-v24"
+                or type(presentation["charts"]) is not bool
+                or not set(presentation["formats"]) <= BRIEF_FORMATS
+            ):
+                raise ValueError("invalid presentation policy")
+            expected = set(required)
+            if "weekly.json" in files:
+                expected.add("weekly.json")
+            if "html" in presentation["formats"]:
+                expected.add("index.html")
+            if "md" in presentation["formats"]:
+                expected.add("report.md")
+            if presentation["charts"]:
+                if "index.html" not in expected:
+                    raise ValueError("chart requires HTML")
+                expected.add("daily.html")
+                if "weekly.json" in files:
+                    expected.add("weekly.html")
+            if expected != set(files):
+                raise ValueError("invalid presentation file set")
+        elif "index.html" in files and (
+            "daily.html" not in files or ("weekly.json" in files and "weekly.html" not in files)
+        ):
+            raise ValueError("missing archived chart")
         payload = {}
         for name, checksum in files.items():
             data = (directory / name).read_bytes()
@@ -1113,15 +1171,28 @@ def read_brief_report_components(
         raise DataError(f"BRIEF_REPORT_INVALID: {exc}") from exc
 
 
+def render_issued_brief(run: BriefRun, issued_from: Path, root: Path, formats, renderer) -> Path:
+    """Render an already verified LIVE decision without opening a new issuance window."""
+    if issued_from.parent == (root / run.brief.symbol / "archive" / "brief").resolve():
+        # Chart-only retries use export_charts alongside the original lightweight report.
+        files = {"html": "index.html", "md": "report.md"}
+        if set(formats) == {fmt for fmt, name in files.items() if (issued_from / name).is_file()}:
+            return issued_from
+    return publish_brief(run, root, formats, renderer, issued_from=issued_from)
+
+
 def publish_brief(
     run: BriefRun,
     root: Path,
     formats=("html", "md"),
-    renderer="plotly",
+    renderer=None,
     *,
     clock: Callable[[], datetime] | None = None,
+    issued_from: Path | None = None,
 ) -> Path:
     formats = tuple(sorted(set(formats)))
+    charts = renderer is not None and "html" in formats
+    renderer = renderer or "plotly"
     if set(formats) - BRIEF_FORMATS or renderer not in {"plotly", "svg"}:
         raise ExportError("Unsupported brief format")
     if run.result.input_snapshot_id != run.prepared.snapshot_id:
@@ -1139,7 +1210,9 @@ def publish_brief(
     ]
     if formats and classical_terminology(run.brief.engine_version):
         render_identity.append(CLASSICAL_TERMS_RENDER_VERSION)
-    if renderer == "plotly" and "html" in formats:
+    if "html" in formats:
+        render_identity.append(charts)
+    if charts and renderer == "plotly":
         render_identity.append(PLOTLY_RENDER_VERSION)
     live = run.brief.mode == "LIVE"
     with_guidance = run.brief.index_guidance is not None
@@ -1159,6 +1232,16 @@ def publish_brief(
     installed = False
     committed = False
     try:
+        origin = None
+        if issued_from is not None:
+            issued = read_brief_report_components(
+                issued_from, expected_digest=run.brief.brief_digest
+            )
+            if not live or issued != (run.brief, run.result, run.weekly_result):
+                raise ExportError("Cannot render a different decision under this receipt")
+            if destination.resolve() == issued_from.resolve():
+                return destination
+            origin = json.loads((issued_from / "manifest.json").read_bytes())
         atomic_write(staging / "brief.json", canonical_json(run.brief))
         atomic_write(staging / "daily.json", canonical_json(run.result))
         if run.weekly_result is not None and run.weekly_prepared is not None:
@@ -1168,7 +1251,11 @@ def publish_brief(
         if "md" in formats:
             atomic_write(staging / "report.md", brief_markdown(run.brief, run.result))
         if "html" in formats:
-            atomic_write(staging / "index.html", brief_html(run.brief, run.result))
+            atomic_write(
+                staging / "index.html",
+                brief_html(run.brief, run.result, charts=charts, folder=destination.name),
+            )
+        if charts:
             atomic_write(
                 staging / "daily.html",
                 render_html(run.result, run.prepared, renderer),
@@ -1178,6 +1265,10 @@ def publish_brief(
                     staging / "weekly.html",
                     render_html(run.weekly_result, run.weekly_prepared, renderer),
                 )
+        if origin:
+            for name in ("brief.json", "daily.json", "weekly.json"):
+                if name in origin["files"]:
+                    shutil.copyfile(issued_from / name, staging / name)
         files = {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in staging.iterdir()
         }
@@ -1197,6 +1288,18 @@ def publish_brief(
                         )
                     ),
                     **({"mode": run.brief.mode} if with_guidance or with_context else {}),
+                    **(
+                        {
+                            "presentation": {
+                                "version": "brief-render-v24",
+                                "formats": formats,
+                                "charts": charts,
+                            }
+                        }
+                        if formats
+                        else {}
+                    ),
+                    **({"issued_manifest": origin} if origin else {}),
                     "renderer": renderer,
                     "brief_digest": run.brief.brief_digest,
                     "source_snapshot_id": run.brief.source_snapshot_id,
@@ -1222,10 +1325,19 @@ def publish_brief(
                 }
             ),
         )
+        if origin:
+            shutil.copyfile(issued_from / ISSUANCE_FILE, staging / ISSUANCE_FILE)
+            read_brief_report(staging, expected_digest=run.brief.brief_digest)
         if live and destination.exists():
             read_brief_report(destination, expected_digest=run.brief.brief_digest)
+            if (
+                origin
+                and (destination / ISSUANCE_FILE).read_bytes()
+                != (staging / ISSUANCE_FILE).read_bytes()
+            ):
+                raise ExportError("Existing representation has a different receipt")
             return destination
-        if live:
+        if live and not origin:
             (staging / ISSUANCE_PENDING).touch()
             _check_publication_time(run.brief, now())
         try:
@@ -1238,7 +1350,9 @@ def publish_brief(
             manifest = json.loads((destination / "manifest.json").read_text())
             if set(manifest["files"]) != set(files) or manifest.get("renderer") != renderer:
                 raise ExportError("Existing brief representation mismatch") from exc
-        if live and installed:
+        if origin:
+            committed = True
+        elif live and installed:
             readable_at = now()
             _check_publication_time(run.brief, readable_at)
             manifest_hash = hashlib.sha256((destination / "manifest.json").read_bytes())

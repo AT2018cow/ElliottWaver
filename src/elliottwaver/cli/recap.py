@@ -14,6 +14,7 @@ from elliottwaver.errors import DataError
 from elliottwaver.schemas.market import Instrument
 from elliottwaver.visualization.brief_text import market_time_text
 from elliottwaver.visualization.decision_text import intraday_update
+from elliottwaver.visualization.wave_text import leg_lines
 
 
 def due_slots(
@@ -75,4 +76,4 @@ def recap_lines(run: BriefRun, cutoff: datetime, delay: int, daily: date | None)
             )
         else:
             lines.append("分时覆盖待核，未汇总")
-    return tuple(lines)
+    return (*lines, *leg_lines(getattr(run, "recap_legs", None), b, True))

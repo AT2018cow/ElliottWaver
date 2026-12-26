@@ -107,7 +107,7 @@ def sections(row: IndexRow) -> list[list[str]]:
             dest.append(
                 "原推演暂停沿用"
                 if p.breach
-                else ("原候选下一段" if p.quality != "CHECKED" else "下一段")
+                else ("原候选下一段" if p.quality != "CHECKED" or p.review else "下一段")
                 + direction_text(w.bias)
             )
             if tf == "1d":
@@ -118,7 +118,13 @@ def sections(row: IndexRow) -> list[list[str]]:
                         + ("已确认" if pt.state == "CONFIRMED" else "发展中或起点待核")
                     )
                 dest.extend([w.proof, p.applicability])
-                if not p.breach:
+                if p.review:
+                    dest.append(p.review.lead)
+                    if p.review.leg:
+                        cycles.append(p.review.leg)
+                    if p.review.changes:
+                        history.append("解释演化 · " + p.review.changes[0])
+                if not p.breach and (not p.review or p.review.tier == "OBSERVABLE"):
                     dest.append(
                         "候选目标 " + w.targets[0]
                         if w.targets and p.quality == "CHECKED"
@@ -131,7 +137,10 @@ def sections(row: IndexRow) -> list[list[str]]:
                     )
         if tf in ("1d", "15m"):
             if tf == "1d":
-                signals.extend(p.levels or ["暂无可核观察位"])
+                if p.review and not p.levels:
+                    signals.extend([p.review.dispute, *p.review.horizons])
+                else:
+                    signals.extend(p.levels or ["暂无可核观察位"])
                 if not any(r.advances_stage for r in p.references):
                     signals.append("无可核推进位")
                 if not p.active:
@@ -184,6 +193,8 @@ def details(row: IndexRow) -> list[str]:
                 for pt in w.points
             )
             lines.extend("原候选投射 · " + t for t in w.targets)
+        if p.review and p.review.previous:
+            lines.append("单项前次判断 " + p.review.previous)
         lines.extend([*p.summary, *p.details])
     return lines
 
@@ -204,7 +215,11 @@ def notes(b: Batch) -> str:
 
 
 def panels(b: Batch) -> list[str]:
-    return [line for group in b.panels for line in group["lines"]]
+    return [
+        line.replace("当前下一段", "原主选下一段").replace("形态同步", "原主选形态同步")
+        for group in b.panels
+        for line in group["lines"]
+    ]
 
 
 def text_report(b: Batch, *, markdown: bool = False) -> str:
@@ -253,6 +268,11 @@ def html(b: Batch, folder: Path, root: Path, nav: str = "") -> str:
                 from elliottwaver.visualization.brief_formatter import read_brief_report
 
                 if not Path(v.path).resolve().is_relative_to(root.resolve()):
+                    continue
+                if b.mode == "LIVE" and folder.parent.name == "runs":
+                    continue  # immutable pages must outlive an individual market's links
+                if not Path(v.path).is_dir():
+                    links.append(timeframe_text(tf) + "原件已到期或缺失，以历史登记为准")
                     continue
                 try:
                     linked, _ = read_brief_report(Path(v.path), expected_digest=v.archive)

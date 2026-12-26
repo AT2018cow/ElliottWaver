@@ -43,7 +43,7 @@ def test_build_brief_has_window_cards_and_digest(bundle):
 def test_publish_brief_writes_manifest_and_hashes(bundle, tmp_path):
     request = AnalysisRequest(symbol="AAPL", as_of=bundle.as_of)
     run = build_brief(request, bundle, Settings(), timeframe_reason="测试日线")
-    path = publish_brief(run, tmp_path, formats=("html", "md"))
+    path = publish_brief(run, tmp_path, formats=("html", "md"), renderer="plotly")
 
     assert (path / "brief.json").exists()
     assert (path / "daily.json").exists()
@@ -70,8 +70,8 @@ def test_plotly_brief_regenerates_after_render_version_changes(bundle, tmp_path,
     with monkeypatch.context() as old_version:
         old_version.setattr(brief_formatter, "PLOTLY_RENDER_VERSION", "plotly-v1")
         old_version.setattr(brief_formatter, "render_html", lambda *_: "<html>old chart</html>")
-        old = publish_brief(run, tmp_path, formats=("html",))
-    current = publish_brief(run, tmp_path, formats=("html",))
+        old = publish_brief(run, tmp_path, formats=("html",), renderer="plotly")
+    current = publish_brief(run, tmp_path, formats=("html",), renderer="plotly")
     assert old != current
     assert (old / "daily.html").read_text() == "<html>old chart</html>"
     assert request.as_of.isoformat() in (current / "daily.html").read_text()

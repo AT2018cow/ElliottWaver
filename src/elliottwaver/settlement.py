@@ -16,6 +16,7 @@ from elliottwaver.data.adjustment import provider_price_scale
 from elliottwaver.data.periods import as_weekly
 from elliottwaver.data.router import route_symbol
 from elliottwaver.data.snapshots import SnapshotStore
+from elliottwaver.decision_records import business_receipt, business_report
 from elliottwaver.engine.indicators import calculate
 from elliottwaver.equity_intraday_watch import evaluate_watch_window
 from elliottwaver.errors import DataError
@@ -52,7 +53,6 @@ from elliottwaver.util import (
     package_source_digest,
     support_test_inputs_digest,
 )
-from elliottwaver.visualization.brief_formatter import read_brief_report, read_issuance
 
 NON_FINAL = {
     "RIGHT_CENSORED",
@@ -198,14 +198,14 @@ class SettlementStore:
 
         if not tracks_for(brief):
             return []
-        brief, _ = read_brief_report(report_path, expected_digest=brief.brief_digest)
+        brief, _ = business_report(self.root, report_path, expected_digest=brief.brief_digest)
         tracks = tracks_for(brief)
         if not tracks:
             return []
         if brief.mode == "LIVE" and source.provenance.frozen_source:
             raise DataError("SETTLEMENT_SOURCE_RETROSPECTIVE: live outcomes require live evidence")
         readable = (
-            read_issuance(report_path, brief)
+            business_receipt(self.root, report_path, brief)
             if brief.mode == "LIVE"
             else brief.outlook.issued_at
             if brief.outlook
@@ -225,7 +225,7 @@ class SettlementStore:
                 raise DataError("EQUITY_PLAN_INTRADAY_ORIGIN_UNAVAILABLE")
             parent = index.load(parent_row)
             origin_at = (
-                read_issuance(Path(parent_row["report_path"]), parent)
+                business_receipt(self.root, Path(parent_row["report_path"]), parent)
                 if parent.mode == "LIVE"
                 else parent.outlook.issued_at
                 if parent.outlook
@@ -297,7 +297,7 @@ class SettlementStore:
     ) -> dict | None:
         if brief.equity_intraday_watch is None or brief.equity_intraday_watch.terms is None:
             return None
-        brief, _ = read_brief_report(path, expected_digest=brief.brief_digest)
+        brief, _ = business_report(self.root, path, expected_digest=brief.brief_digest)
         terms = brief.equity_intraday_watch.terms
         if source.as_of < brief.as_of:
             raise DataError("EQUITY_WATCH_OBSERVATION_UNCOVERED")
@@ -445,8 +445,8 @@ class SettlementStore:
     def register_brief(self, brief: Brief, report_path: Path) -> int:
         """Insert pending keys for a brief; existing keys are left untouched."""
         report_path = report_path.resolve()
-        brief, result = read_brief_report(report_path, expected_digest=brief.brief_digest)
-        published_at = read_issuance(report_path, brief)
+        brief, result = business_report(self.root, report_path, expected_digest=brief.brief_digest)
+        published_at = business_receipt(self.root, report_path, brief)
         asset_type = result.instrument.asset_type
         forecasts = {
             (item.event_id, item.scenario_id or brief.symbol): item for item in brief.forecasts
@@ -637,10 +637,14 @@ class SettlementStore:
     def settle_brief(
         self, brief: Brief, report_path: Path, source_bundle: MarketDataBundle
     ) -> list[dict]:
-        brief, result = read_brief_report(Path(report_path), expected_digest=brief.brief_digest)
+        brief, result = business_report(
+            self.root, Path(report_path), expected_digest=brief.brief_digest
+        )
         if brief.mode == "LIVE" and source_bundle.provenance.frozen_source:
             raise DataError("SETTLEMENT_SOURCE_RETROSPECTIVE: live outcomes require live evidence")
-        readable_at = read_issuance(Path(report_path), brief) if brief.mode == "LIVE" else None
+        readable_at = (
+            business_receipt(self.root, Path(report_path), brief) if brief.mode == "LIVE" else None
+        )
         archive = source_bundle.instrument.us_archive_calendar
         origin = source_bundle.provenance.us_history
         archive_series = origin.series_id if origin else source_bundle.instrument.instrument_id
@@ -1171,3 +1175,56 @@ def support_matrix(
             historical_result=us23h_historical_result,
         ),
     }
+
+
+def settle_wave_conditions(brief, source, receipt):
+    """Separate close from wick evidence. The first event still ends a hypothesis."""
+    from elliottwaver.index_observations import observe_watch
+    from elliottwaver.schemas.brief import HypothesisWatch
+    from elliottwaver.wave_history import bound_watches, settle_wave_history
+
+    watches = bound_watches(brief)
+    cutoff = (
+        max(source.as_of, source.provenance.fetched_at) if brief.mode == "LIVE" else source.as_of
+    )
+    view = brief.model_copy(
+        update=dict(
+            as_of=source.as_of,
+            evidence_as_of=cutoff,
+            input_snapshot_id=source.snapshot_id,
+            price_coordinate_id=source.provenance.price_coordinate_id,
+            feed=source.provenance.feed,
+            adjustment=source.provenance.adjustment,
+            symbol=source.instrument.canonical_symbol,
+            reading=None,
+        )
+    )
+    for row in settle_wave_history(brief, source, receipt):
+        w = watches[row["watch_id"]]
+        t = w.terms
+        visible = w.origin_readable_at
+        if not visible and t.origin_snapshot == brief.source_snapshot_id:
+            visible = receipt
+        row["conditions"] = []
+        if row["swing_state"] in {"REVISED", "NOT_COMPARABLE", "POLICY_CHANGED"}:
+            yield row
+            continue
+        for i, ref in enumerate(t.count.references):
+            terms = t.model_copy(
+                update={"count": t.count.model_copy(update={"references": (ref,)})}
+            )
+            single = HypothesisWatch(terms=terms, watch_id=digest(terms))
+            fact = observe_watch(single, view, source, visible)
+            row["conditions"].append(
+                dict(
+                    reference_index=i,
+                    short_state=fact.short_state,
+                    swing_state=fact.state,
+                    touches=tuple(
+                        hit.model_copy(update={"reference_index": i}) for hit in fact.touches
+                    ),
+                    through=fact.checked_through,
+                    first_gap_reason=fact.first_gap_reason,
+                )
+            )
+        yield row

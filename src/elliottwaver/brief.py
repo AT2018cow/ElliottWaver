@@ -73,6 +73,7 @@ from elliottwaver.index_guidance import (
     reconcile_index_guidance,
 )
 from elliottwaver.index_observations import issue_decision, reconcile_watches
+from elliottwaver.leg_review import initial_review
 from elliottwaver.outlook import build_outlook
 from elliottwaver.schemas.brief import (
     Brief,
@@ -94,10 +95,14 @@ from elliottwaver.schemas.brief import (
     forecast_message,
 )
 from elliottwaver.schemas.index_plan import PublishedEquityLifecycle
+from elliottwaver.schemas.leg_check import LegReview
 from elliottwaver.schemas.market import AnalysisRequest, MarketDataBundle
 from elliottwaver.schemas.wave import AnalysisResult, LevelCondition, PivotPoint, WaveScenario
+from elliottwaver.schemas.wave_evidence import CountAssessment
 from elliottwaver.service import AnalysisService, engine_rules_version, prepare_bundle
 from elliottwaver.util import digest
+from elliottwaver.wave_history import update_history
+from elliottwaver.wave_review import review_pool
 
 _CODE = re.compile(r"^[A-Z][A-Z0-9_]+$")
 
@@ -114,6 +119,9 @@ class BriefRun:
     alternate_prepared: MarketDataBundle | None = None
     qualified: tuple[WaveScenario, ...] = ()
     ranked_before_display: tuple[WaveScenario, ...] = ()
+    assessments: tuple[CountAssessment, ...] = ()
+    recap_legs: LegReview | None = None
+    evidence_buffer: int = 15
     prior_pool_config_hashes: frozenset[str] = frozenset()
     background_prepared: MarketDataBundle | None = None
 
@@ -1232,6 +1240,27 @@ def build_brief(
             daily_buffer_minutes=buffer,
         )
         brief = brief.model_copy(update={"schema_version": "1.3", "index_guidance": guidance})
+    assessments = ()
+    if brief.index_decision and classical:
+        evidence, assessments = review_pool(
+            request, context, prepared, analysis_source, brief, settings, buffer, indicators
+        )
+        brief = brief.model_copy(update={"wave_evidence": evidence})
+    if classical and (brief.wave_evidence or brief.timeframe == "15m"):
+        legs = initial_review(
+            brief,
+            prepared,
+            settings,
+            context.ranked_before_display,
+            background_prepared,
+            background_context,
+            weekly_prepared,
+            wave_relations,
+        )
+        if legs:
+            brief = brief.model_copy(update={"leg_review": legs})
+    if brief.wave_evidence:
+        brief = update_history(brief, prepared, assessments, buffer)
     brief_digest = digest(brief.model_dump(mode="json", exclude={"brief_digest", "generated_at"}))
     brief = brief.model_copy(update={"brief_digest": brief_digest})
     return BriefRun(
@@ -1245,6 +1274,8 @@ def build_brief(
         alternate_prepared=alternate_prepared,
         qualified=context.qualified,
         ranked_before_display=context.ranked_before_display,
+        assessments=assessments,
+        evidence_buffer=buffer,
         background_prepared=background_prepared,
         prior_pool_config_hashes=frozenset(
             settings.computation_hash_at_display_limit(k) for k in range(1, 21)
@@ -2180,13 +2211,19 @@ def attach_previous(
     previous: Brief | None,
     previous_path: str | None = None,
     *,
+    retained_readable_at: datetime | None = None,
     previous_source: MarketDataBundle | None = None,
     current_source: MarketDataBundle | None = None,
     previous_result: AnalysisResult | None = None,
     intraday_witnesses: Mapping[str, PublishedEquityLifecycle] | None = None,
 ) -> BriefRun:
-    previous_visible_at = None
-    if previous is not None and previous_path is not None and previous.mode == "LIVE":
+    previous_visible_at = retained_readable_at
+    if (
+        retained_readable_at is None
+        and previous is not None
+        and previous_path is not None
+        and previous.mode == "LIVE"
+    ):
         from elliottwaver.visualization.brief_formatter import read_issuance
 
         try:
@@ -2215,6 +2252,7 @@ def attach_previous(
             "generated_at": True,
             "index_guidance": True,
             "index_decision": True,
+            "evolution": True,
             "index_context": True,
             "schema_version": True,
             "reading": True,
@@ -2271,6 +2309,10 @@ def attach_previous(
             ),
         }
     )
+    if brief.wave_evidence:
+        brief = update_history(
+            brief, run.prepared, run.assessments, run.evidence_buffer, previous, previous_visible_at
+        )
     brief_digest = digest(brief.model_dump(mode="json", exclude={"brief_digest", "generated_at"}))
     brief = brief.model_copy(update={"brief_digest": brief_digest})
     return replace(run, brief=brief)

@@ -148,6 +148,8 @@ def _parents(
 
 def read_issuance_from_row(row, brief: Brief) -> datetime | None:
     if brief.mode == "LIVE":
+        if isinstance(row, dict) and row.get("expired"):
+            return row["readable_at"]
         return read_issuance(Path(row["report_path"]), brief)
     if brief.mode == "FROZEN_DATA_REPLAY":
         return brief.outlook.issued_at if brief.outlook else None

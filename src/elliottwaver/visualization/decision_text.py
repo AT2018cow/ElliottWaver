@@ -25,6 +25,13 @@ from elliottwaver.visualization.brief_text import (
     price_text,
     timeframe_text,
 )
+from elliottwaver.visualization.wave_text import (
+    change_lines,
+    current_text,
+    horizon_text,
+    leg_lines,
+    wave_details,
+)
 
 
 def _name(count: DecisionCount) -> str:
@@ -54,7 +61,7 @@ def _event_line(decision: IndexDecision, latest_price: float) -> str | None:
 def decision_evidence(brief: Brief) -> tuple[str, ...]:
     decision = brief.index_decision
     if not decision:
-        return ()
+        return wave_details(brief)
     lines = [f"同口径合格候选 {decision.competition.qualified_count} 个"]
     for item in (
         decision.competition.primary,
@@ -73,7 +80,7 @@ def decision_evidence(brief: Brief) -> tuple[str, ...]:
                 f" · 极值栏 {ref.extreme_raw_bar_id} · 确认栏 {ref.confirmation_raw_bar_id}"
                 f" · 确认可见 {market_time_text(ref.known_at, brief)}"
             )
-    return tuple(lines)
+    return (*lines, *wave_details(brief))
 
 
 def watch_history(brief: Brief) -> tuple[str, ...]:
@@ -154,10 +161,16 @@ def decision_reading(brief: Brief) -> tuple[str, ...]:
         main += " · 展示数法有同条件同核验状态"
     if competition:
         main += " · 合格池近分候选" + "、".join(competition)
+    if brief.wave_evidence and brief.wave_evidence.counts:
+        main = "原结构主选 " + main
     lines = [f"判断 · {main} · {_search_line(brief)}"]
     event = _event_line(decision, brief.latest_price)
     gap = _proof_gap_reading(card) if card else ""
-    if event:
+    if current := current_text(brief):
+        lines.extend(current)
+        if changes := change_lines(brief.evolution):
+            lines.append("解释变化 · " + changes[0])
+    elif event:
         lines.append("下一观察 · 仅观察，非正式预案 · " + event)
         if not any(ref.advances_stage for c in decision.counts for ref in c.references):
             lines[-1] += " · 尚无可核推进位"
@@ -194,6 +207,7 @@ def decision_reading(brief: Brief) -> tuple[str, ...]:
             )
         else:
             question = "等待完整周线与日线的父子关系证据"
+        question = horizon_text(brief, length) + question
         state, reason = plan_status_reading(brief, track) if track else ("", "正式预案未启用")
         if plan and track.observation.state in {"WAITING", "NEAR", "TRIGGERED"}:
             due = track.observation.due_session
@@ -260,6 +274,8 @@ def intraday_update(brief: Brief, *, recap: bool = False) -> tuple[str, ...]:
         )
         if not recap:
             result.append("盘中预案跟踪未启用")
+    if not recap:
+        result.extend(leg_lines(brief.leg_review, brief)[:1])
     if brief.reading:
         result.append(_market_line(brief, brief))
     if prior := history_reading(brief):

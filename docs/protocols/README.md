@@ -342,3 +342,32 @@ Alpaca 的 CTA／UTP 源自 2025 年 11 月 3 日改以股为单位，流式字�
 用 `compare_search_usability.py` 比较搜索预算时，注册的 `source.session_scope.calendar_version` 绑定**源快照**的日历摘要，并明确 `signal_phase`、`signal_bar_id`、`prepared_start`、`request.bar_end_at`。全时段日线的缓存旁注按标的、来源、资产 ID、时段版本及延迟分开，不影响预案或概率。
 
 盲标 JSON 模板不包含真实日期时间、标的、输入哈希、未来价格或引擎候选。价格表保留相对会话、阶段、栏时长和空档。对外只提供 `review/`，其同级私有回执留在研究者手中。正式留出仍须先使用 `wave_theory_blind.py seal`。对同一个价格区间重新导出的匿名编号可以不同，导入仍识别原案例并在原切分去重。重复标注冲突和跨切分复用会拒绝。训练及一致性报告按标的、口径、周期、阶段和来源分组。识别认可和价格事件概率分开登记，合成夹具不会授予任何真实批准。
+
+<a id="wave-history"></a>
+
+## 当前浪段的冻结历史研究（1.4.0 开发版）
+
+[事前登记](wave-decision-evidence-v1.json)和[实施记录](../reviews/wave-decision-evidence-implementation.md)使用同一套只读行情。每个标的每月前五个交易日各决定一次。按月重启解释链，核销用随后完整的 5 或 20 个交易日。20 日趋势对照取判断日收盘与 20 个交易日前收盘的差值方向。立场不明、同栏、缺证、未定义及跨段剔除分别计数。先达方向按判断日收盘上下各一个 ATR 首触核对，到期收盘另按严格超出边界核对。
+
+| 标识 | 含义 |
+| --- | --- |
+| R0 | 1.3.0 结构首选及原条件。早已退出的阶段只用于基线比较 |
+| R1、R2 | 复核当前可用性，再加入代表之间的分歧 |
+| R3、R4 | 依次加入截止内能取得的定向子证和同月相邻日演化 |
+| P | 同日价格方向对照，不给它虚构波浪事件 |
+| R3_daily_weekly | 关闭盘中补证的同一格对照，不增加市场分母 |
+
+具备登记原件和本地验收目录后，在项目根使用[有界执行函数](../WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md#105-运行命令约定)。判断封存后再打开后续行情。分段重跑与合并跑共用日历边界，后续证据越过下一段起点也要剔除。月块重采样保留尾月，少于三个有效块不给区间。
+
+```bash
+wave_run=reports/audit-evidence/wave-decision-evidence/run-001
+run_wave_evidence_step 7200 .venv/bin/python -m scripts.evaluate_wave_decision_evidence freeze --run "$wave_run" --resume
+run_wave_evidence_step 600 .venv/bin/python -m scripts.evaluate_wave_decision_evidence score --run "$wave_run"
+for split in development validation evaluation; do
+    run_wave_evidence_step 600 .venv/bin/python -m scripts.evaluate_wave_decision_evidence score --run "$wave_run" --split "$split" || break
+done
+run_wave_evidence_step 600 .venv/bin/python -m scripts.evaluate_wave_decision_evidence check --run "$wave_run"
+run_wave_evidence_step 180 .venv/bin/python -m scripts.evaluate_wave_decision_evidence show --run "$wave_run" --symbol SPX --horizon 5 --event advance_first
+```
+
+`show` 读取评分目录，省略 `--event` 查看全部事件。可选 `advance_first`（推进）、`wave4_target_first`（第 4 浪结束后的目标）、`disagreement`（争议后果）、`close_plus_minus_atr`（方向先达）及 `close_band`（到期收盘）。`--symbol` 也接受市场 `CN`、`US` 或剔除一个指数的口径，如 `without-SPX`。逐格记录在 `rows.json`，分层、首次假设、配对及区间在 `metrics.json`，手算窗口在 `oracle.json`。已见样本、无配对和观察未定的统计不能成为新模型审批依据。

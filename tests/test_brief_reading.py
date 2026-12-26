@@ -633,7 +633,15 @@ def test_comparison_states_are_separate_and_legacy_reading_is_unknown(known_brie
     previous = previous.model_copy(update={"input_change": "NOT_COMPARABLE"})
     assert "不可归因" in history_reading(brief.model_copy(update={"previous": previous}))
 
-    legacy = brief.model_copy(update={"reading": None, "index_decision": None})
+    legacy = brief.model_copy(
+        update={
+            "reading": None,
+            "index_decision": None,
+            "wave_evidence": None,
+            "leg_review": None,
+            "evolution": None,
+        }
+    )
     legacy = legacy.model_copy(
         update={
             "brief_digest": digest(
@@ -1594,3 +1602,278 @@ def test_detailed_terminal_retains_offscreen_witness_and_watch_history(known_bri
     reading = capsys.readouterr().out
     assert "第 4 名" in reading and "hidden-witness-bar" in reading
     assert "上次的观察" in reading and "仍在等待" in reading
+
+
+def test_frozen_wave_evidence_matches_every_rank_and_original_terms(known_brief):
+    run = known_brief
+    b = run.brief
+    ev = b.wave_evidence
+    assert ev and ev.pool == len(run.assessments) == len(run.ranked_before_display) > 0
+    assert ev.omitted + len(ev.counts) == ev.pool == sum(ev.tiers.values())
+    assert ev.pool == b.index_guidance.competition.qualified_count
+    for rank, (row, original) in enumerate(
+        zip(run.assessments, run.ranked_before_display, strict=True), 1
+    ):
+        assert (row.rank, row.scenario_id, row.weight) == (
+            rank,
+            original.scenario_id,
+            original.relative_weight,
+        )
+        if row.endpoint:
+            raw = {r.bar_id: r for r in run.prepared.raw_bars}
+            assert raw[row.endpoint.extreme].end_at == row.endpoint.extreme_end
+            assert raw[row.endpoint.confirmation].end_at == row.endpoint.confirmation_end
+    original = b.model_dump(mode="json")
+    for key, value in [
+        ("version", "bad"),
+        ("pool", 0),
+        ("snapshot", "wrong"),
+        ("coordinate", "wrong"),
+    ]:
+        payload = original | {"wave_evidence": original["wave_evidence"] | {key: value}}
+        with pytest.raises(ValidationError):
+            Brief.model_validate(payload)
+    counts = original["wave_evidence"]["counts"]
+    with pytest.raises(ValidationError):
+        Brief.model_validate(
+            original
+            | {"wave_evidence": original["wave_evidence"] | {"counts": [*counts, counts[0]]}}
+        )
+    item = next(item for row in counts for item in row["levels"])
+    item["condition"]["price"] += 1
+    with pytest.raises(ValidationError, match="threshold"):
+        Brief.model_validate(original)
+
+
+def test_wave_pool_depth_does_not_change_the_two_horizon_reading(exchange_fixture):
+    samples = []
+    for k in [1, 3, 10]:
+        run = build_brief(
+            _request(exchange_fixture).model_copy(update={"top_k": k}),
+            exchange_fixture,
+            _settings(),
+            include_weekly=False,
+            check_windows=False,
+        )
+        samples.append((run.brief.wave_evidence, run.assessments))
+    assert samples[0] == samples[1] == samples[2]
+
+
+def test_interpretation_time_does_not_reset_at_the_display_boundary(known_brief):
+    from elliottwaver.wave_history import same_structure
+
+    row = known_brief.assessments[0]
+    other = row.model_copy(update={"rank": 6, "weight": 0.001})
+    assert same_structure(row, other) == "CONTINUES"
+    assert same_structure(other, row) == "PROMOTED"
+    prior = other.model_copy(update={"parent_slots": (("tree", 1),)})
+    assert same_structure(prior, other) == "THINNER"
+    assert same_structure(other, prior) == "SUPPORTED"
+    assert (
+        same_structure(prior, other.model_copy(update={"parent_slots": (("different", 1),)}))
+        == "CONFLICT"
+    )
+    assert (
+        same_structure(
+            other, other.model_copy(update={"sequence": row.sequence + (("5", "x", "y"),)})
+        )
+        is None
+    )
+
+
+def test_hidden_terms_do_not_double_count_original_references(known_brief):
+    from elliottwaver.wave_history import bound_watches, settle_wave_history
+
+    b = known_brief.brief
+    issued = {w.watch_id for w in b.index_decision.watches}
+    assert issued
+    assert all(w.watch_id not in issued for w in b.evolution.additional)
+    all_rows = settle_wave_history(b, known_brief.prepared)
+    assert all_rows and len({r["watch_id"] for r in all_rows}) == len(all_rows)
+    assert all(r["short_state"] == r["swing_state"] == "WAITING" for r in all_rows)
+    assert {r["watch_id"] for r in all_rows} <= bound_watches(b).keys()
+
+
+def test_unfinished_wave_terms_visible_beyond_default_history(known_brief, tmp_path):
+    import sqlite3
+
+    from elliottwaver.history import HistoryStore
+    from elliottwaver.visualization.brief_formatter import publish_brief
+
+    b = known_brief.brief
+    path = publish_brief(known_brief, tmp_path / "reports", formats=())
+    store = HistoryStore(tmp_path / "cache")
+    store.register(b, path)
+    store.register(b, path)
+    # Fill just the SQL display window with more recent unrelated rows.
+    with sqlite3.connect(store.path) as db:
+        db.row_factory = sqlite3.Row
+        row = dict(db.execute("SELECT * FROM briefs").fetchone())
+        for i in range(50):
+            row.update(brief_digest=digest(i), last_bar_end_at="2030-02-20T00:00:00+00:00")
+            db.execute(
+                "INSERT INTO briefs VALUES (" + ",".join("?" for _ in row) + ")",
+                tuple(row.values()),
+            )
+    assert len(store.query(b.symbol)) == 50
+    extra = store.query(b.symbol, include_pending=True)
+    assert len(extra) == 51 and store.load(extra[-1]) == b
+    with sqlite3.connect(store.path) as db:
+        db.execute(
+            "INSERT INTO wave_watch_reports SELECT ?,watch_id,0 FROM wave_watch_reports",
+            (digest(0),),
+        )
+    assert len(store.query(b.symbol, include_pending=True)) == 50
+
+
+def test_condition_settlement_distinguishes_close_and_missing_wick(known_brief):
+    from elliottwaver.schemas.brief import HypothesisWatch
+    from elliottwaver.settlement import settle_wave_conditions
+
+    b = known_brief.brief
+    orig = b.index_decision.watches[0]
+    base = orig.terms.count.references[0]
+    refs = tuple(
+        base.model_copy(
+            update={
+                "condition": base.condition.model_copy(
+                    update={"side": side, "price": 110, "op": ">"}
+                )
+            }
+        )
+        for side in ("HIGH", "CLOSE")
+    )
+    count = orig.terms.count.model_copy(update={"references": refs})
+    terms = orig.terms.model_copy(update={"count": count})
+    w = HypothesisWatch(watch_id=digest(terms), terms=terms)
+    _, source = _tracked_days(known_brief, w, [(111, 111, 111, timedelta())], live=False)
+    raw = source.raw_bars[-1].model_copy(update={"range_source": "CLOSE_ONLY"})
+    source = source.model_copy(update={"raw_bars": (*source.raw_bars[:-1], raw)})
+    change = b.evolution.changes[0].model_copy(update={"watch_id": w.watch_id})
+    counter = b.model_copy(
+        update={
+            "evolution": b.evolution.model_copy(update={"changes": (change,), "additional": (w,)})
+        }
+    )
+    (row,) = settle_wave_conditions(counter, source, None)
+    wick, close = row["conditions"]
+    assert row["swing_state"] == wick["swing_state"] == "INCOMPLETE"
+    assert close["swing_state"] == close["short_state"] == "TOUCHED"
+    assert close["touches"][0].reference_index == 1 and close["touches"][0].raw_bar_id == raw.bar_id
+
+
+def test_interpretation_chain_adds_parent_then_tracks_undisplayed_first_touch(known_brief):
+    """A synthetic reranking does not change a real endpoint or the old observation."""
+    from elliottwaver.wave_history import bound_watches, update_history
+
+    b = known_brief.brief
+    w = next(
+        x
+        for x in b.index_decision.watches
+        if any(r.condition.side == "HIGH" for r in x.terms.count.references)
+    )
+    chosen = next(r for r in known_brief.assessments if r.scenario_id == w.terms.count.scenario_id)
+    threshold = next(
+        r.condition.price for r in w.terms.count.references if r.condition.side == "HIGH"
+    )
+    prev_data = b.wave_evidence.model_copy(update={"sides": (), "contrasts": ()})
+    other = [r for r in known_brief.assessments if r.scenario_id != chosen.scenario_id][:3]
+    clean = b.index_decision.model_copy(update={"counts": (), "events": (), "watches": (w,)})
+    original = chosen.model_copy(update={"rank": 2, "parent_slots": ()})
+    first = b.model_copy(update={"wave_evidence": prev_data, "index_decision": clean})
+    first = update_history(first, known_brief.prepared, [other[0], original], 20)
+    start = next(c for c in first.evolution.changes if c.watch_id == w.watch_id)
+    past = first
+    steps = []
+    prices = []
+    for day, rank in enumerate([2, 4, 1]):
+        prices.append(
+            (
+                b.latest_price,
+                threshold + 1 if day == 2 else b.latest_price,
+                b.latest_price,
+                timedelta(),
+            )
+        )
+        view, source = _tracked_days(known_brief, w, prices)
+        previous = BriefPrevious(
+            change="SAME_COUNT", reason="fixture", previous_digest=past.brief_digest
+        )
+        current = view.model_copy(
+            update={
+                "previous": previous,
+                "brief_digest": digest(day),
+                "wave_evidence": prev_data.model_copy(update={"counts": ()}),
+                "index_decision": clean.model_copy(update={"watches": ()}),
+            }
+        )
+        candidate = chosen.model_copy(update={"rank": rank, "parent_slots": (("impulse", 2),)})
+        order = other.copy()
+        order.insert(rank - 1, candidate)
+        today = update_history(current, source, order, 20, past)
+        item = next(c for c in today.evolution.changes if c.lineage == start.lineage)
+        assert (
+            item.watch_id == w.watch_id
+            and item.first_rank == 2
+            and item.first_session == b.market_asof
+        )
+        assert item.rank == rank and item.origin == b.brief_digest
+        steps.append((item.kind, item.swing_state))
+        past = today
+    assert steps == [("SUPPORTED", "WAITING"), ("CONTINUES", "WAITING"), ("PROMOTED", "TOUCHED")]
+    actual = bound_watches(past)[w.watch_id]
+    assert actual.touches[0].raw_bar_id == source.raw_bars[-1].bar_id
+    assert actual.terms == w.terms
+
+
+def test_hidden_watch_leaves_pending_history_when_scope_becomes_incomparable(known_brief, tmp_path):
+    import sqlite3
+    from dataclasses import replace
+
+    from elliottwaver.history import HistoryStore
+    from elliottwaver.wave_history import settle_wave_history, update_history
+
+    b = known_brief.brief
+    store = HistoryStore(tmp_path / "cache")
+
+    def save(brief):
+        key = digest(brief.model_dump(mode="json", exclude={"brief_digest", "generated_at"}))
+        brief = brief.model_copy(update={"brief_digest": key})
+        path = publish_brief(replace(known_brief, brief=brief), tmp_path / "reports", formats=())
+        store.register(brief, path)
+        return store.load(store.by_digest(key))
+
+    w = b.index_decision.watches[0]
+    old_change = next(c for c in b.evolution.changes if c.watch_id == w.watch_id)
+    decision = b.index_decision.model_copy(update={"watches": ()})
+    old = save(
+        b.model_copy(
+            update={
+                "index_decision": decision,
+                "evolution": b.evolution.model_copy(
+                    update={"changes": (old_change,), "additional": (w,)}
+                ),
+            }
+        )
+    )
+    previous = BriefPrevious(
+        change="NOT_COMPARABLE",
+        input_change="SCOPE",
+        reason="changed scope",
+        previous_digest=old.brief_digest,
+    )
+    now = b.model_copy(
+        update={"index_decision": decision.model_copy(update={"periods": ()}), "previous": previous}
+    )
+    rows = known_brief.assessments
+    current = save(update_history(now, known_brief.prepared, rows, 20, old))
+    change = next(c for c in current.evolution.changes if c.watch_id == w.watch_id)
+    assert change.kind == change.short_state == change.swing_state == "NOT_COMPARABLE"
+    assert not current.evolution.additional
+    assert not settle_wave_history(current, known_brief.prepared)
+    with sqlite3.connect(store.path) as db:
+        db.execute(
+            "UPDATE briefs SET last_bar_end_at=? WHERE brief_digest=?",
+            ("2030-02-20T00:00:00+00:00", current.brief_digest),
+        )
+    assert len(store.query(b.symbol, limit=1, include_pending=True)) == 1

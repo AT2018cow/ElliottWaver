@@ -1877,3 +1877,54 @@ def test_hidden_watch_leaves_pending_history_when_scope_becomes_incomparable(kno
             ("2030-02-20T00:00:00+00:00", current.brief_digest),
         )
     assert len(store.query(b.symbol, limit=1, include_pending=True)) == 1
+
+
+@pytest.mark.parametrize("state", ["EXPIRED", "INCOMPLETE"])
+def test_renewed_observation_settles_first_touch_without_another_brief(known_brief, state):
+    from elliottwaver.schemas.brief import HypothesisWatch
+    from elliottwaver.wave_history import settle_wave_history, update_history
+
+    b = known_brief.brief
+    d = b.index_decision
+    w = next(
+        x for x in d.watches if any(r.condition.side == "HIGH" for r in x.terms.count.references)
+    )
+    row = next(r for r in known_brief.assessments if r.scenario_id == w.terms.count.scenario_id)
+    high = next(r.condition.price for r in w.terms.count.references if r.condition.side == "HIGH")
+    terms = w.terms.model_copy(update={"periods": d.periods[:2], "short_sessions": 1})
+    old = HypothesisWatch(watch_id=digest(terms), terms=terms)
+    prev = b.model_copy(update={"index_decision": d.model_copy(update={"watches": (old,)})})
+    prev = update_history(prev, known_brief.prepared, [row], 20)
+    regular = (b.latest_price, b.latest_price, b.latest_price, timedelta())
+    quotes = [regular if state == "EXPIRED" else None, regular]
+    view, source = _tracked_days(known_brief, w, quotes)
+    fresh = terms.model_copy(
+        update={
+            "periods": d.periods[2:4],
+            "issued_at": view.as_of,
+            "origin_session": view.market_asof,
+            "signal_raw_bar_id": source.raw_bars[-1].bar_id,
+            "origin_snapshot": source.snapshot_id,
+        }
+    )
+    new = HypothesisWatch(watch_id=digest(fresh), terms=fresh)
+    prior = BriefPrevious(change="SAME_COUNT", reason="fixture", previous_digest=prev.brief_digest)
+    ended = old.model_copy(update={"state": state, "short_state": state})
+    current = view.model_copy(
+        update={
+            "previous": prior,
+            "source_snapshot_id": source.snapshot_id,
+            "index_decision": d.model_copy(
+                update={"periods": fresh.periods, "watches": (ended, new)}
+            ),
+        }
+    )
+    today = update_history(current, source, [row], 20, prev)
+    assert [c.watch_id for c in today.evolution.changes] == [old.watch_id, new.watch_id]
+    _, future = _tracked_days(
+        known_brief, w, [*quotes, (b.latest_price, high + 1, b.latest_price, timedelta())]
+    )
+    results = {t["watch_id"]: t for t in settle_wave_history(today, future)}
+    assert results[old.watch_id]["swing_state"] == state
+    assert results[new.watch_id]["short_state"] == "TOUCHED"
+    assert results[new.watch_id]["touches"][0].raw_bar_id == future.raw_bars[-1].bar_id

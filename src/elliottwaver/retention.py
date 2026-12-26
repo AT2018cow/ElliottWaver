@@ -1,6 +1,7 @@
 """Expire only registered operational reports after five exchange openings."""
 
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from elliottwaver.data.calendar import load_calendar, session_date_at
 from elliottwaver.data.router import route_symbol
-from elliottwaver.decision_records import register_expiry
+from elliottwaver.decision_records import expired_record, register_expiry
 from elliottwaver.errors import ElliottWaverError
 from elliottwaver.history import HistoryStore
 from elliottwaver.multi_archive import Archive
@@ -21,6 +22,7 @@ from elliottwaver.visualization.report_formatter import read_analysis_archive
 from elliottwaver.visualization.report_index import write_report_index
 
 ERRORS = (ElliottWaverError, ValueError, OSError, sqlite3.Error, KeyError, TypeError)
+REPORT_NAME = r"\d{4}-\d\d-\d\d_[a-f0-9]{64}"
 
 
 def window_start(instrument, now: datetime):
@@ -103,9 +105,26 @@ def cleanup(root: Path, settings, now: datetime):
             continue
         symbol = archive.parent
         changed = False
+        # An interrupted removal is outside the live namespace. Retry only if
+        # this history still verifies the decision for the exact original path.
+        for pending in (archive / "brief").glob(".expired-*"):
+            match = re.fullmatch(rf"\.expired-({REPORT_NAME})-([a-f0-9]{{64}})", pending.name)
+            if not match:
+                continue
+            path = pending.with_name(match[1])
+            try:
+                if pending.resolve() != pending or not pending.is_dir() or path.is_symlink():
+                    continue
+                if not expired_record(settings.cache.directory, path, match[2]):
+                    continue
+                changed = True
+                removed.append(path)
+                shutil.rmtree(pending)
+            except ERRORS as exc:
+                warn(pending, exc)
         for kind in ("analysis", "brief"):
             for path in (archive / kind).glob("[0-9]*"):
-                if not re.fullmatch(r"\d{4}-\d\d-\d\d_[a-f0-9]{64}", path.name):
+                if not re.fullmatch(REPORT_NAME, path.name):
                     continue
                 try:
                     if path.resolve() != path or not path.is_dir():
@@ -113,17 +132,25 @@ def cleanup(root: Path, settings, now: datetime):
                     date = _publication(path, kind)
                     if not date or not expired(*date):
                         continue
-                    if kind == "brief":
+                    if kind == "analysis":
+                        _remove_pointers(path)
+                        shutil.rmtree(path)
+                        removed.append(path)
+                        changed = True
+                    else:
                         history = history or HistoryStore(settings.cache.directory)
-                        register_expiry(history, path)
+                        if not os.access(path, os.W_OK | os.X_OK):
+                            raise PermissionError(path)
+                        identity = register_expiry(history, path)
                         charts = chart_root(path)
                         if charts.exists() and charts.resolve() == charts:
                             shutil.rmtree(charts)
-                    else:
-                        _remove_pointers(path)
-                    shutil.rmtree(path)
-                    removed.append(path)
-                    changed = True
+                        # Readers switch to the verified decision at rename,
+                        # before even the first report file can disappear.
+                        target = path.rename(path.with_name(f".expired-{path.name}-{identity}"))
+                        removed.append(path)
+                        changed = True
+                        shutil.rmtree(target)
                 except ERRORS as exc:
                     warn(path, exc)
         if changed:

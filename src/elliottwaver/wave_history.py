@@ -337,7 +337,7 @@ def update_history(b, prepared, assessments, buffer, previous=None, visible_at=N
                 )
                 if (
                     watch
-                    and watch.state == "INCOMPLETE"
+                    and watch.state in {"INCOMPLETE", "EXPIRED"}
                     and d.periods
                     and d.periods[0].start_at > watch.terms.periods[-1].end_at
                 ):
@@ -352,14 +352,17 @@ def update_history(b, prepared, assessments, buffer, previous=None, visible_at=N
         if row.scenario_id not in selected:
             continue
         count = counts[row.scenario_id]
-        watch = next(
+        # Reconciliation may keep a completed window alongside its renewal.
+        # Bind the current issuance even if the old terms have identical witnesses.
+        watch = max(
             (
                 w
                 for w in d.watches
                 if w.terms.count.structure_key == row.structure_key
                 and terms_key(w.terms.count) == terms_key(count)
             ),
-            None,
+            key=lambda w: w.terms.periods[0].start_at,
+            default=None,
         )
         if not watch and row.tier in {"OBSERVABLE", "BOUNDARY"}:
             watch = new_watch(b, prepared, count, buffer, row.remaining_bars)

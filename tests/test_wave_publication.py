@@ -168,3 +168,39 @@ def test_shared_reports_require_the_owning_history_before_expiry(issuing, tmp_pa
     assert owner.load(owner.by_digest(run.brief.brief_digest)) == run.brief
     assert cleanup(root, cfg, now) == [path]
     assert owner.load(owner.by_digest(run.brief.brief_digest)) == run.brief
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_interrupted_removal_never_hides_the_committed_decision(issuing, monkeypatch, partial):
+    import shutil
+
+    from elliottwaver.decision_records import business_receipt
+
+    run, cfg = issuing
+    root = cfg.output.directory
+    history = HistoryStore(cfg.cache.directory)
+    path = publish_brief(run, root, clock=lambda: MONDAY)
+    history.register(run.brief, path)
+    sixth = datetime(2026, 1, 12, 14, 30, tzinfo=UTC)
+    stopped = []
+
+    def interrupt(folder):
+        stopped.append(folder)
+        if partial:
+            (folder / "daily.json").unlink()
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(shutil, "rmtree", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            cleanup(root, cfg, sixth)
+    assert not path.exists() and stopped[0].exists()
+    row = history.by_digest(run.brief.brief_digest)
+    assert history.load(row) == run.brief and row["expired"]
+    assert business_receipt(history.root, path, run.brief) == MONDAY
+    foreign = Settings(cache={"directory": root / "other-cache"})
+    assert cleanup(root, foreign, sixth) == [] and stopped[0].exists()
+    assert cleanup(root, cfg, sixth) == [path]
+    assert not stopped[0].exists()
+    assert cleanup(root, cfg, sixth) == []
+    assert history.load(row) == run.brief

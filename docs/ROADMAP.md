@@ -2,7 +2,7 @@
 
 目标是输入一只个股或一个指数，得到按艾略特波浪规则生成、能逐项复核的收盘分析。报告说明起浪点、主选与备选、各自的规则依据，以及哪些价位会改变判断。日用首版覆盖沪深个股及已接入的沪深京指数，以规则正确、数据可靠和报告可读为发布条件。事件概率是独立研究项。
 
-**1.4.0 开发版，尚未发布。** [实施与验收](reviews/wave-decision-evidence-implementation.md) ·  [当前浪段、数浪分歧与跨日验证实施方案](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md)以 v1.3.0 为基线，分别解释[原主选为何领先](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md#lead)和当前还能沿用哪套数法。核实争议子浪，区分单项、前批与解释演化，统一[单指数与多指数报告](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md#board)，用中美指数历史检验 5 日及 20 日结果。[轻量报告与自动清理](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md#storage)改为按需出图，默认只留最近 5 个交易日的日用报告，跨日分析与 20 日核销继续使用历史记录。[A–G 的 Goal 指令](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md#goal)。
+**1.4.0 已发布。** [发布验收](reviews/v1.4.0-release-validation.md) · [实施与验收](reviews/wave-decision-evidence-implementation.md) ·  [当前浪段、数浪分歧与跨日验证实施方案](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md)以 v1.3.0 为基线，分别解释[原主选为何领先](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md#lead)和当前还能沿用哪套数法。核实争议子浪，区分单项、前批与解释演化，统一[单指数与多指数报告](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md#board)，用中美指数历史检验 5 日及 20 日结果。[轻量报告与自动清理](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md#storage)改为按需出图，默认只留最近 5 个交易日的日用报告，跨日分析与 20 日核销继续使用历史记录。[A–G 的 Goal 指令](WAVE_DECISION_EVIDENCE_IMPLEMENTATION_PLAN.md#goal)。
 
 **1.3.0 已发布。** [使用方法](USER_GUIDE.md#multi-index) · [实施记录](reviews/multi-index-implementation.md) · [多指数分析与自包含报告实施及验收方案](MULTI_INDEX_ANALYSIS_IMPLEMENTATION_PLAN.md)覆盖自选和分组、按市场自动分析、浪型优先的全名单总览、卡片和详情、逐次对比、增量更新及跨指数关联分析。附[历史验收样本](MULTI_INDEX_ANALYSIS_IMPLEMENTATION_PLAN.md#history)和[可直接复制的 Goal 指令](MULTI_INDEX_ANALYSIS_IMPLEMENTATION_PLAN.md#goal)。
 

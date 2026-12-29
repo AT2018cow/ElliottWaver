@@ -1,6 +1,6 @@
 # ElliottWaver 实现与验收状态
 
-当前源码为 [1.5.1 发布候选](../CHANGELOG.md#release-151)，沿用 1.5.0 的命令与报告格式。[本次离线验收](reviews/v1.5.1-release-validation.md)记录实际检查范围。[1.4.0 发布验收](reviews/v1.4.0-release-validation.md)记录该功能基线的测试结果。单指数采用经典规则及原有的主源。美股全时段改进的发布证据来自冻结历史与离线回归。 [中文使用手册](USER_GUIDE.md) · [1.2.0 版本验收](reviews/v1.2.0-release-validation.md) · [1.1.2 补丁验收](reviews/v1.1.2-release-validation.md)
+当前版本为 [1.5.1](../CHANGELOG.md#release-151)，沿用 1.5.0 的命令与报告格式。[本次离线验收](reviews/v1.5.1-release-validation.md)记录实际检查范围。[1.4.0 发布验收](reviews/v1.4.0-release-validation.md)记录该功能基线的测试结果。单指数采用经典规则及原有的主源。美股全时段改进的发布证据来自冻结历史与离线回归。 [中文使用手册](USER_GUIDE.md) · [1.2.0 版本验收](reviews/v1.2.0-release-validation.md) · [1.1.2 补丁验收](reviews/v1.1.2-release-validation.md)
 
 自 0.9.0 起，单指数日用 CLI 默认启用经典规则。其余已发布能力按对应的证明范围阅读。真实行情概率的证据边界未改变。 [升级与新证据速览](USER_GUIDE.md#upgrade-from-08) · [逐项台账](reviews/2026-11-27-wave-theory-assertions.md) · [0.9.0 发布复验](reviews/2026-11-29-v090-release-verification.md)
 

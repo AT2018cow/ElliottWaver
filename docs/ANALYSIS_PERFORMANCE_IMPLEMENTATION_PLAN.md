@@ -1,6 +1,6 @@
 # ElliottWaver 日常分析性能优化实施与验收方案
 
-2026-12-28 制定，2026-12-29 已完成[七批实施与离线验收](reviews/analysis-performance-implementation.md)，尚未发布。行为基线为 v1.5.0。适用于本地单代码、多代码、自选和分组。保持日常命令、分析深度、波浪判断和五日保留政策。无需新交易日或外部服务。
+2026-12-28 制定，2026-12-29 已完成[七批实施与离线验收](reviews/analysis-performance-implementation.md)，已纳入 [1.5.1](../CHANGELOG.md#release-151)。行为基线为 v1.5.0。适用于本地单代码、多代码、自选和分组。保持日常命令、分析深度、波浪判断和五日保留政策。无需新交易日或外部服务。
 
 [直接复制 Goal](#goal) · [实测依据](reviews/2026-12-28-analysis-performance.md) · [验收样本](#cases) · [逐批实施](#batches) · [启用条件](#acceptance) · [断点与交付](#resume)
 

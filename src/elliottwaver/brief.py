@@ -629,7 +629,7 @@ def _window_comparison(
     )
 
 
-def _advanced_windows(request, prepared, context, service, budget):
+def _advanced_windows(request, prepared, context, service, budget, trace=None):
     result = context.result
     main_start = min(result.diagnostics.anchors)
     primary = result.scenarios[0] if result.scenarios else None
@@ -664,6 +664,8 @@ def _advanced_windows(request, prepared, context, service, budget):
         alt_req = request.model_copy(update={"start": start})
         try:
             other = service.analyze_with_context(alt_req, prepared, shared_budget=budget).result
+            if trace is not None:
+                trace.append(other)
         except DataError as exc:
             participants.append(
                 WindowParticipant(start=start, status="INSUFFICIENT_DATA", reason=str(exc))
@@ -757,6 +759,7 @@ def build_brief(
     intraday_issued_at: datetime | None = None,
     outlook_issued_at: datetime | None = None,
     summarize_short_history: bool = False,
+    cache_scope: str | None = None,
 ) -> BriefRun:
     service = AnalysisService(settings)
     scoped = source.instrument.scoped_us_calendar is not None
@@ -811,13 +814,29 @@ def build_brief(
                 background_prepared = None
                 background_state_message = str(exc)
     prepared = prepare_bundle(request, analysis_source)
-    context = service.analyze_with_context(
-        request,
-        prepared,
-        shared_budget=day_budget,
-        summarize_short_history=summarize_short_history
-        and source.instrument.us_equity_calendar is not None,
-    )
+    reuse = None
+    if (
+        cache_scope
+        and classical
+        and request.timeframe in ("1d", "15m")
+        and source.instrument.asset_type == "INDEX"
+    ):
+        from elliottwaver.analysis_cache import Reuse
+
+        reuse = Reuse.open(
+            request, prepared, settings, check_windows, cache_scope, background_prepared
+        )
+    hit = reuse.hit if reuse else None
+    if hit is not None:
+        context = replace(hit.restore(), result=service.restamp(hit.context.result))
+    else:
+        context = service.analyze_with_context(
+            request,
+            prepared,
+            shared_budget=day_budget,
+            summarize_short_history=summarize_short_history
+            and source.instrument.us_equity_calendar is not None,
+        )
     result = context.result
     issues = list(_issues(result))
     if model_issue:
@@ -898,19 +917,30 @@ def build_brief(
         _grouping_alternatives(result, prepared, context.qualified) if classical else ()
     )
     wave_relations = ()
+    linked = ()
+    link_expansions = 0
+    link_parent = None
     if advanced and background_context is not None and background_prepared is not None:
-        wave_relations = link_intraday_timeframes(
-            background_context,
-            background_prepared,
-            context,
-            prepared,
-            as_of=proof_at,
-            depth=settings.search.max_subwave_depth,
-            budget=SearchBudget(settings.search.max_expansions, live_evidence=live_evidence),
-            scales=settings.analysis.scales,
-            classical=classical,
-            cache_weight=settings.search.classical_interval_cache_weight,
-        )
+        budget = SearchBudget(settings.search.max_expansions, live_evidence=live_evidence)
+        link_parent = background_context.result.result_digest
+        if hit and hit.link_parent == link_parent:
+            wave_relations = hit.linked
+        else:
+            wave_relations = link_intraday_timeframes(
+                background_context,
+                background_prepared,
+                context,
+                prepared,
+                as_of=proof_at,
+                depth=settings.search.max_subwave_depth,
+                budget=budget,
+                scales=settings.analysis.scales,
+                classical=classical,
+                cache_weight=settings.search.classical_interval_cache_weight,
+            )
+            linked = wave_relations
+            link_expansions = budget.expansions
+        del budget
     elif advanced and weekly_context is not None and weekly_prepared is not None:
         wave_relations = link_timeframes(
             context,
@@ -986,7 +1016,14 @@ def build_brief(
     alternate_result = None
     alternate_prepared = None
     anchors = sorted(set(result.diagnostics.anchors))
-    if (
+    trace = []
+    if hit is not None:
+        window_comparison = hit.comparison
+        for i, previous in enumerate(hit.windows):
+            fresh = service.restamp(previous)
+            if i == hit.selected:
+                alternate_result, alternate_prepared = fresh, prepared
+    elif (
         not check_windows
         or request.anchor is not None
         or request.anchor_at is not None
@@ -1014,7 +1051,17 @@ def build_brief(
             )
     else:
         window_comparison, alternate_result, alternate_prepared = _advanced_windows(
-            request, prepared, context, service, day_budget
+            request, prepared, context, service, day_budget, trace if reuse else None
+        )
+    if reuse and not hit:
+        reuse.save(
+            context,
+            window_comparison,
+            trace,
+            alternate_result,
+            link_parent,
+            linked,
+            link_expansions,
         )
 
     explicit_issue = outlook_issued_at

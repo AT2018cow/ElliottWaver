@@ -1,0 +1,234 @@
+--- a/src/elliottwaver/analysis_cache.py
++++ b/src/elliottwaver/analysis_cache.py
+@@ -6,7 +6,7 @@
+ import re
+ import sys
+ import tempfile
+-from dataclasses import dataclass, replace
++from dataclasses import dataclass
+ from functools import lru_cache
+ from importlib.metadata import version
+ from pathlib import Path
+@@ -16,7 +16,7 @@
+
+ from elliottwaver.schemas.brief import BriefWindowComparison
+ from elliottwaver.schemas.market import Contract
+-from elliottwaver.schemas.wave import AnalysisResult, WaveRelation
++from elliottwaver.schemas.wave import AnalysisResult
+ from elliottwaver.service import AnalysisContext
+ from elliottwaver.util import digest, package_source_digest
+
+@@ -24,7 +24,7 @@
+ MAX_ENTRY = 48 * 1024**2
+ MAX_TOTAL = 192 * 1024**2
+ MAX_COUNT = 24
+-_FORMAT = "closed-search-v2"
++_FORMAT = "closed-search-v1"
+
+
+ @lru_cache(maxsize=1)
+@@ -42,12 +42,6 @@
+     )
+
+
+-def _checksum(key: str, payload: bytes) -> bytes:
+-    state = hashlib.sha256(key.encode())
+-    state.update(payload)
+-    return state.digest()
+-
+-
+ @dataclass(frozen=True)
+ class Store:
+     root: Path
+@@ -59,7 +53,7 @@
+         with path.open("rb") as handle:
+             checksum = handle.read(32)
+             payload = handle.read(MAX_ENTRY + 1)
+-        if len(payload) > MAX_ENTRY or checksum != _checksum(key, payload):
++        if len(payload) > MAX_ENTRY or checksum != hashlib.sha256(key.encode() + payload).digest():
+             raise ValueError("cache integrity")
+         _LOG.debug("Read %d bytes for %s", len(payload), key)
+         return payload
+@@ -99,7 +93,7 @@
+             ) as f:
+                 tmp = Path(f.name)
+                 try:
+-                    f.write(_checksum(key, payload))
++                    f.write(hashlib.sha256(key.encode() + payload).digest())
+                     f.write(payload)
+                     f.close()
+                     os.replace(tmp, path)
+@@ -110,38 +104,20 @@
+
+ class ClosedSearch(Contract):
+     key: str
+-    # The wire form keeps one complete ordered pool. Only scenarios actually
+-    # enriched after ranking need a second representation.
+     context: AnalysisContext
+-    enriched: tuple[int, ...]
+     comparison: BriefWindowComparison
+     windows: tuple[AnalysisResult, ...]
+     selected: int | None
+-    link_parent: str | None
+-    linked: tuple[WaveRelation, ...]
+-    link_expansions: int
+-
+-    def restore(self) -> AnalysisContext:
+-        rows = list(self.context.ranked_before_display)
+-        if tuple(sorted(set(self.enriched))) != self.enriched:
+-            raise ValueError("unordered enrichment")
+-        for i, scenario in zip(self.enriched, self.context.qualified, strict=True):
+-            if not 0 <= i < len(rows) or rows[i].scenario_id != scenario.scenario_id:
+-                raise ValueError("wrong enrichment")
+-            rows[i] = scenario
+-        return replace(self.context, qualified=tuple(rows))
+
+     def check(self, key, req, prepared, settings):
+         if (
+             self.key != key
+-            or not 0 <= self.link_expansions <= settings.search.max_expansions
+-            or (not self.link_parent and (self.linked or self.link_expansions))
+             or len(self.windows) > 2
+             or self.selected is not None
+             and not 0 <= self.selected < len(self.windows)
+         ):
+             raise ValueError("cache group")
+-        ctx = self.restore()
++        ctx = self.context
+         if ctx.result.scenarios != ctx.qualified[: req.top_k or settings.analysis.top_k] or [
+             v.scenario_id for v in ctx.qualified
+         ] != [v.scenario_id for v in ctx.ranked_before_display]:
+@@ -180,7 +156,7 @@
+     hit: ClosedSearch | None
+
+     @classmethod
+-    def open(cls, req, prepared, settings, check_windows, scope, background=None):
++    def open(cls, req, prepared, settings, check_windows, scope):
+         start = perf_counter()
+         try:
+             key = digest(
+@@ -189,7 +165,6 @@
+                     scope,
+                     req,
+                     prepared.snapshot_id,
+-                    background.snapshot_id if background is not None else None,
+                     check_windows,
+                     settings.model_dump(mode="json", exclude={"cache", "output", "default_index"}),
+                 ]
+@@ -207,31 +182,18 @@
+         _LOG.debug("Search lookup hit=%s seconds=%.4f", hit is not None, perf_counter() - start)
+         return cls(store, key, hit)
+
+-    def save(
+-        self, ctx, comparison, trace, selected, link_parent=None, linked=(), link_expansions=0
+-    ):
++    def save(self, ctx, comparison, trace, selected):
+         start = perf_counter()
+         try:
+             index = next((i for i, row in enumerate(trace) if row is selected), None)
+             if (selected is not None and index is None) or len(trace) > 2:
+                 return
+-            enriched = tuple(
+-                i
+-                for i, (base, scenario) in enumerate(
+-                    zip(ctx.ranked_before_display, ctx.qualified, strict=True)
+-                )
+-                if base is not scenario
+-            )
+             data = dict(
+                 key=self.key,
+-                context=replace(ctx, qualified=tuple(ctx.qualified[i] for i in enriched)),
+-                enriched=enriched,
++                context=ctx,
+                 comparison=comparison,
+                 windows=tuple(trace),
+                 selected=index,
+-                link_parent=link_parent,
+-                linked=linked,
+-                link_expansions=link_expansions,
+             )
+             self.store.write(self.key, _codec().dump_json(data, warnings="error"))
+         except Exception as exc:
+--- a/src/elliottwaver/brief.py
++++ b/src/elliottwaver/brief.py
+@@ -818,17 +818,15 @@
+     if (
+         cache_scope
+         and classical
+-        and request.timeframe in ("1d", "15m")
++        and request.timeframe == "1d"
+         and source.instrument.asset_type == "INDEX"
+     ):
+         from elliottwaver.analysis_cache import Reuse
+
+-        reuse = Reuse.open(
+-            request, prepared, settings, check_windows, cache_scope, background_prepared
+-        )
++        reuse = Reuse.open(request, prepared, settings, check_windows, cache_scope)
+     hit = reuse.hit if reuse else None
+     if hit is not None:
+-        context = replace(hit.restore(), result=service.restamp(hit.context.result))
++        context = replace(hit.context, result=service.restamp(hit.context.result))
+     else:
+         context = service.analyze_with_context(
+             request,
+@@ -917,30 +915,19 @@
+         _grouping_alternatives(result, prepared, context.qualified) if classical else ()
+     )
+     wave_relations = ()
+-    linked = ()
+-    link_expansions = 0
+-    link_parent = None
+     if advanced and background_context is not None and background_prepared is not None:
+-        budget = SearchBudget(settings.search.max_expansions, live_evidence=live_evidence)
+-        link_parent = background_context.result.result_digest
+-        if hit and hit.link_parent == link_parent:
+-            wave_relations = hit.linked
+-        else:
+-            wave_relations = link_intraday_timeframes(
+-                background_context,
+-                background_prepared,
+-                context,
+-                prepared,
+-                as_of=proof_at,
+-                depth=settings.search.max_subwave_depth,
+-                budget=budget,
+-                scales=settings.analysis.scales,
+-                classical=classical,
+-                cache_weight=settings.search.classical_interval_cache_weight,
+-            )
+-            linked = wave_relations
+-            link_expansions = budget.expansions
+-        del budget
++        wave_relations = link_intraday_timeframes(
++            background_context,
++            background_prepared,
++            context,
++            prepared,
++            as_of=proof_at,
++            depth=settings.search.max_subwave_depth,
++            budget=SearchBudget(settings.search.max_expansions, live_evidence=live_evidence),
++            scales=settings.analysis.scales,
++            classical=classical,
++            cache_weight=settings.search.classical_interval_cache_weight,
++        )
+     elif advanced and weekly_context is not None and weekly_prepared is not None:
+         wave_relations = link_timeframes(
+             context,
+@@ -1054,15 +1041,7 @@
+             request, prepared, context, service, day_budget, trace if reuse else None
+         )
+     if reuse and not hit:
+-        reuse.save(
+-            context,
+-            window_comparison,
+-            trace,
+-            alternate_result,
+-            link_parent,
+-            linked,
+-            link_expansions,
+-        )
++        reuse.save(context, window_comparison, trace, alternate_result)
+
+     explicit_issue = outlook_issued_at
+     if result.timeframe.endswith("m") and explicit_issue is None:

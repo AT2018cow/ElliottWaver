@@ -164,19 +164,16 @@ def load_calendar(
             else start - timedelta(days=40),
             min(end + timedelta(days=14), calendar.last_session.date()),
         )
+        schedule = calendar.schedule.loc[labels, ["open", "break_start", "break_end", "close"]]
         sessions = tuple(
             Session(
                 date=label.date(),
-                open_at=calendar.session_open(label).to_pydatetime(),
-                close_at=calendar.session_close(label).to_pydatetime(),
-                break_start=calendar.session_break_start(label).to_pydatetime()
-                if pd.notna(calendar.session_break_start(label))
-                else None,
-                break_end=calendar.session_break_end(label).to_pydatetime()
-                if pd.notna(calendar.session_break_end(label))
-                else None,
+                open_at=opened.to_pydatetime(),
+                close_at=closed.to_pydatetime(),
+                break_start=pause.to_pydatetime() if pd.notna(pause) else None,
+                break_end=resume.to_pydatetime() if pd.notna(resume) else None,
             )
-            for label in labels
+            for label, opened, pause, resume, closed in schedule.itertuples(name=None)
         )
         if not sessions:
             raise ValueError("calendar returned no sessions")

@@ -243,10 +243,12 @@ def _verified_link(
 ) -> bool:
     if entry.kind == "brief":
         # The formatter imports the shared layout metadata above.
-        from elliottwaver.visualization.brief_formatter import read_brief_report
+        from elliottwaver.visualization.brief_formatter import read_brief_report_components
 
         try:
-            brief, result = read_brief_report(entry.file.parent, expected_digest=entry.business_id)
+            brief, result, _ = read_brief_report_components(
+                entry.file.parent, expected_digest=entry.business_id, catalog=True
+            )
         except DataError:
             return False
         valid = (

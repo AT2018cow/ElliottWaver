@@ -596,6 +596,7 @@ def _run_brief_core(
         model_issue = "无法读取符合发布要求的概率模型"
     brief_options = dict(
         timeframe_reason=reason,
+        cache_scope=None if refresh else ("recap" if recap else "brief"),
         include_weekly=weekly,
         check_windows=window_check,
         model=model_data,
@@ -946,6 +947,7 @@ def _show_automatic_instrument(
             task.periods[timeframe] = Period(
                 "PUBLISHED", code, run.brief.status, run.brief, run, output
             )
+            task.show_period(timeframe)
             return code
         render_brief_summary(
             run.brief,

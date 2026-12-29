@@ -1,5 +1,6 @@
 """Sequential scheduler. Only one instrument's full analysis is resident."""
 
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -41,11 +42,42 @@ class Task:
     refresh: bool = False
     periods: dict[str, Period] = field(default_factory=dict)
 
+    progress: str = ""
+
+    def show_period(self, frame: str):
+        if not self.progress:
+            return
+        try:
+            period = self.periods[frame]
+            label = "日线" if frame == "1d" else frame
+            note = {
+                "INVALID": "无效代码",
+                "FAILED": "失败",
+                "UNPUBLISHED": "未发行，仅供阅读",
+                "RECAP": "只读复盘",
+                "AWAITING_BAR": "等待首栏",
+                "CLOSED": "已休市",
+            }.get(period.state, period.state)
+            if period.state == "PUBLISHED" and period.path and period.brief:
+                from elliottwaver.multi_index import wave
+                from elliottwaver.visualization.brief_formatter import read_brief_report
+
+                brief, _ = read_brief_report(period.path, expected_digest=period.brief.brief_digest)
+                title = wave(brief.cards[0]).title if brief.cards else "暂无合格数法"
+                mode = "已发行" if brief.mode == "LIVE" and not brief.retrospective else "回放"
+                note = f"{title} · {brief.market_asof} · {brief.status} · {mode}"
+            symbol = "".join(c for c in self.symbol if c.isprintable())
+            typer.echo(f"{self.progress} · {symbol} · {label} · {note}", err=True)
+        except Exception:
+            # Optional terminal feedback cannot change a completed issuance.
+            return
+
     def fail(self, frame: str, error: Exception, brief: Brief | None = None) -> int:
         expected = isinstance(error, ElliottWaverError)
         code = error.exit_code if expected else 1
         reason = error.code if expected else type(error).__name__
         self.periods[frame] = Period("UNPUBLISHED" if brief else "FAILED", code, reason, brief)
+        self.show_period(frame)
         return code
 
 
@@ -56,13 +88,17 @@ def schedule(
     *,
     refresh: bool = False,
     session: USSessionMode | None = None,
+    interactive: bool = False,
 ) -> Iterator[Task]:
     from elliottwaver.cli.main import _automatic
 
-    for symbol in selection.origins:
+    for n, symbol in enumerate(selection.origins, 1):
         task = Task(symbol, cutoff, refresh)
+        if interactive:
+            task.progress = f"{n}/{len(selection.origins)}"
         if symbol in selection.errors:
             task.periods["1d"] = Period("INVALID", 2, selection.errors[symbol])
+            task.show_period("1d")
         else:
             try:
                 _automatic(symbol, settings.model_copy(deep=True), session=session, task=task)
@@ -201,15 +237,19 @@ def execute(
     else:
         history_failed = False
     rows = []
-    typer.echo("待处理 · " + "、".join(selection.origins), err=True)
-    for i, task in enumerate(
-        schedule(selection, settings, cutoff, refresh=refresh, session=session), 1
+    interactive = not json_output and sys.stdout.isatty() and sys.stderr.isatty()
+    if interactive:
+        typer.echo(f"待处理 · {len(selection.origins)} 项", err=True)
+    for task in schedule(
+        selection, settings, cutoff, refresh=refresh, session=session, interactive=interactive
     ):
         rows.append(project(task, selection))
-        typer.echo(
-            f"{i}/{len(selection.origins)} · {task.symbol} · {rows[-1].periods['1d'].reason}",
-            err=True,
-        )
+        if "15m" in task.periods and task.periods["15m"].state not in (
+            "PUBLISHED",
+            "FAILED",
+            "UNPUBLISHED",
+        ):
+            task.show_period("15m")
         del task
     modes = {p.mode for r in rows for p in r.periods.values() if p.mode}
     mode = "LIVE" if modes <= {"LIVE"} else "FROZEN_DATA_REPLAY" if len(modes) == 1 else "混合来源"

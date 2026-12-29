@@ -5,8 +5,10 @@ from __future__ import annotations
 import fcntl
 import json
 import sqlite3
+from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, date, datetime
+from itertools import chain, islice
 from pathlib import Path
 
 from elliottwaver.data.us_index_calendar import VIX_PUBLICATION_PROFILE
@@ -835,18 +837,33 @@ class HistoryStore:
             db.commit()
             return bool(cursor.rowcount)
 
-    def _verified_visibility(self, row: dict, cutoff: datetime) -> bool:
-        if row["mode"] != "LIVE":
-            return True
+    def _visible_live(self, row: dict, cutoff: datetime) -> Brief | None:
         path = Path(row["report_path"])
         try:
-            if stored := expired_record(self.root, path, row["brief_digest"]):
-                return stored.readable_at is not None and stored.readable_at <= cutoff
-            brief, _ = read_brief_report(path, expected_digest=row["brief_digest"])
-            issued_at = read_issuance(path, brief)
+            brief = self.load(row)
+            issued_at = row["readable_at"] if row.get("expired") else read_issuance(path, brief)
         except (DataError, OSError, KeyError, ValueError):
-            return False
-        return issued_at is not None and issued_at <= cutoff
+            return None
+        return brief if issued_at is not None and issued_at <= cutoff else None
+
+    def _verified_visibility(self, row: dict, cutoff: datetime) -> bool:
+        return row["mode"] != "LIVE" or self._visible_live(row.copy(), cutoff) is not None
+
+    def _verified_rows(self, rows, cutoff: datetime) -> Iterator[tuple[dict, Brief | None]]:
+        for item in rows:
+            row = dict(item)
+            if row["mode"] != "LIVE":
+                yield row, None
+            elif (brief := self._visible_live(row, cutoff)) is not None:
+                yield row, brief
+
+    def iter_visible(
+        self, symbol: str, *, visible_by: datetime, limit: int, **filters
+    ) -> Iterator[tuple[dict, Brief | None]]:
+        """Bound the candidate set before returning. Never hold a cursor across a yield."""
+        if limit < 0:
+            raise ValueError("visible history needs a finite limit")
+        return self._select(symbol, visible_by=visible_by, limit=limit, defer=True, **filters)
 
     def query(
         self,
@@ -862,6 +879,34 @@ class HistoryStore:
         feed: str | None = None,
         session: str | None = None,
     ) -> list[dict]:
+        return self._select(
+            symbol,
+            as_of=as_of,
+            mode=mode,
+            timeframe=timeframe,
+            limit=limit,
+            include_pending=include_pending,
+            retrospective=retrospective,
+            visible_by=visible_by,
+            feed=feed,
+            session=session,
+        )
+
+    def _select(
+        self,
+        symbol: str,
+        *,
+        as_of: date | None = None,
+        mode: str | None = None,
+        timeframe: str | None = None,
+        limit: int = 50,
+        include_pending: bool = False,
+        retrospective: bool | None = None,
+        visible_by: datetime | None = None,
+        feed: str | None = None,
+        session: str | None = None,
+        defer: bool = False,
+    ) -> list[dict] | Iterator[tuple[dict, Brief | None]]:
         clauses = ["symbol = ?"]
         values: list[object] = [symbol]
         if feed is not None:
@@ -933,6 +978,13 @@ class HistoryStore:
                 "brief_digest DESC " + ("LIMIT ?" if visible_by is None else ""),
                 values,
             )
+            if defer:
+                # For long ledgers, fall back to the original bounded selection
+                # on this same read snapshot. Never cap unverified candidates.
+                head = rows.fetchmany(257)
+                if len(head) < 257:
+                    return islice(self._verified_rows(head, visible_by), limit)
+                rows = chain(head, rows)
             selected = []
             for item in rows:
                 if len(selected) >= limit >= 0:
@@ -940,6 +992,8 @@ class HistoryStore:
                 row = dict(item)
                 if visible_by is None or self._verified_visibility(row, visible_by):
                     selected.append(row)
+        if defer:
+            return ((r, None) for r in selected)
         return selected
 
     def previous(self, brief: Brief) -> dict | None:

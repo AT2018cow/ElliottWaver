@@ -1,0 +1,97 @@
+--- a/src/elliottwaver/engine/zigzag.py
++++ b/src/elliottwaver/engine/zigzag.py
+@@ -110,6 +110,7 @@
+     prefix_availability: bool = False,
+     receipt_bars: Sequence[Bar] | None = None,
+     record_conflicts: bool = False,
++    previous=None,
+ ) -> ZigZagResult:
+     if scale <= 0 or tick_size <= 0 or not np.isfinite([scale, tick_size]).all():
+         raise ValueError("scale and tick must be finite and positive")
+@@ -152,6 +153,26 @@
+             threshold_at_extreme=threshold(i),
+         )
+
++    if previous is not None and previous[1].tip is not None:
++        # A published tip determines both the state and the last extreme.
++        # INIT has no such witness, so replay that scale in full.
++        from dataclasses import replace
++
++        count, checkpoint = previous
++        mapping = {b.bar_id: i for i, b in enumerate(bars[:count])}
++        if len(mapping) != count or checkpoint.tip.scale != scale:
++            raise ValueError("unusable prefix")
++        pivots = [
++            pivot(p.index, p.kind, p.state, mapping[p.confirmed_bar_id])
++            for p in checkpoint.confirmed
++        ]
++        conflicts = [
++            replace(row, known_at=available[row.bar_index]) for row in checkpoint.conflicts
++        ]
++        ambiguous = checkpoint.ambiguous_bars
++        state = "UP" if checkpoint.tip.kind == "HIGH" else "DOWN"
++        extreme = checkpoint.tip.index
++        start = count - 1
+     for i in range(start + 1, len(bars)):
+         bar = bars[i]
+         if not np.isfinite(atr[i]):
+--- a/src/elliottwaver/brief.py
++++ b/src/elliottwaver/brief.py
+@@ -814,6 +814,7 @@
+                 background_prepared = None
+                 background_state_message = str(exc)
+     prepared = prepare_bundle(request, analysis_source)
++    service.prefix_scope = cache_scope
+     reuse = None
+     if (
+         cache_scope
+--- a/src/elliottwaver/service.py
++++ b/src/elliottwaver/service.py
+@@ -623,18 +623,37 @@
+                 "只展示收盘，不验证数浪或影线"
+             )
+         indicators = calculate(bars)
+-        zigzags = [
+-            extract(
+-                bars,
++        if (
++            classical
++            and getattr(self, "prefix_scope", None)
++            and not short
++            and bad_range is None
++            and bundle.timeframe in ("1d", "15m", "60m")
++        ):
++            from elliottwaver.experimental_prefix import calculate_scales
++
++            zigzags = calculate_scales(
++                request,
++                bundle,
++                config,
++                config.analysis.scales,
+                 indicators.atr,
+-                scale,
+-                bundle.instrument.tick_size,
+-                prefix_availability=classical,
+-                receipt_bars=bundle.raw_bars if live_evidence else None,
+-                record_conflicts=classical,
++                live_evidence,
++                self.prefix_scope,
+             )
+-            for scale in (config.analysis.scales if bad_range is None and not short else ())
+-        ]
++        else:
++            zigzags = [
++                extract(
++                    bars,
++                    indicators.atr,
++                    scale,
++                    bundle.instrument.tick_size,
++                    prefix_availability=classical,
++                    receipt_bars=bundle.raw_bars if live_evidence else None,
++                    record_conflicts=classical,
++                )
++                for scale in (config.analysis.scales if bad_range is None and not short else ())
++            ]
+         ambiguity_rows = ambiguity_evidence(zigzags, bundle.raw_bars, proof_at) if classical else ()
+         if ambiguity_rows:
+             warnings.append(

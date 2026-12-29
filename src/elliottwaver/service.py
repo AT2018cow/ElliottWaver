@@ -465,6 +465,11 @@ class AnalysisService:
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or Settings()
 
+    @staticmethod
+    def restamp(result: AnalysisResult) -> AnalysisResult:
+        """Assign the two non-business fields for this invocation."""
+        return result.model_copy(update={"run_id": uuid4().hex, "analyzed_at": datetime.now(UTC)})
+
     def with_receipt_cutoff(
         self,
         request: AnalysisRequest,

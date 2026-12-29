@@ -1,0 +1,118 @@
+--- a/src/elliottwaver/analysis_cache.py
++++ b/src/elliottwaver/analysis_cache.py
+@@ -6,7 +6,7 @@
+ import re
+ import sys
+ import tempfile
+-from dataclasses import dataclass, replace
++from dataclasses import dataclass
+ from functools import lru_cache
+ from importlib.metadata import version
+ from pathlib import Path
+@@ -24,7 +24,7 @@
+ MAX_ENTRY = 48 * 1024**2
+ MAX_TOTAL = 192 * 1024**2
+ MAX_COUNT = 24
+-_FORMAT = "closed-search-v2"
++_FORMAT = "closed-search-v1"
+
+
+ @lru_cache(maxsize=1)
+@@ -42,12 +42,6 @@
+     )
+
+
+-def _checksum(key: str, payload: bytes) -> bytes:
+-    state = hashlib.sha256(key.encode())
+-    state.update(payload)
+-    return state.digest()
+-
+-
+ @dataclass(frozen=True)
+ class Store:
+     root: Path
+@@ -59,7 +53,7 @@
+         with path.open("rb") as handle:
+             checksum = handle.read(32)
+             payload = handle.read(MAX_ENTRY + 1)
+-        if len(payload) > MAX_ENTRY or checksum != _checksum(key, payload):
++        if len(payload) > MAX_ENTRY or checksum != hashlib.sha256(key.encode() + payload).digest():
+             raise ValueError("cache integrity")
+         _LOG.debug("Read %d bytes for %s", len(payload), key)
+         return payload
+@@ -99,7 +93,7 @@
+             ) as f:
+                 tmp = Path(f.name)
+                 try:
+-                    f.write(_checksum(key, payload))
++                    f.write(hashlib.sha256(key.encode() + payload).digest())
+                     f.write(payload)
+                     f.close()
+                     os.replace(tmp, path)
+@@ -110,10 +104,7 @@
+
+ class ClosedSearch(Contract):
+     key: str
+-    # The wire form keeps one complete ordered pool. Only scenarios actually
+-    # enriched after ranking need a second representation.
+     context: AnalysisContext
+-    enriched: tuple[int, ...]
+     comparison: BriefWindowComparison
+     windows: tuple[AnalysisResult, ...]
+     selected: int | None
+@@ -121,16 +112,6 @@
+     linked: tuple[WaveRelation, ...]
+     link_expansions: int
+
+-    def restore(self) -> AnalysisContext:
+-        rows = list(self.context.ranked_before_display)
+-        if tuple(sorted(set(self.enriched))) != self.enriched:
+-            raise ValueError("unordered enrichment")
+-        for i, scenario in zip(self.enriched, self.context.qualified, strict=True):
+-            if not 0 <= i < len(rows) or rows[i].scenario_id != scenario.scenario_id:
+-                raise ValueError("wrong enrichment")
+-            rows[i] = scenario
+-        return replace(self.context, qualified=tuple(rows))
+-
+     def check(self, key, req, prepared, settings):
+         if (
+             self.key != key
+@@ -141,7 +122,7 @@
+             and not 0 <= self.selected < len(self.windows)
+         ):
+             raise ValueError("cache group")
+-        ctx = self.restore()
++        ctx = self.context
+         if ctx.result.scenarios != ctx.qualified[: req.top_k or settings.analysis.top_k] or [
+             v.scenario_id for v in ctx.qualified
+         ] != [v.scenario_id for v in ctx.ranked_before_display]:
+@@ -215,17 +196,9 @@
+             index = next((i for i, row in enumerate(trace) if row is selected), None)
+             if (selected is not None and index is None) or len(trace) > 2:
+                 return
+-            enriched = tuple(
+-                i
+-                for i, (base, scenario) in enumerate(
+-                    zip(ctx.ranked_before_display, ctx.qualified, strict=True)
+-                )
+-                if base is not scenario
+-            )
+             data = dict(
+                 key=self.key,
+-                context=replace(ctx, qualified=tuple(ctx.qualified[i] for i in enriched)),
+-                enriched=enriched,
++                context=ctx,
+                 comparison=comparison,
+                 windows=tuple(trace),
+                 selected=index,
+--- a/src/elliottwaver/brief.py
++++ b/src/elliottwaver/brief.py
+@@ -828,7 +828,7 @@
+         )
+     hit = reuse.hit if reuse else None
+     if hit is not None:
+-        context = replace(hit.restore(), result=service.restamp(hit.context.result))
++        context = replace(hit.context, result=service.restamp(hit.context.result))
+     else:
+         context = service.analyze_with_context(
+             request,

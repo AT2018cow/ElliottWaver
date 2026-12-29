@@ -11,13 +11,28 @@ from elliottwaver.leg_review import review_legs
 from elliottwaver.util import digest
 
 
+def _incompatible_feed(current, prior):
+    # Only canonical, directly recorded source names from the current schema.
+    # Other feeds and earlier schemas still need the snapshot identity check.
+    known = {"sina-index", "tencent-cn-index", "yahoo-index", "massive-index"}
+    return (
+        current.mode == prior.mode == "LIVE"
+        and current.schema_version == prior.schema_version == "1.4"
+        and current.feed in known
+        and prior.feed in known
+        and current.adjustment in {"none", "basis_date_qfq"}
+        and prior.adjustment in {"none", "basis_date_qfq"}
+        and (current.feed, current.adjustment) != (prior.feed, prior.adjustment)
+    )
+
+
 def prior_inputs(b, history, store, timeframe, before, frozen=None):
     if not history.path.exists():
         return
-    for row in (
-        frozen
+    for row, verified in (
+        ((r, None) for r in frozen)
         if frozen is not None
-        else history.query(
+        else history.iter_visible(
             b.symbol,
             mode=b.mode,
             timeframe=timeframe,
@@ -32,13 +47,15 @@ def prior_inputs(b, history, store, timeframe, before, frozen=None):
         )
     ):
         try:
-            prior = history.load(row)
+            prior = verified or history.load(row)
             visible = read_issuance_from_row(row, prior)
             if (
                 prior.retrospective != b.retrospective
                 or not visible
                 or max(visible, prior.evidence_as_of or prior.as_of) > before
             ):
+                continue
+            if _incompatible_feed(b, prior):
                 continue
             bundle = store.load(prior.input_snapshot_id)
             if bundle.timeframe != timeframe or bundle.instrument.canonical_symbol != b.symbol:

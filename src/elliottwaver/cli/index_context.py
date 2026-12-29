@@ -76,7 +76,7 @@ def _parents(
     history: HistoryStore,
     store: SnapshotStore,
 ) -> tuple[Brief | None, tuple[tuple[str, ParentIssuance], ...]]:
-    for row in history.query(
+    for row, verified in history.iter_visible(
         brief.symbol,
         as_of=brief.market_asof,
         mode=brief.mode,
@@ -93,7 +93,7 @@ def _parents(
         ),
     ):
         try:
-            parent = history.load(row)
+            parent = verified or history.load(row)
             visible = read_issuance_from_row(row, parent)
         except (ElliottWaverError, OSError, ValueError):
             return None, ()

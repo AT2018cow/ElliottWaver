@@ -1,0 +1,69 @@
+--- a/src/elliottwaver/engine/matcher.py
++++ b/src/elliottwaver/engine/matcher.py
+@@ -113,6 +113,7 @@
+     root_retention: RootRetention | None = None
+     compound_outlines_deferred: tuple[CompoundOutlineEvidence, ...] = ()
+     live_evidence: bool = field(default=False, kw_only=True)
++    _window: tuple | None = field(default=None, init=False, repr=False, compare=False)
+     _bar_ids: OrderedDict[int, tuple[Bar, str]] = field(default_factory=OrderedDict, repr=False)
+     _bar_scopes: dict[int, tuple[Sequence[Bar], str]] = field(default_factory=dict, repr=False)
+     _pivot_scopes: dict[int, tuple[ZigZagResult, str]] = field(default_factory=dict, repr=False)
+--- a/src/elliottwaver/service.py
++++ b/src/elliottwaver/service.py
+@@ -461,6 +461,33 @@
+     ranked_before_display: tuple[WaveScenario, ...] = ()
+
+
++def _window_facts(bundle, scales, classical, live, budget):
++    # The anchor changes, the entire prepared tuple (including ATR warmup)
++    # must be identical. Never reuse a different slice or rebind receipts.
++    if budget is not None and budget._window is not None:
++        previous, prior_scales, indicators, zigzags = budget._window
++        if previous is bundle and prior_scales == scales:
++            return indicators, zigzags
++    indicators = calculate(bundle.bars)
++    zigzags = tuple(
++        extract(
++            bundle.bars,
++            indicators.atr,
++            scale,
++            bundle.instrument.tick_size,
++            prefix_availability=classical,
++            receipt_bars=bundle.raw_bars if live else None,
++            record_conflicts=classical,
++        )
++        for scale in scales
++    )
++    if budget is not None:
++        for array in vars(indicators).values():
++            array.setflags(write=False)
++        budget._window = (bundle, scales, indicators, zigzags)
++    return indicators, zigzags
++
++
+ class AnalysisService:
+     def __init__(self, settings: Settings | None = None):
+         self.settings = settings or Settings()
+@@ -617,19 +644,9 @@
+                 f"{WICK_UNVERIFIED}: {price.session_date} 行情的高低价口径为 {sources}，"
+                 "只展示收盘，不验证数浪或影线"
+             )
+-        indicators = calculate(bars)
+-        zigzags = [
+-            extract(
+-                bars,
+-                indicators.atr,
+-                scale,
+-                bundle.instrument.tick_size,
+-                prefix_availability=classical,
+-                receipt_bars=bundle.raw_bars if live_evidence else None,
+-                record_conflicts=classical,
+-            )
+-            for scale in (config.analysis.scales if bad_range is None and not short else ())
+-        ]
++        scales = tuple(config.analysis.scales) if bad_range is None and not short else ()
++        cache = shared_budget if classical else None
++        indicators, zigzags = _window_facts(bundle, scales, classical, live_evidence, cache)
+         ambiguity_rows = ambiguity_evidence(zigzags, bundle.raw_bars, proof_at) if classical else ()
+         if ambiguity_rows:
+             warnings.append(

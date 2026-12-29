@@ -1,0 +1,106 @@
+--- a/src/elliottwaver/engine/intraday_link.py
++++ b/src/elliottwaver/engine/intraday_link.py
+@@ -393,6 +393,10 @@
+     interval_cache = BoundedIntervalCache(cache_weight) if classical else {}
+     proof_gaps = tuple(gaps) if classical else ()
+
++    from elliottwaver.engine.experimental_retry import Replay
++
++    retry = Replay()
++
+     def proof_keys(query: _ProofQuery) -> tuple[tuple, tuple]:
+         # This cache lives inside one receipt window and one pair of aligned
+         # prefixes, and shares the existing bounded storage with child proofs.
+@@ -426,6 +430,7 @@
+             if (cached := reuse(query)) is not None:
+                 return cached, False
+             local = budget.proof_slice(allowance)
++            local.retry = retry
+         else:
+             local = SearchBudget(allowance, live_evidence=budget.live_evidence)
+         match = match_interval(
+--- a/src/elliottwaver/engine/hierarchical.py
++++ b/src/elliottwaver/engine/hierarchical.py
+@@ -681,6 +681,27 @@
+                 paths = directional_paths(left, inner, right, needed, direction)
+             else:
+                 paths = combinations(inner, needed)
++            if classical and budget.retry is not None and preferred is None:
++                # The same alignment call owns the immutable bars, time, and
++                # capacity grid. Keep distinct grade, grammar, and pivot inputs.
++                stream_key = (
++                    parent_path,
++                    left,
++                    right,
++                    allowed,
++                    name,
++                    direction,
++                    depth,
++                    required_layers,
++                    nested_triangle_leg,
++                    compound_triangle_role,
++                    terminal_diagonal,
++                    expanding_action_hint,
++                    minimum_span,
++                    tuple(evidence_capacity.positions) if minimum_span is not None else (),
++                    tuple(inner),
++                )
++                paths = budget.retry.resume(stream_key, paths)
+             for chosen in paths:
+                 if name in capacity_templates:
+                     capacity_paths.add(name)
+--- a/src/elliottwaver/engine/matcher.py
++++ b/src/elliottwaver/engine/matcher.py
+@@ -113,6 +113,7 @@
+     root_retention: RootRetention | None = None
+     compound_outlines_deferred: tuple[CompoundOutlineEvidence, ...] = ()
+     live_evidence: bool = field(default=False, kw_only=True)
++    retry: object = field(default=None, repr=False, compare=False, kw_only=True)
+     _bar_ids: OrderedDict[int, tuple[Bar, str]] = field(default_factory=OrderedDict, repr=False)
+     _bar_scopes: dict[int, tuple[Sequence[Bar], str]] = field(default_factory=dict, repr=False)
+     _pivot_scopes: dict[int, tuple[ZigZagResult, str]] = field(default_factory=dict, repr=False)
+@@ -275,23 +276,28 @@
+             self.cache_hits += 1
+             self.interval_rule_cache_hits += 1
+             return rows
+-        rows = tuple(
+-            candidate_rules(
+-                template,
+-                points,
+-                bars,
+-                direction,
+-                "COMPLETE",
+-                tick_size,
+-                True,
+-                classical=True,
+-                evidence_bars=raw,
+-                parent_path=parent_path,
+-                compact_rejections=True,
+-                price_extents=price_extents,
+-                canonical_bar_id=self.bar_id,
++        retry_key = (key, parent_path)
++        rows = self.retry.lookup(retry_key) if self.retry else None
++        if rows is None:
++            rows = tuple(
++                candidate_rules(
++                    template,
++                    points,
++                    bars,
++                    direction,
++                    "COMPLETE",
++                    tick_size,
++                    True,
++                    classical=True,
++                    evidence_bars=raw,
++                    parent_path=parent_path,
++                    compact_rejections=True,
++                    price_extents=price_extents,
++                    canonical_bar_id=self.bar_id,
++                )
+             )
+-        )
++            if self.retry:
++                self.retry.record(retry_key, rows)
+         self._interval_rules[key] = rows
+         if len(self._interval_rules) > _MAX_RULE_MEMO_ROWS:
+             self._interval_rules.popitem(last=False)

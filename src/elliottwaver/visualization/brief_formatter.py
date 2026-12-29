@@ -163,11 +163,15 @@ def _check_publication_time(brief: Brief, readable_at: datetime) -> None:
         raise PublicationWindowElapsed(readable_at)
 
 
-def read_issuance(directory: Path, brief: Brief) -> datetime | None:
+def read_issuance(
+    directory: Path, brief: Brief, *, _files: dict[str, str] | None = None
+) -> datetime | None:
     """Check a newly published report's receipt against its manifest and cutoff."""
     if (directory / ISSUANCE_PENDING).exists():
         raise ValueError("publication receipt is still being committed")
     manifest_bytes = (directory / "manifest.json").read_bytes()
+    if _files is not None and _files["manifest.json"] != hashlib.sha256(manifest_bytes).hexdigest():
+        raise ValueError("manifest changed during verification")
     manifest = json.loads(manifest_bytes)
     if manifest["schema_version"] != "1.3" and not (
         manifest["schema_version"] in {"1.4", "1.5"} and manifest.get("mode") == "LIVE"
@@ -198,7 +202,10 @@ def read_issuance(directory: Path, brief: Brief) -> datetime | None:
         ):
             raise ValueError("presentation differs from issued evidence")
         manifest_bytes = canonical_json(issued).encode()
-    receipt = json.loads((directory / ISSUANCE_FILE).read_bytes())
+    raw_receipt = (directory / ISSUANCE_FILE).read_bytes()
+    if _files is not None:
+        _files[ISSUANCE_FILE] = hashlib.sha256(raw_receipt).hexdigest()
+    receipt = json.loads(raw_receipt)
     checksum = receipt.pop("receipt_sha256")
     if (
         receipt.get("schema_version") != "1.0"
@@ -1016,11 +1023,12 @@ def read_brief_report(
 
 
 def read_brief_report_components(
-    directory: Path, *, expected_digest: str | None = None
+    directory: Path, *, expected_digest: str | None = None, catalog: bool = False
 ) -> tuple[Brief, AnalysisResult, AnalysisResult | None]:
     """Read the brief and both analyses from the same verified archive."""
     try:
-        manifest = json.loads((directory / "manifest.json").read_text())
+        manifest_bytes = (directory / "manifest.json").read_bytes()
+        manifest = json.loads(manifest_bytes.decode())
         files = manifest["files"]
         required = {"brief.json", "daily.json"}
         allowed = required | {"weekly.json", "report.md", "index.html", "daily.html", "weekly.html"}
@@ -1157,7 +1165,16 @@ def read_brief_report_components(
             )
         ):
             raise ValueError("invalid index guidance report version, mode or input")
-        if requires_receipt:
+        if catalog:
+            from elliottwaver.visualization.publication_stamp import remember
+
+            checked = {**files, "manifest.json": hashlib.sha256(manifest_bytes).hexdigest()}
+            stamp = read_issuance(directory, brief, _files=checked) if requires_receipt else None
+            if brief.mode != "LIVE" or brief.retrospective:
+                remember(directory, checked, result.instrument, None)
+            elif stamp is not None:
+                remember(directory, checked, result.instrument, stamp)
+        elif requires_receipt:
             read_issuance(directory, brief)
         return brief, result, weekly
     except (

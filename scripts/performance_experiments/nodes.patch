@@ -1,0 +1,53 @@
+--- a/src/elliottwaver/engine/hierarchical.py
++++ b/src/elliottwaver/engine/hierarchical.py
+@@ -1333,7 +1333,8 @@
+                         else None
+                     ),
+                 )
+-        return StructureNode(
++        make_node = witnesses._node if witnesses is not None else StructureNode
++        return make_node(
+             node_id=node_id,
+             pattern_type=item.template.name,
+             variant=subtype,
+--- a/src/elliottwaver/engine/search_facts.py
++++ b/src/elliottwaver/engine/search_facts.py
+@@ -11,7 +11,7 @@
+ from elliottwaver.data.periods import bar_available
+ from elliottwaver.engine.zigzag import is_confirmed
+ from elliottwaver.schemas.market import Bar
+-from elliottwaver.schemas.wave import PivotPoint, StructureLeg, StructurePoint
++from elliottwaver.schemas.wave import PivotPoint, StructureLeg, StructureNode, StructurePoint
+ from elliottwaver.util import digest
+
+ _T = TypeVar("_T")
+@@ -163,6 +163,29 @@
+         self._legs: OrderedDict[tuple, StructureLeg] = OrderedDict()
+         self._endpoint_keys: OrderedDict[int, IntervalEndpointKey] = OrderedDict()
+
++        self._nodes: OrderedDict[str, tuple[dict, StructureNode]] = OrderedDict()
++
++    def _node(self, **fields) -> StructureNode:
++        """Share internal nodes only within this prefix and parent position.
++
++        The display ID is only a bucket. Check the entire input and require
++        identity for rules supplied by the candidate, which may come from
++        outside this assembly. Points and links are built here from witnesses.
++        """
++        key = fields["node_id"]
++        if previous := self._nodes.get(key):
++            args, node = previous
++            if args["rules"] is fields["rules"] and args == fields:
++                self._nodes.move_to_end(key)
++                return node
++        node = StructureNode(**fields)
++        if self.limit:
++            self._nodes[key] = (fields, node)
++            self._nodes.move_to_end(key)
++            if len(self._nodes) > min(2048, self.limit):
++                self._nodes.popitem(last=False)
++        return node
++
+     def interval_endpoint(self, point: PivotPoint) -> IntervalEndpointKey:
+         identity = id(point)
+         if (known := self._endpoint_keys.get(identity)) is not None:

@@ -18,6 +18,7 @@ from elliottwaver.multi_archive import Archive
 from elliottwaver.util import digest
 from elliottwaver.visualization.brief_charts import chart_root
 from elliottwaver.visualization.brief_formatter import read_brief_report, read_issuance
+from elliottwaver.visualization.publication_stamp import consume
 from elliottwaver.visualization.report_formatter import read_analysis_archive
 from elliottwaver.visualization.report_index import write_report_index
 
@@ -42,12 +43,20 @@ def window_start(instrument, now: datetime):
 
 def _publication(path, kind):
     if kind == "brief":
-        b, result = read_brief_report(path)
-        if b.mode != "LIVE" or b.retrospective:
-            return None
-        stamp = read_issuance(path, b)
+        cached = consume(path)
+        if cached:
+            instrument, stamp = cached
+            if stamp is None:
+                return None
+        else:
+            b, result = read_brief_report(path)
+            if b.mode != "LIVE" or b.retrospective:
+                return None
+            stamp = read_issuance(path, b)
+            instrument = result.instrument
     else:
         result, _ = read_analysis_archive(path)
+        instrument = result.instrument
         if result.mode != "LIVE":
             return None
         published = json.loads((path / "manifest.json").read_bytes()).get("published_at")
@@ -55,10 +64,10 @@ def _publication(path, kind):
     if (
         not stamp
         or stamp.utcoffset() is None
-        or result.instrument.canonical_symbol != path.parents[2].name
+        or instrument.canonical_symbol != path.parents[2].name
     ):
         raise ValueError("无法确定发布时刻或标的")
-    return result.instrument, stamp
+    return instrument, stamp
 
 
 def _remove_pointers(folder):
@@ -76,7 +85,11 @@ def cleanup(root: Path, settings, now: datetime):
     starts = {}
 
     def expired(instrument, stamp):
-        key = digest(instrument)
+        key = (
+            (instrument.market, instrument.timezone)
+            if (instrument.us_session_profile is None and instrument.continuous_calendar is None)
+            else digest(instrument)
+        )
         if key not in starts:
             starts[key] = window_start(instrument, now)
         return stamp < starts[key]

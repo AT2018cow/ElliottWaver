@@ -4,11 +4,13 @@
 
 ElliottWaver 是面向人工中短线分析的本地艾略特波浪工具，覆盖沪深个股、沪深京指数、美股个股与 ETF、SPX 和 NDX 等原生美股指数，以及已配置的连续交易品种。日常输入一个代码就能看中文简报，也可查阅完整规则、历史变化、原始行情和冻结回放。
 
-**ElliottWaver 1.5.0**｜[安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-150) · [功能验收记录](docs/reviews/v1.4.0-release-validation.md)
+**ElliottWaver 1.5.1**｜[安装包](https://github.com/AT2018cow/ElliottWaver/releases) · [中文使用手册](docs/USER_GUIDE.md) · [版本说明](CHANGELOG.md#release-151) · [功能验收记录](docs/reviews/v1.5.1-release-validation.md)
+
+**1.5.1 的日常使用改进。** 原命令和配置继续可用。经典指数日线和 15 分钟简报在输入完全匹配时可复用搜索结果。交互终端按周期先显示已完成的判断，最后汇总全名单。首次分析、新增行情和收件时间变化仍可能需要完整计算。[升级说明](docs/USER_GUIDE.md#upgrade-to-151) · [重复分析和进度](docs/USER_GUIDE.md#performance)
 
 **当前浪段复核。** 运行 `elliottwaver SPX` 即可查看原排名第一的数法是否仍然适用。详细简报会核对历史越界，解释主备分歧、证据和两档观察的演化。[读懂新简报](docs/USER_GUIDE.md#wave-review) · [离线研究与限制](docs/reviews/wave-decision-evidence-implementation.md)
 
-**升级前请确认留档需求。** 1.5.0 默认只保留最近五个交易日的日用报告。第一次成功发布就会清理输出根内能识别的过期旧报告。需长期保存请提前外部留档，或设 `output.retention.enabled: false`。简报默认不带行情图，用 `brief SPX --charts` 或 `reports chart 简报目录` 查看。[五日计算和按需补图](docs/USER_GUIDE.md#brief-storage)
+**升级前请确认留档需求。** 1.5.1 默认只保留最近五个交易日的日用报告。第一次成功发布就会清理输出根内能识别的过期旧报告。需长期保存请提前外部留档，或设 `output.retention.enabled: false`。简报默认不带行情图，用 `brief SPX --charts` 或 `reports chart 简报目录` 查看。[五日计算和按需补图](docs/USER_GUIDE.md#brief-storage)
 
 输入 `elliottwaver 科创50 SPX NDX` 即可一次分析多个指数。每份报告都列出完整名单、当前浪型、下一段判断和观察条件，另列上次以来的变化。常规市场午休或休市时，可以查看最近可用的分时复盘。[从 1.2.0 升级](docs/USER_GUIDE.md#upgrade-to-130) · [选择交易时段](docs/USER_GUIDE.md#choose-session)
 

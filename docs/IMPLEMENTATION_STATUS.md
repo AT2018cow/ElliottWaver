@@ -1,14 +1,14 @@
 # ElliottWaver 实现与验收状态
 
-当前版本为 [1.5.0](../CHANGELOG.md#release-150)，功能和数据格式与 1.4.0 相同。[1.4.0 发布验收](reviews/v1.4.0-release-validation.md)记录该功能基线的测试结果。单指数采用经典规则及原有的主源。美股全时段改进的发布证据来自冻结历史与离线回归。 [中文使用手册](USER_GUIDE.md) · [1.2.0 版本验收](reviews/v1.2.0-release-validation.md) · [1.1.2 补丁验收](reviews/v1.1.2-release-validation.md)
+当前源码为 [1.5.1 发布候选](../CHANGELOG.md#release-151)，沿用 1.5.0 的命令与报告格式。[本次离线验收](reviews/v1.5.1-release-validation.md)记录实际检查范围。[1.4.0 发布验收](reviews/v1.4.0-release-validation.md)记录该功能基线的测试结果。单指数采用经典规则及原有的主源。美股全时段改进的发布证据来自冻结历史与离线回归。 [中文使用手册](USER_GUIDE.md) · [1.2.0 版本验收](reviews/v1.2.0-release-validation.md) · [1.1.2 补丁验收](reviews/v1.1.2-release-validation.md)
 
 自 0.9.0 起，单指数日用 CLI 默认启用经典规则。其余已发布能力按对应的证明范围阅读。真实行情概率的证据边界未改变。 [升级与新证据速览](USER_GUIDE.md#upgrade-from-08) · [逐项台账](reviews/2026-11-27-wave-theory-assertions.md) · [0.9.0 发布复验](reviews/2026-11-29-v090-release-verification.md)
 
-## 日常分析性能（未发布源码）
+## 日常分析性能（1.5.1）
 
 日线和 15 分钟经典指数简报可跨进程复用完全匹配的搜索结果。每次仍准备可见输入，核对历史与正式发行。已知异源预筛、历史按需校验、日历批量读取和目录校验复用减少日常开销。交互式组合分析逐周期显示第一份可读判断。新增栏按原预算重新搜索，独立标的仍串行。无需修改配置或迁移旧档。
 
-对照 v1.5.0，离线验收通过 93 格、四指数 240 个发行日、480 个期限核销和 2,260 项离线测试。49 对计时中，科创 50 日线原样重试中位数 4.21 秒，SPX 分时原样重跑 4.75 秒。双科创整批仍约 115 秒。首次计算、实际收件变化与新增行情不能套用重复分析的速度。未测真实联网时延或交易表现。[使用方法](USER_GUIDE.md#performance) · [实测、回退和复核](reviews/analysis-performance-implementation.md)
+第一轮优化使用修订前的验收工具对照 v1.5.0，当时通过 93 格、四指数 240 个发行日、480 个期限核销和 2,260 项离线测试。该轮未完整核验中断前后的依赖环境及逐段失败记录，以下仅作性能参考。49 对计时中，科创 50 日线原样重试中位数 4.21 秒，SPX 分时原样重跑 4.75 秒。双科创整批仍约 115 秒。首次计算、实际收件变化与新增行情不能套用重复分析的速度。未测真实联网时延或交易表现。[使用方法](USER_GUIDE.md#performance) · [实测、回退和复核](reviews/analysis-performance-implementation.md)
 
 ## 当前浪段与证据（1.4.0）
 
